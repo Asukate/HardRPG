@@ -1510,6 +1510,23 @@ std::vector<Node> Model::discover(const std::string &p,
   }
   return found;
 }
+std::map<std::string, std::string> Model::unpackedCopies() const {
+  std::map<std::string, std::string> out;
+  auto cache = paths.at("cache");
+  if (!directory(cache))
+    return out;
+  for (auto &f : directoryFiles(cache)) {
+    if (!f.directory || f.name.compare(0, 4, "zip-") || suffix(f.name, ".partial"))
+      continue;
+    try {
+      auto id = json5pp::parse(readFile(join(join(cache, f.name), ".hardrpg-source"), 262144)).as_array().at(0).as_string();
+      if ("zip-" + key(id) == f.name)
+        out[id] = join(cache, f.name);
+    } catch (const std::exception &) {
+    }
+  }
+  return out;
+}
 std::vector<Node> Model::unpackedGames() const {
   std::vector<Node> out;
   auto cache = paths.at("cache");
@@ -1771,7 +1788,7 @@ void Model::changeDisplay(const std::string &name, const Json &value) {
       throw std::runtime_error("Invalid image quality");
   } else if ((name == "fixedAspectRatio" || name == "integerScalingActive" ||
               name == "fastForward" || name == "crashRescue" || name == "saveBackups" ||
-              name == "powerSaving" || name == "powerLog")
+              name == "powerSaving" || name == "powerLog" || name == "rubyJit")
           ? !value.is_boolean()
           : name != "smoothScaling" || filterIndex(value) < 0)
     throw std::runtime_error("Invalid display setting");
@@ -1800,7 +1817,7 @@ void Model::changeGameSetting(const Entry &entry, const std::string &name,
   bool boolean = name == "fixedAspectRatio" || name == "integerScalingActive" ||
                  name == "enableAudio" || name == "midiChorus" ||
                  name == "midiReverb" || name == "fastForward" || name == "crashRescue" || name == "saveBackups" ||
-                 name == "powerSaving" || name == "powerLog";
+                 name == "powerSaving" || name == "powerLog" || name == "rubyJit";
   bool integer = name == "smoothScaling" || name == "performanceMetrics" || name == "audioBoost" ||
                  name == "textureDepth";
   auto boostValid = [&] {
@@ -2392,7 +2409,66 @@ static std::string ownTitle() {
 #endif
   return "";
 }
+bool ranOutOfMemory(const std::string &report) {
+  std::string what;
+  if (report.compare(0, 16, "RPG Maker MV/MZ\n") == 0) {
+    // One line, then where it happened or the script's stack.
+    what = report.substr(16, report.find('\n', 16) - 16);
+  } else {
+    // XP, VX and VX Ace: "Exception: class", the message, the backtrace.
+    auto at = report.compare(0, 11, "Exception: ") == 0 ? 0 : report.find("\nException: ");
+    if (at == std::string::npos)
+      return false;
+    what = report.substr(at, report.find("\nBacktrace:", at) - at);
+  }
+  what = lower(what);
+  for (auto text : {"nomemoryerror", "failed to allocate memory", "out of memory", "buffer allocation failed", "bad_alloc"})
+    if (what.find(text) != std::string::npos)
+      return true;
+  return false;
+}
+// The game started last, when it is an RPG Maker game that is not packed.
+// Empty when that cannot be told (its folder is gone, or cannot be read).
+static std::string unpackedGameName(const Model &m) {
+  try {
+    auto v = json5pp::parse(readFile(m.paths.at("active-game.json"), 65536));
+    auto &o = v.as_object();
+    const int engine = int(o.at("engine").as_integer());
+    if (!(engine >= 1 && engine <= 3) && engine != formatMV && engine != formatMZ)
+      return {};
+    Node node;
+    node.relative = o.at("relative").as_string();
+    node.inner = o.at("inner").as_string();
+    node.root = o.at("root").as_string();
+    node.archive = o.at("archive").as_boolean();
+    node.alias = o.at("alias").as_string();
+    auto packed = [](const std::vector<File> &files) {
+      return std::any_of(files.begin(), files.end(), [](const File &f) {
+        auto name = lower(f.name);
+        return !f.directory && (name == "hardrpg-packed.json" || name == "hardrpg.pak");
+      });
+    };
+    // The packer's files lie in the game's folder or in its www.
+    auto files = node.files();
+    if (files.empty() || packed(files))
+      return {};
+    for (auto &f : files)
+      if (f.directory && lower(f.name) == "www" && packed(node.child(f.name).files()))
+        return {};
+    if (!node.archive) {
+      auto path = node.path();
+      auto cut = path.rfind('/');
+      if (cut != std::string::npos && lower(path.substr(cut + 1)) == "www" && packed(directoryFiles(path.substr(0, cut))))
+        return {};
+    }
+    return o.at("name").as_string();
+  } catch (const std::exception &) {
+    return {};
+  }
+}
 std::vector<std::string> Model::takeError(bool retained) {
+  if (!retained)
+    packingTipGame.clear();
   auto path = paths.at(retained ? "last-error.txt.prev" : "last-error.txt");
   if (!regular(path))
     return {};
@@ -2417,6 +2493,8 @@ std::vector<std::string> Model::takeError(bool retained) {
   // retained trace. Its filesystem mtime records when the engine wrote it.
   try {
     auto body = readFile(path, 1024 * 1024);
+    if (!retained && !foreign && ranOutOfMemory(body))
+      packingTipGame = unpackedGameName(*this);
     struct stat st{};
     statPath(path, st);
     std::time_t time = st.st_mtime;

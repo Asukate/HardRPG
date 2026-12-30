@@ -431,7 +431,7 @@ bool httpsRequest(void *handle, const std::atomic<bool> &cancel, const std::stri
   auto *curl = static_cast<CURL *>(handle);
   curl_easy_reset(curl);
   curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "HardRPG launcher (github.com/Asukate/mkxp-z-vita)");
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "HardRPG launcher (github.com/Asukate/HardRPG)");
   curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
   curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);

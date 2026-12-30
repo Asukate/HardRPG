@@ -216,15 +216,6 @@ std::string trimmed(const std::string &s) {
   auto a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
   return a == std::string::npos ? "" : s.substr(a, b - a + 1);
 }
-std::string groupDigits(long long n) {
-  std::string d = std::to_string(n < 0 ? -n : n), out;
-  for (size_t i = 0; i < d.size(); ++i) {
-    if (i > 0 && (d.size() - i) % 3 == 0)
-      out += ',';
-    out += d[i];
-  }
-  return (n < 0 ? "-" : "") + out;
-}
 // Each "{}" in text replaced by the next argument.
 std::string fillArgs(std::string text, const std::vector<std::string> &args) {
   size_t at = 0;
@@ -359,7 +350,7 @@ void View::buildSheet(const UI &u) {
   };
   std::vector<Hint> left, right;
   int topFocus = -1;
-  enum Special { NoSpecial, About, Support, ControlsTest, ControlsPick, ControlsPad, ControlsMap, AchievementList } special = NoSpecial;
+  enum Special { NoSpecial, About, Support, Packer, ControlsTest, ControlsPick, ControlsPad, ControlsMap, AchievementList, Dashboard } special = NoSpecial;
   // Labels and values are given in English and shown translated.
   auto row = [&](Row::Kind kind, const std::string &label, const std::string &value = "", bool on = false) {
     Row r;
@@ -433,6 +424,8 @@ void View::buildSheet(const UI &u) {
   };
   auto metricsPage = [&] {
     title = tr("Performance and speed");
+    shown = metricsRowsShown;
+    first = u.settingFirst;
     subtitle = u.gameOptions ? u.gameEntry.name : tr("Default for every game");
     int mode = 0;
     auto i = values().find("performanceMetrics");
@@ -449,8 +442,15 @@ void View::buildSheet(const UI &u) {
       row(Row::Choice, "CPU speed", boolean("powerSaving", false) ? "Power saving" : "Full speed (recommended)");
     if (u.metricsRows() > 5)
       row(Row::Toggle, "Power log", "", boolean("powerLog", false));
+    if (u.metricsRows() > 6)
+      row(Row::Toggle, "Faster scripts", "", boolean("rubyJit", true));
     focusRow = u.setting;
-    if (u.setting == 5)
+    if (u.setting == 6)
+      notes = {tr("For RPG Maker XP, VX and VX Ace games that run slowly: turns the scripts a game uses most into "
+                  "machine code while it runs. Most useful in games with many custom scripts."),
+               tr("Experimental: if a game misbehaves with it, turn it off again. Uses about 4 MB of memory."),
+               tr("Applies the next time a game starts.")};
+    else if (u.setting == 5)
       notes = {tr("Writes ux0:/data/hardrpg/power-log.txt while a game runs: every 30 seconds the CPU and GPU speeds, "
                   "frames per second, how busy the game is, and the battery's charge, temperature and power drawn."),
                tr("Turn it on when asked for it in a heat or battery report. Starting a game replaces the last log, "
@@ -536,6 +536,20 @@ void View::buildSheet(const UI &u) {
     notes = {u.supportFromNews ? tr("Shown once after each update. To see it again, open the info page (i, top right) and press Triangle.")
                                : tr("Scan a code with your phone's camera.")};
     left = {u.supportFromNews ? hint("btn-cross-26", "Continue", Button::Cross) : hint("btn-circle-26", "Back", Button::Circle)};
+  } else if (u.releaseIsPacker) {
+    special = Packer;
+    const bool crash = u.packerFrom == UI::PackerFrom::Crash, news = u.packerFrom == UI::PackerFrom::News;
+    section = crash ? upper(u.model.packingTipGame) : tr("Game packer");
+    title = tr(crash ? "This game ran out of memory" : "Make your games smaller");
+    if (!crash)
+      subtitle = tr("A free web page for RPG Maker games");
+    notes = {tr(news    ? "Shown once after each update. To see it again, open the info page (i, top right) and press Square."
+                : crash ? "To see this page again, open the info page (i, top right) and press Square."
+                        : "Scan the code with your phone's camera, or type the address on a computer.")};
+    left = {u.packerFrom == UI::PackerFrom::About ? hint("btn-circle-26", "Back", Button::Circle)
+                                                  : hint("btn-cross-26", "Continue", Button::Cross)};
+    if (u.packerWait > 0)
+      left[0].text += " (" + std::to_string(int(std::ceil(u.packerWait))) + ")";
   } else if (!u.releaseReport.empty()) {
     section = tr(u.releaseIsNews ? "What's new" : "Update");
     title = u.releaseIsNews ? std::string("HardRPG ") + HARDRPG_VERSION : "HardRPG " + u.releaseNotice.tag;
@@ -1087,7 +1101,8 @@ void View::buildSheet(const UI &u) {
     styledBody = true;
     bodyFirst = u.aboutScroll;
     bodyLines = 9;
-    left = {back, hint("btn-triangle-26", "Support HardRPG", Button::Triangle)};
+    left = {back, hint("btn-square-26", "Make games smaller", Button::Square),
+            hint("btn-triangle-26", "Support HardRPG", Button::Triangle)};
     right = {{"UP DOWN", tr("Release notes"), Button::None}};
   } else {
     section = tr("Settings");
@@ -1098,7 +1113,7 @@ void View::buildSheet(const UI &u) {
       row(Row::Action, "Check now");
       row(Row::Nav, "Newer release notes", u.releaseNotice.tag.empty() ? "None found" : u.releaseNotice.tag);
       focusRow = u.setting;
-      notes = {tr("Checks published Alpha releases. Nothing is shown when you are up to date or offline."),
+      notes = {tr("Checks for new HardRPG releases. Nothing is shown when you are up to date or offline."),
                tr("Updates are downloaded and installed by hand.")};
       left = {cross, back};
     } else if (u.page == Page::Display)
@@ -1172,6 +1187,34 @@ void View::buildSheet(const UI &u) {
       else
         notes = {tr("Sounds for moving, opening, going back and starting a game.")};
       left = {hint("btn-cross-26", "Change", Button::Cross), hint("btn-square-26", "Default", Button::Square), back};
+    } else if (u.page == Page::Storage) {
+      special = Dashboard;
+      title = tr("Storage");
+      subtitle = storageStatus(u);
+      if (!u.storageRows.empty())
+        left = {hint("btn-cross-26", "All games", Button::Cross)};
+      left.push_back(back);
+      left.push_back(hint("btn-triangle-26", "Count again", Button::Triangle));
+    } else if (u.page == Page::StorageGames) {
+      title = tr("All games");
+      section = tr("Storage");
+      subtitle = storageStatus(u);
+      if (subtitle.empty() && !u.storageRows.empty())
+        subtitle = sizeText(u.storageTotal);
+      for (auto &r : u.storageRows) {
+        row(Row::Nav, "", r.bytes == -1 ? "..." : r.bytes < 0 ? tr("Not readable") : sizeText(r.bytes));
+        rows.back().label = r.entry.name;
+        rows.back().detail = std::string(r.entry.kind == Kind::Folder ? tr("Collection") : engineLong(r.entry.version)) +
+                             " \xc2\xb7 " + tail(r.entry.node.path(), 80);
+      }
+      if (u.storageRows.empty())
+        notes = {tr("No games in the library yet.")};
+      rowH = wideRtpRowH;
+      shown = storageRowsShown;
+      focusRow = u.setting;
+      first = u.settingFirst;
+      left = {hint("btn-cross-26", "Show in library", Button::Cross), hint("btn-triangle-26", "Count again", Button::Triangle), back};
+      right = {{nullptr, tr("Largest first"), Button::None}};
     } else if (u.page == Page::Errors) {
       title = tr("Game error history");
       for (auto &record : u.errors) {
@@ -1209,12 +1252,20 @@ void View::buildSheet(const UI &u) {
                              : u.themeMusic              ? "Title music only"
                                                          : "Off");
       row(Row::Nav, "Save backups");
+      shown = settingsRowsShown;
+      row(Row::Toggle, "3D tilt", "", u.tiltEffect);
+      row(Row::Toggle, "Card glare", "", u.cardGlare);
+      row(Row::Nav, "Storage");
       row(Row::Action, "Exit HardRPG");
       focusRow = u.setting;
       first = u.settingFirst;
       if (u.setting == 9)
         notes = {tr("Which button confirms in HardRPG's library and menus. System follows the Vita's own setting. "
                     "Games keep their own controls.")};
+      else if (u.setting == 13)
+        notes = {tr("The selected game leans as you tilt the Vita. Off: the motion sensor stays off.")};
+      else if (u.setting == 14)
+        notes = {tr("A faint light that passes over the selected game as it leans. Needs 3D tilt.")};
       left = {cross, back};
     }
   }
@@ -1403,17 +1454,19 @@ void View::buildSheet(const UI &u) {
   }
 
   // Long text (reports, release notes): one cached layer per line.
-  int y = rows.empty() ? G.top : G.top + rowsShown * rowH + 6;
+  int y = G.top + (rows.empty() ? 0 : rowsShown * rowH + 6);
   if (menuPage)
     y = inGameMenuFooterY - 2; // one line just above the hint bar
   if (special == AchievementList)
     achievementList(u);
+  if (special == Dashboard)
+    storageDashboard(u);
   if (special == About) {
     place(icon("emblem-72"), G.x, 84);
     place(icon("wordmark-46"), G.x + 90, 92);
     std::string key = std::string("about|") + languageCode(language());
     // The credits on one line, or two when the language makes them longer.
-    std::string site = std::string("github.com/Asukate/mkxp-z-vita  \xc2\xb7  ") + tr("powered by mkxp-z and EasyRPG Player"),
+    std::string site = std::string("github.com/Asukate/HardRPG  \xc2\xb7  ") + tr("powered by mkxp-z and EasyRPG Player"),
                 drawing = tr("Vita drawing by Tokyoship, CC BY 3.0"), dot = "  \xc2\xb7  ";
     bool oneLine = measure(site + dot + drawing, 13) <= G.w - 92;
     if (beginLayer(headerLayer, key, G.w, 80)) {
@@ -1438,7 +1491,7 @@ void View::buildSheet(const UI &u) {
     const int qrY = G.top + 78;
     const int centres[2] = {G.x + G.w * 27 / 100, G.x + G.w * 73 / 100};
     const char *heads[2] = {"Star on GitHub", "Sponsor on GitHub"};
-    const char *links[2] = {"github.com/Asukate/mkxp-z-vita", "github.com/sponsors/Asukate"};
+    const char *links[2] = {"github.com/Asukate/HardRPG", "github.com/sponsors/Asukate"};
     std::string key = std::string("support|") + languageCode(language());
     if (beginLayer(supportLayer, key, G.w, textH)) {
       int ty = 0;
@@ -1463,6 +1516,87 @@ void View::buildSheet(const UI &u) {
     place(icon("qr-star"), centres[0] - qr / 2, qrY);
     place(icon("qr-sponsor"), centres[1] - qr / 2, qrY);
     y = qrY + qr + 54;
+  }
+  if (special == Packer) {
+    // Left: the three steps as pictures, then what other games gained (or,
+    // after a crash, why this is shown). Right: the code and the address.
+    constexpr int qr = 172, codeW = 236, leftW = 608, tileW = 184, tileGap = (leftW - 3 * tileW) / 2, tileH = 92;
+    const bool crash = u.packerFrom == UI::PackerFrom::Crash;
+    const char *steps[3] = {"Choose a game", "Pack it", "Copy it to the Vita"};
+    const char *pictures[3] = {"step-choose", "step-pack", "step-copy"};
+    const int codeX = G.x + G.w - codeW, tilesY = crash ? 54 : 0;
+    std::string key = std::string(crash ? "packertip|" : "packer|") + languageCode(language());
+    if (beginLayer(packerLayer, key, G.w, 300)) {
+      if (crash) {
+        // Two lines; a longer translation gets a smaller size.
+        const std::string why = tr("This game is not packed. A free web page makes a packed copy, which can need less memory.");
+        int size = 17, ty = 0;
+        while (size > 13 && wrap(why, size, leftW).size() > 2)
+          --size;
+        for (auto &line : wrap(why, size, leftW)) {
+          label(0, ty, line, size, white);
+          ty += size + 5;
+        }
+      }
+      for (int i = 0; i < 3; ++i) {
+        const int x = i * (tileW + tileGap);
+        rect(x, tilesY, tileW, tileH, white, 16, 8);
+        label(x + tileW / 2, tilesY + 64, std::to_string(i + 1) + ". " + tr(steps[i]), 15, white, 255, false, 0, tileW - 12);
+        if (i)
+          label(x - tileGap / 2, tilesY + tileH / 2 - 14, "\xe2\x86\x92", 20, rubyHi, 255, false, 0);
+      }
+      int ty = tilesY + tileH + 14;
+      if (!crash) {
+        // Measured with the page's default setting (sizes in MB).
+        struct Example {
+          const char *name, *sizes;
+          double before, after;
+          const char *files[2];
+        };
+        static const Example examples[] = {
+            {"Fear & Hunger 2: Termina", "3.04 GB \xe2\x86\x92 961 MB", 3045, 961, {"23,504", "44"}},
+            {"Look Outside", "1,282 \xe2\x86\x92 584 MB", 1282, 584, {nullptr, nullptr}},
+            {"Hylics", "175 \xe2\x86\x92 162 MB", 175, 162, {nullptr, nullptr}},
+        };
+        for (auto &e : examples) {
+          constexpr int barX = 204, barW = 124;
+          label(0, ty, e.name, 15, soft, 255, false, -1, barX - 10);
+          rect(barX, ty + 5, barW, 10, white, 45, 4);
+          rect(barX, ty + 5, int(barW * e.after / e.before), 10, ruby, 255, 4);
+          label(barX + barW + 12, ty, e.sizes, 15, white, 255, true);
+          if (e.files[0])
+            label(leftW, ty + 1, trf("{} files", {std::string(e.files[0]) + " \xe2\x86\x92 " + e.files[1]}), 14, muted, 255, false, 1,
+                  leftW - (barX + barW + 12) - measure(e.sizes, 15, true) - 10);
+          ty += 25;
+        }
+        ty += 7;
+      }
+      const std::vector<const char *> lines =
+          crash ? std::vector<const char *>{"It works in a browser, on a computer or a phone. The game never leaves your device.",
+                                            "Your saves can come along: the page shows how.", "Packing does not prevent every crash."}
+                : std::vector<const char *>{"Smaller games copy faster. MV and MZ games can also need less memory.",
+                                            "It works in a browser, on a computer or a phone. The game never leaves your device.",
+                                            "Optional: HardRPG plays games as they are, too."};
+      for (auto text : lines) {
+        rect(2, ty + 7, 6, 6, ruby, 255, 3);
+        for (auto &line : wrap(tr(text), 15, leftW - 18)) {
+          label(18, ty, line, 15, soft);
+          ty += 20;
+        }
+        ty += 3;
+      }
+      std::string site = packerSite;
+      site = site.substr(site.find("//") + 2);
+      label(codeX - G.x + codeW / 2, qr + 10, site, 14, white, 255, false, 0, codeW);
+      endLayer();
+    }
+    place(packerLayer.image, G.x, G.top);
+    for (int i = 0; i < 3; ++i) {
+      auto &picture = icon(pictures[i]);
+      place(picture, G.x + i * (tileW + tileGap) + (tileW - picture.width) / 2, G.top + tilesY + 8);
+    }
+    place(icon("qr-packer"), codeX + (codeW - qr) / 2, G.top);
+    y = G.top + 300;
   }
   if (!body.empty()) {
     int lineH = 25;
@@ -1695,7 +1829,11 @@ void View::buildSheet(const UI &u) {
       static const char *names[] = {"Custom controls", "", "", "", "", "", "", "", "", "", "", "", "",
                                     "Tap to walk", "", "Rear touch pad", "Sticks and pointer", "Test inputs",
                                     "Reset everything"};
-      std::string value = row == 0 ? tr(u.controls.enabled ? "On" : "Off") : row == 13 ? (Model::webGame(u.controlsEntry) ? tr("Built in") : tr(u.controls.tapToWalk ? "On" : "Off"))
+      std::string value = row == 0 ? tr(u.controls.enabled ? "On" : "Off")
+                          : row == 13 ? (Model::webGame(u.controlsEntry) ? tr("Built in")
+                                         : tr(u.controls.tapToWalk
+                                              ? (u.inGame && u.tapToWalkUnsupported ? "Unsupported" : "On")
+                                              : "Off"))
                           : row == 15 ? u.controlValue(15) : row == 18 ? tr("Back to defaults") : tr("Open");
       std::string key = std::string("mappill|") + names[row] + "|" + value + "|" + languageCode(language());
       auto &l = rowCache[key];
@@ -1954,6 +2092,7 @@ void View::buildSheet(const UI &u) {
     // The room left under the rows; long notes (or a long language) get a
     // smaller size before they would cover a row.
     int room = hintsY - 6 - (y + 2);
+    notesOver = 0;
     std::string key = std::to_string(room) + "|" + std::to_string(columnW) + "\n";
     for (auto &n : notes)
       key += n + "\n";
@@ -1987,6 +2126,7 @@ void View::buildSheet(const UI &u) {
     }
     // Notes never run into the hint bar: they move up if they must.
     int top = std::min(y + 2, hintsY - 6 - notesLayer.image.height);
+    notesOver = rows.empty() ? 0 : std::max(0, y - 6 - top);
     place(notesLayer.image, G.x, std::max(G.top, top));
   }
 
@@ -2044,7 +2184,7 @@ void View::buildSheet(const UI &u) {
           x += comma;
         }
       }
-      label(pw / 2, 186, trf("From {} to {}", {groupDigits(r.lo), groupDigits(r.hi)}), 15, muted, 255, false, 0, pw - 40);
+      label(pw / 2, 186, trf("From {} to {}", {countText(r.lo), countText(r.hi)}), 15, muted, 255, false, 0, pw - 40);
       label(pw / 2, 212, tr("Nothing changes until you press Set."), 15, muted, 255, false, 0, pw - 40);
       endLayer();
     }

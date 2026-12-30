@@ -214,7 +214,7 @@ bool View::warmGlyphs(int budget) {
   // never hits app0: disk on Core 0.
   static const char *const preloadIcons[] = {
       "view-grid-31", "view-list-31", "view-carousel-31",
-      "sort-recent-24", "sort-name-24", "sort-time-24",
+      "sort-recent-24", "sort-name-24", "sort-time-24", "sort-size-24",
       "star-24", "star-24:ruby", "plus-31", "search-31", "filter-31",
       "emblem-40", "wordmark-25", "info-35", "gear-35",
       "btn-cross-26", "btn-circle-26", "btn-square-26", "btn-triangle-26",

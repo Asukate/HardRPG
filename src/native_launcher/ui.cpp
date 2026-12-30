@@ -60,7 +60,7 @@ struct InputFeedback {
                u.welcome.slide, u.welcome.languageFocus, u.cheatEditDigit, u.missingKeyRow, u.powerConfirmRow};
     s.values = {u.home.view, u.startView, u.home.sort, u.home.direction, u.home.favouritesOnly, u.home.unplayedOnly,
                 long(u.home.hiddenEngines), u.blurAdult, u.automaticUpdates, long(u.favourites.size()),
-                u.artPick[0], u.artPick[1], u.artPick[2], u.menuSounds, u.themeMusic, u.effectsVolume,
+                u.artPick[0], u.artPick[1], u.artPick[2], u.menuSounds, u.themeMusic, u.tiltEffect, u.cardGlare, u.effectsVolume,
                 u.musicVolume, long(u.query.size()), language(), long(u.cheatEditValue)};
     s.message = u.message;
     s.missingRtp = u.missingRtp;
@@ -271,7 +271,7 @@ void UI::refreshRtp() {
 }
 void UI::offerRelease(const ReleaseNotice &notice) {
   if(notice.tag.empty())return;
-  if(releaseIsNews) { waitingRelease=notice; return; }
+  if(releaseIsNews || releaseIsSupport || releaseIsPacker) { waitingRelease=notice; return; }
   releaseNotice=notice;
   if(errorReport.empty() && missingRtp.empty() && missingKeyFolder.empty() && !browser && !gameOptions && !welcome.active)showRelease();
 }
@@ -298,19 +298,34 @@ void UI::openSupport(bool fromNews) {
   releaseScroll=0;releaseLaidOut=1;
   releaseIsSupport=true;supportFromNews=fromNews;
 }
+void UI::openPacker(PackerFrom from) {
+  releaseReport.assign(1,"packer");
+  releaseScroll=0;releaseLaidOut=1;
+  releaseIsPacker=true;packerFrom=from;
+  packerWait=from==PackerFrom::News?packerWaitSeconds:0;
+}
+// After an update: the news, the packer's page, Support HardRPG, then a
+// newer release if one was found meanwhile.
 void UI::closeRelease() {
   releaseReport.clear();
-  if(releaseIsSupport) {
-    releaseIsSupport=false;
-    if(!supportFromNews)return;
-    supportFromNews=false;
-  } else {
-    if(!releaseIsNews)return;
+  if(releaseIsNews) {
     releaseIsNews=false;
-    openSupport(true);
+    openPacker(PackerFrom::News);
     return;
   }
-  releaseNotice=heldRelease;heldRelease=ReleaseNotice{};
+  if(releaseIsPacker) {
+    releaseIsPacker=false;
+    if(packerFrom==PackerFrom::News) {
+      openSupport(true);
+      return;
+    }
+  } else if(releaseIsSupport) {
+    releaseIsSupport=false;
+    if(supportFromNews) {
+      supportFromNews=false;
+      releaseNotice=heldRelease;heldRelease=ReleaseNotice{};
+    }
+  } else return;
   if(!waitingRelease.tag.empty()) {
     releaseNotice=waitingRelease;waitingRelease=ReleaseNotice{};
     showRelease();
@@ -398,7 +413,7 @@ void UI::scroll(int rows) {
     if (browser || !errorReport.empty() || !releaseReport.empty() || !missingRtp.empty() || !missingKeyFolder.empty()) return;
     int count = optionRows();
     setting = std::max(0, std::min(setting + rows, std::max(0, count - 1)));
-    settingFirst = std::max(0, setting - 6);
+    settingFirst = std::max(0, setting - (page == Page::Metrics ? homeLayout::metricsRowsShown - 1 : 6));
     if (page == Page::Achievements)
       followAchievement();
     return;
@@ -412,6 +427,8 @@ void UI::scroll(int rows) {
                                                         sizeof(*releaseNotes)) -
                                                         9)));
   } else if (focus == Focus::Settings) {
+    if (page == Page::Storage)
+      return;
     if (page == Page::Rtp) {
       rtpSelected = std::max(0, std::min(rtpSelected + rows, rtpPackCount - 1));
       return;
@@ -420,13 +437,18 @@ void UI::scroll(int rows) {
                 : page == Page::Folders ? 1 + gameFolders.size()
                 : page == Page::Home    ? settingsRows()
                : page == Page::Keys    ? keysRows
+                : page == Page::StorageGames ? int(storageRows.size())
                 : page == Page::Sound   ? soundRows
                 : page == Page::Metrics ? metricsRows()
                 : page == Page::Display ? 4
                                         : 3;
     setting = std::max(0, std::min(setting + rows, std::max(0, count - 1)));
     settingFirst = std::max(0, std::min(settingFirst, setting));
-    int shown = page == Page::Keys ? homeLayout::keysRowsShown : homeLayout::sheetRows;
+    int shown = page == Page::Keys      ? homeLayout::keysRowsShown
+                : page == Page::StorageGames ? homeLayout::storageRowsShown
+                : page == Page::Metrics ? homeLayout::metricsRowsShown
+                : page == Page::Home    ? homeLayout::settingsRowsShown
+                                        : homeLayout::sheetRows;
     if (setting >= settingFirst + shown)
       settingFirst = setting - shown + 1;
   }
@@ -623,8 +645,21 @@ void UI::sheetTouch(int x, int y) {
     }
     return;
   }
+  if (page == Page::Storage) {
+    // Its panels: the biggest games and the rest lead to the whole list.
+    if (y >= storagePanelsTop(int(storageCards.size())) && y < hintsY)
+      storageAction(Button::Cross);
+    return;
+  }
+  if (page == Page::StorageGames) {
+    int r = y >= G.top ? (y - G.top) / wideRtpRowH : -1;
+    if (x >= G.x && x < G.x + G.w && r >= 0 && r < storageRowsShown)
+      pickRow(setting, settingFirst + r, int(storageRows.size()));
+    return;
+  }
   bool rtp = page == Page::Rtp;
-  int visible = rtp ? rtpPackCount : page == Page::Keys ? keysRowsShown : sheetRows;
+  int visible = rtp ? rtpPackCount : page == Page::Keys ? keysRowsShown : page == Page::Metrics ? metricsRowsShown
+                : page == Page::Home && focus == Focus::Settings && !gameOptions ? settingsRowsShown : sheetRows;
   int r = rowAt(rtp ? wideRtpRowH : sheetRowH, visible);
   if (r < 0)
     return;
@@ -636,6 +671,7 @@ void UI::sheetTouch(int x, int y) {
   if (focus == Focus::Settings) {
     int count = page == Page::Home      ? settingsRows()
                 : page == Page::Keys    ? keysRows
+                : page == Page::StorageGames ? int(storageRows.size())
                 : page == Page::Sound   ? soundRows
                 : page == Page::Updates ? 3
                 : page == Page::Display ? 4
@@ -1522,7 +1558,11 @@ std::string UI::controlValue(int row) const {
                                                 : controlText(controls.buttons[row - 1]);
     return tr(row == 0 ? (controls.enabled ? "On" : "Off (game's own controls)")
               : row == 13 ? (Model::webGame(controlsEntry) ? "Built into MV and MZ games"
-                             : controls.tapToWalk ? "On (tap the map to walk there)" : "Off")
+                             : controls.tapToWalk
+                             ? (inGame && tapToWalkUnsupported
+                                ? "Not supported by this game's custom movement"
+                                : "On (tap the map to walk there)")
+                             : "Off")
               : row == 14 ? frontModeNames[controls.front]
               : row == 15 ? rearModeNames[controls.rear]
               : row == 16 || row == 17 ? "Open" : row == 19 ? rightStickName() : "Back to defaults, off");
@@ -1627,7 +1667,11 @@ void UI::changeControl(int step) {
   model.saveControls(controlsEntry,controls);inGameChanged=true;
   if(message.empty())
     message=setting==13 && !controlsAdvanced && !controlsPad && controls.tapToWalk
-            ?tr("Tap to walk on: works in games with standard tile movement. Next launch.")
+            ?tr(inGame && tapToWalkUnsupported
+                ? "Tap to walk is not supported by this game's custom movement."
+                : inGame
+                ? "Tap to walk on: tap the map to walk there."
+                : "Tap to walk on: works in games with standard tile movement. Next launch.")
             :trf(inGame ? "Saved for {}. Applied now." : "Saved for {}. Applies on next launch.",{controlsEntry.name});
 }
 void UI::refreshFolders() { gameFolders = model.searchFolders(); }
@@ -1736,19 +1780,22 @@ void UI::answerPowerSaving(bool yes) {
                         : tr("Power saving saved for the next game launch.");
 }
 void UI::changeMetrics(int step, bool reset) {
-  if (setting == 5) {
+  if (setting == 5 || setting == 6) {
     // Power log: off unless switched on (asked for when a heat or battery
-    // problem is reported).
-    auto found = displayValues.as_object().find("powerLog");
-    bool on = found != displayValues.as_object().end() && found->second.is_boolean() && found->second.as_boolean();
-    Json value(reset ? false : !on);
+    // problem is reported). Faster scripts, the Ruby compiler: on unless switched off.
+    const char *key = setting == 5 ? "powerLog" : "rubyJit";
+    auto found = displayValues.as_object().find(key);
+    bool normal = setting == 6;
+    bool on = found != displayValues.as_object().end() && found->second.is_boolean() ? found->second.as_boolean() : normal;
+    Json value(reset ? normal : !on);
     if (gameOptions)
-      model.changeGameSetting(gameEntry, "powerLog", value, reset);
+      model.changeGameSetting(gameEntry, key, value, reset);
     else
-      model.changeDisplay("powerLog", value);
+      model.changeDisplay(key, value);
     displayValues = gameOptions ? model.gameSettings(gameEntry) : model.display();
     message = gameOptions ? trf("Saved for {}. Applies on next launch.", {gameEntry.name})
-                          : tr("Power log saved for the next game launch.");
+                          : tr(setting == 5 ? "Power log saved for the next game launch."
+                                            : "Faster scripts saved for the next game launch.");
     return;
   }
   if (setting == 4) {
@@ -1974,6 +2021,20 @@ void UI::openSetting() {
       return;
     }
     if (setting == 13) {
+      tiltEffect = !tiltEffect;
+      savePreferences();
+      return;
+    }
+    if (setting == 14) {
+      cardGlare = !cardGlare;
+      savePreferences();
+      return;
+    }
+    if (setting == 15) {
+      openStorage();
+      return;
+    }
+    if (setting == 16) {
       exitRequested = true;
       return;
     }
@@ -2151,7 +2212,7 @@ void UI::action(Button b) {
       return;
     }
     if(!releaseReport.empty()) {
-      if(b==Button::Circle || b==Button::Cross)closeRelease();
+      if((b==Button::Circle || b==Button::Cross) && !(releaseIsPacker && packerWait>0))closeRelease();
       if(b==Button::Up || b==Button::Down)releaseScroll=std::max(0,std::min(releaseScroll+(b==Button::Up?-1:1),std::max(0,(releaseLaidOut?releaseLaidOut:int(releaseReport.size()))-(releaseLaidOut?13:11))));
       return;
     }
@@ -2164,6 +2225,10 @@ void UI::action(Button b) {
         openSupport(false);
         return;
       }
+      if (b == Button::Square) {
+        openPacker(PackerFrom::About);
+        return;
+      }
       if (b == Button::Up || b == Button::Down)
         scroll(b == Button::Up ? -1 : 1);
       return;
@@ -2172,6 +2237,8 @@ void UI::action(Button b) {
       if (b == Button::Cross || b == Button::Circle) {
         errorReport.clear();
         message.clear();
+        if (!model.packingTipGame.empty())
+          openPacker(PackerFrom::Crash);
         return;
       }
       if (b == Button::Square) {
@@ -2257,6 +2324,8 @@ void UI::action(Button b) {
       openBrowser(BrowseMode::Games);
       return;
     }
+    if (page == Page::Storage && (b == Button::Up || b == Button::Down))
+      return;
     if (b == Button::Up || b == Button::Down) {
       int step = b == Button::Up ? -1 : 1;
       if (page == Page::Rtp)
@@ -2267,12 +2336,22 @@ void UI::action(Button b) {
              : page == Page::Folders ? 1 + gameFolders.size()
              : page == Page::Home    ? settingsRows()
              : page == Page::Keys    ? keysRows
+             : page == Page::StorageGames ? int(storageRows.size())
              : page == Page::Sound   ? soundRows
              : page == Page::Metrics ? metricsRows()
              : page == Page::Display ? 4
                                      : 3,
-             page == Page::Keys ? homeLayout::keysRowsShown : homeLayout::sheetRows, step);
+             page == Page::Keys      ? homeLayout::keysRowsShown
+             : page == Page::StorageGames ? homeLayout::storageRowsShown
+             : page == Page::Metrics ? homeLayout::metricsRowsShown
+             : page == Page::Home    ? homeLayout::settingsRowsShown
+                                     : homeLayout::sheetRows,
+             step);
       message.clear();
+      return;
+    }
+    if ((page == Page::Storage || page == Page::StorageGames) && (b == Button::Cross || b == Button::Triangle)) {
+      storageAction(b);
       return;
     }
     if (b == Button::Cross) {
@@ -2342,8 +2421,20 @@ void UI::action(Button b) {
       if (page == Page::Home) {
         focus = Focus::Home;
         message.clear();
-      } else
+      } else {
+        if (page == Page::StorageGames) {
+          page = Page::Storage;
+          setting = settingFirst = 0;
+          message.clear();
+          return;
+        }
+        const bool storage = page == Page::Storage;
         openPage(Page::Home);
+        if (storage) { // its row is far down
+          setting = 15;
+          settingFirst = setting - homeLayout::settingsRowsShown + 1;
+        }
+      }
     }
   } catch (const MissingRtp &e) {
     launchingName.clear();

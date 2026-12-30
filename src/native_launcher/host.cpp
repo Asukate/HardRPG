@@ -789,6 +789,24 @@ int main(int argc, char **argv) {
             if (ui.achievementFetch)
               std::this_thread::sleep_for(std::chrono::milliseconds(100));
           }
+        } else if (action == "load-sizes") {
+          // Only the sizes kept from the last start.
+          ui.startSizes();
+          for (int i = 0; i < 500 && ui.counted.space.empty(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            ui.pollSizes();
+          }
+        } else if (action == "wait-sizes") {
+          // Count the games' sizes, up to a minute.
+          if (!ui.sizes)
+            ui.startSizes();
+          ui.sizes->allow(true);
+          ui.pollSizes();
+          for (int i = 0; i < 6000 && (ui.sizes->busy() || ui.counted.space.empty()); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            ui.pollSizes();
+          }
+          ui.pollSizes();
         } else if (action == "wait-art") {
           // Let an artwork download finish (up to two minutes).
           for (int i = 0; i < 1200 && ui.artFetch && ui.artFetch->running() && ui.home.panel != Home::Artwork; ++i) {
@@ -960,6 +978,8 @@ int main(int argc, char **argv) {
     state.as_object()["releaseTag"] = ui.releaseNotice.tag;
     state.as_object()["releaseIsNews"] = ui.releaseIsNews;
     state.as_object()["releaseIsSupport"] = ui.releaseIsSupport;
+    state.as_object()["releaseIsPacker"] = ui.releaseIsPacker;
+    state.as_object()["packingTipGame"] = ui.model.packingTipGame;
     state.as_object()["newsSeen"] = ui.newsSeen;
     state.as_object()["controls"] = ui.controls.json();
     state.as_object()["controlsTesting"] = ui.controlsTesting;
@@ -978,6 +998,8 @@ int main(int argc, char **argv) {
       state.as_object()["removeQuestion"] = rows;
     }
     state.as_object()["settingFirst"] = ui.settingFirst;
+    if (!snapshot.empty())
+      state.as_object()["notesOver"] = view.notesOver;
     state.as_object()["automaticUpdates"] = ui.automaticUpdates;
     state.as_object()["focus"] = int(ui.focus);
     state.as_object()["errorScroll"] = ui.errorScroll;
@@ -991,6 +1013,79 @@ int main(int argc, char **argv) {
     state.as_object()["welcomeSlide"] = ui.welcome.slide;
     state.as_object()["welcomeSeen"] = ui.welcomeSeen;
     state.as_object()["autoGameInfo"] = ui.autoGameInfo;
+    {
+      auto sized = object();
+      for (auto &e : ui.model.list)
+        sized.as_object()[e.name] = Json::integer_type(ui.gameBytes(e));
+      state.as_object()["sizes"] = sized;
+      state.as_object()["sizeWalks"] = ui.sizes ? ui.sizes->walks() : 0;
+      auto rows = array();
+      for (auto &r : ui.storageRows)
+        rows.as_array().push_back(r.entry.name);
+      state.as_object()["storageRows"] = rows;
+      auto cards = array();
+      for (auto &c : ui.storageCards) {
+        auto card = object();
+        card.as_object()["root"] = c.root;
+        card.as_object()["games"] = Json::integer_type(c.games);
+        card.as_object()["free"] = Json::integer_type(c.space.free / 1024); // KiB: Json has 32-bit integers
+        card.as_object()["total"] = Json::integer_type(c.space.total / 1024); // KiB: Json has 32-bit integers
+        cards.as_array().push_back(card);
+      }
+      state.as_object()["storageCards"] = cards;
+      state.as_object()["storageTotal"] = Json::integer_type(ui.storageTotal);
+      state.as_object()["homeFiles"] = ui.home.files;
+      state.as_object()["sizesLeft"] = Json::integer_type(ui.sizesLeft);
+      auto tally = [](const GameSizes::Tally &t) {
+        static const char *names[] = {"pictures", "sounds", "videos", "data", "packed", "saves", "other"};
+        auto out = object();
+        for (int k = 0; k < GameSizes::KindCount; ++k)
+          out.as_object()[names[k]] = Json::integer_type(t.bytes[k]);
+        out.as_object()["files"] = Json::integer_type(t.files);
+        out.as_object()["folders"] = Json::integer_type(t.folders);
+        out.as_object()["partial"] = t.partial;
+        out.as_object()["isPacked"] = t.packed;
+        return out;
+      };
+      auto games = object();
+      for (auto &e : ui.model.list) {
+        GameSizes::Tally t;
+        auto known = ui.gameTally(e, t);
+        auto one = tally(t);
+        one.as_object()["id"] = ui.entryKey(e);
+        one.as_object()["state"] = known == UI::Counted::Yes ? "counted" : known == UI::Counted::NotYet ? "not yet" : "unreadable";
+        if (auto *s = ui.gameSaves(e)) {
+          one.as_object()["saveCount"] = Json::integer_type(s->count);
+          one.as_object()["saveFolder"] = s->folder;
+          one.as_object()["newest"] = Json::integer_type(s->newest);
+          one.as_object()["onDisk"] = s->onDisk;
+          one.as_object()["savesReadable"] = s->readable;
+        }
+        games.as_object()[e.name] = one;
+      }
+      state.as_object()["files"] = games;
+      auto &sums = ui.storageSums;
+      auto dash = tally(sums.all);
+      dash.as_object()["games"] = Json::integer_type(sums.games);
+      dash.as_object()["collections"] = Json::integer_type(sums.collections);
+      dash.as_object()["saveCount"] = Json::integer_type(sums.saves);
+      dash.as_object()["notCounted"] = Json::integer_type(sums.notCounted);
+      dash.as_object()["unreadable"] = Json::integer_type(sums.unreadable);
+      dash.as_object()["own"] = Json::integer_type(sums.own);
+      dash.as_object()["ownKnown"] = ui.counted.own.known;
+      auto engines = array();
+      for (auto &e : sums.engines) {
+        auto pair = array();
+        pair.as_array().push_back(Json::integer_type(e.first));
+        pair.as_array().push_back(Json::integer_type(e.second));
+        engines.as_array().push_back(pair);
+      }
+      dash.as_object()["engines"] = engines;
+      state.as_object()["dashboard"] = dash;
+    }
+    state.as_object()["tiltEffect"] = ui.tiltEffect;
+    state.as_object()["cardGlare"] = ui.cardGlare;
+    state.as_object()["tiltShown"] = ui.tiltShown();
     state.as_object()["confirmButton"] = std::string(confirmButtonCode(confirmButton()));
     {
       // Save backups: the pages' state and what is on disk for the open game.

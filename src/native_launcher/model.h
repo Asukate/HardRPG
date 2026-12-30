@@ -97,6 +97,9 @@ struct Entry {
   int version = 0;
 };
 bool game(const Node &, Entry &);
+// Whether an error report says that memory ran out. Only the error itself
+// counts: every report lists memory figures, whatever went wrong.
+bool ranOutOfMemory(const std::string &report);
 bool configurableGame(const Entry &, Entry &);
 std::vector<Entry> entries(const Node &);
 struct ErrorRecord {
@@ -139,6 +142,8 @@ public:
   void removeSearchFolder(const std::string &);
   std::vector<std::string> searchFolders() const;
   std::vector<Node> references() const;
+  // Every unpacked ZIP game: what it came from ("X.zip!/Folder") to its folder.
+  std::map<std::string, std::string> unpackedCopies() const;
   // Unpacked ZIP games whose ZIP is gone; they launch from cache/.
   std::vector<Node> unpackedGames() const;
   // What "Remove from library" can do for a game.
@@ -180,6 +185,9 @@ public:
   std::vector<Mount> resolveRtp(const Node &) const;
   std::string rtpStatus(const std::string &) const;
   std::vector<std::string> takeError(bool previous = false);
+  // After takeError(): the game that just ran out of memory, when packing it
+  // can help (it is not packed yet). Empty for any other error or game.
+  std::string packingTipGame;
   std::vector<ErrorRecord> errorHistory() const;
   std::vector<std::string> readError(const std::string &) const;
   std::vector<std::string> libraryRoots() const;

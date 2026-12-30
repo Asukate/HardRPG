@@ -3,6 +3,7 @@
 #include "launcher_bench.h"
 #include "release.h"
 #include "text_input.h"
+#include "tilt.h"
 #include "view.h"
 #include "vita_proto_launcher.h"
 #ifdef __vita__
@@ -12,6 +13,7 @@
 #endif
 #include <SDL.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -29,6 +31,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/sysmodule.h>
 #include <psp2/touch.h>
+#include <psp2/motion.h>
 #include <psp2/power.h>
 #include <psp2/rtc.h>
 #include "input/vita_input.h"
@@ -82,6 +85,45 @@ int __wrap_sceCommonDialogUpdate(const SceCommonDialogUpdateParam *param) {
 
 namespace {
 using namespace hardrpg;
+// The Vita's motion sensor, sampled only while the tilt effect shows.
+class MotionSensor {
+  bool sampling = false;
+  uint32_t since = 0;
+
+public:
+  ~MotionSensor() { stop(); }
+  void stop() {
+#ifdef __vita__
+    if (sampling)
+      sceMotionStopSampling();
+#endif
+    sampling = false;
+  }
+  // The orientation in q. False while the effect is off, and for a moment
+  // after sampling starts, when the first values are not settled yet.
+  bool read(bool on, uint32_t now, float *q) {
+#ifdef __vita__
+    if (!on) {
+      stop();
+      return false;
+    }
+    if (!sampling) {
+      if (sceMotionStartSampling() < 0)
+        return false;
+      sampling = true;
+      since = now;
+    }
+    SceMotionState state{};
+    if (now - since < 150 || sceMotionGetState(&state) < 0)
+      return false;
+    q[0] = state.deviceQuat.x, q[1] = state.deviceQuat.y, q[2] = state.deviceQuat.z, q[3] = state.deviceQuat.w;
+    return true;
+#else
+    (void)on, (void)now, (void)q, (void)since;
+    return false;
+#endif
+  }
+};
 class Presenter {
   SDL_Window *window = nullptr;
   SDL_GLContext context = nullptr;
@@ -94,6 +136,11 @@ class Presenter {
   GLint rectLocation = -1, tintLocation = -1, shapeLocation = -1, solidLocation = -1, quadTextureLocation = -1;
   GLint texRectLocation = -1, texTintLocation = -1, texImageLocation = -1;
   GLint solidRectLocation = -1, solidTintLocation = -1;
+  // The selected card turning with the tilt: the rounded quad program with
+  // a perspective turn about a pivot.
+  GLuint turnProgram = 0;
+  GLint turnRectLoc = -1, turnTintLoc = -1, turnShapeLoc = -1, turnSolidLoc = -1, turnImageLoc = -1, turnAngleLoc = -1,
+        turnPivotLoc = -1, turnSheenLoc = -1;
   GLint bgHero1Loc = -1, bgModeLoc = -1, bgScrimLoc = -1;
   GLint bgfHero0Loc = -1, bgfHero1Loc = -1, bgfModeLoc = -1, bgfScrimLoc = -1;
   struct Texture {
@@ -341,6 +388,33 @@ public:
           "precision mediump float; uniform vec4 tint; "
           "void main(){gl_FragColor=vec4(tint.rgb*tint.a,tint.a);}",
           "corner", nullptr);
+      turnProgram = link(
+          "launcher-quad-turn",
+          "attribute vec2 corner; uniform vec4 rect; uniform vec4 turn; uniform vec2 pivot; varying vec2 local; "
+          "void main(){vec2 e=vec2(1.5)/rect.zw; vec2 c=corner*(1.0+2.0*e)-e; local=c;"
+          "vec2 p=rect.xy+c*rect.zw-pivot;"
+          "float x1=p.x*turn.x; float z1=-p.x*turn.y;"
+          "float y2=p.y*turn.z-z1*turn.w; float z2=p.y*turn.w+z1*turn.z;"
+          "float w=(700.0-z2)/700.0; vec2 q=pivot+vec2(x1,y2)/w;"
+          "gl_Position=vec4((q.x/480.0-1.0)*w,(1.0-q.y/272.0)*w,0.0,w);}",
+          "precision mediump float; varying vec2 local; uniform sampler2D image; "
+          "uniform vec4 tint; uniform vec3 shape; uniform float solid; uniform vec2 sheen; "
+          "void main(){vec4 c=mix(texture2D(image,clamp(local,0.0,1.0)),vec4(1.0),solid);"
+          "vec2 p=local*shape.xy; vec2 q=min(p,shape.xy-p); float r=shape.z;"
+          "float k=clamp(min(q.x,q.y)+0.5,0.0,1.0);"
+          "if(q.x<r&&q.y<r){k=min(k,clamp(r+0.5-length(vec2(r,r)-q),0.0,1.0));}"
+          "vec3 rgb=c.rgb*tint.rgb;"
+          "if(sheen.x>0.0){float b=max(0.0,1.0-abs(local.x+local.y*0.35-sheen.y)/0.22); rgb+=vec3(1.0,0.89,0.91)*(b*b*0.07*sheen.x*c.a);}"
+          "gl_FragColor=vec4(rgb,c.a)*(tint.a*k);}",
+          "corner", nullptr);
+      turnRectLoc = glGetUniformLocation(turnProgram, "rect");
+      turnTintLoc = glGetUniformLocation(turnProgram, "tint");
+      turnShapeLoc = glGetUniformLocation(turnProgram, "shape");
+      turnSolidLoc = glGetUniformLocation(turnProgram, "solid");
+      turnImageLoc = glGetUniformLocation(turnProgram, "image");
+      turnAngleLoc = glGetUniformLocation(turnProgram, "turn");
+      turnPivotLoc = glGetUniformLocation(turnProgram, "pivot");
+      turnSheenLoc = glGetUniformLocation(turnProgram, "sheen");
       solidRectLocation = glGetUniformLocation(quadSolidProgram, "rect");
       solidTintLocation = glGetUniformLocation(quadSolidProgram, "tint");
       const char *bgVs =
@@ -439,6 +513,8 @@ public:
         glDeleteProgram(quadTexProgram);
       if (quadSolidProgram)
         glDeleteProgram(quadSolidProgram);
+      if (turnProgram)
+        glDeleteProgram(turnProgram);
       if (bgProgram)
         glDeleteProgram(bgProgram);
       if (bgFadeProgram)
@@ -450,6 +526,7 @@ public:
     window = nullptr;
     context = nullptr;
     texture = buffer = program = quadProgram = quadTexProgram = quadSolidProgram = bgProgram = bgFadeProgram = unitSquare = 0;
+    turnProgram = 0;
   }
   void show(const View &v, bool changed, bool keyboard = false) {
     glViewport(0, 0, 960, 544);
@@ -551,11 +628,41 @@ public:
       ++lastProfile.quads;
 #endif
     }
-    for (auto &q : v.scene) {
-      if (q.w <= 0 || q.h <= 0 || q.alpha <= 0.002f)
+    const float turnRad = v.tiltTurn * 0.0174533f;
+    const float turnY = v.tiltX * turnRad, turnX = -v.tiltY * turnRad;
+    for (auto &q0 : v.scene) {
+      if (q0.w <= 0 || q0.h <= 0 || q0.alpha <= 0.002f)
         continue;
-      if (q.image && q.image->empty())
+      if (q0.image && q0.image->empty())
         continue;
+      // Tilt: blocks move by whole pixels so their text stays sharp; the
+      // turning card moves smoothly (it is filtered anyway).
+      View::Quad q = q0;
+      float ox = 0, oy = 0;
+      if (q.depth != 0 || q.extrude != 0) {
+        ox = (v.tiltX * q.depth - v.tiltX * q.extrude * 0.16f) * v.tiltPx;
+        oy = (v.tiltY * q.depth - v.tiltY * q.extrude * 0.16f) * v.tiltPx;
+        if (!q.turn)
+          ox = std::round(ox), oy = std::round(oy);
+      }
+      if (q.extrude != 0 && std::fabs(q.extrude * 0.16f * v.tiltPx * v.tiltX) < 0.5f &&
+          std::fabs(q.extrude * 0.16f * v.tiltPx * v.tiltY) < 0.5f)
+        continue; // a 3D edge copy hidden under its title
+      q.x += ox;
+      q.y += oy;
+      q.pivotX += ox, q.pivotY += oy;
+      if (ox != 0 || oy != 0) {
+        int ix = int(std::round(ox)), iy = int(std::round(oy));
+        if (q.clipTop > 0)
+          q.clipTop += iy;
+        if (q.clipBottom < 544)
+          q.clipBottom += iy;
+        if (q.clipLeft > 0)
+          q.clipLeft += ix;
+        if (q.clipRight < 960)
+          q.clipRight += ix;
+      }
+      const bool turned = q.turn && (turnX != 0 || turnY != 0);
       bool clip = q.clipTop > 0 || q.clipBottom < 544 || q.clipLeft > 0 || q.clipRight < 960;
       if (clip != scissor) {
         if (clip)
@@ -567,7 +674,7 @@ public:
       if (clip)
         glScissor(q.clipLeft, 544 - q.clipBottom, q.clipRight - q.clipLeft, q.clipBottom - q.clipTop);
       const bool rounded = q.radius > 0.01f;
-      const bool needBlend = rounded || q.alpha < 0.998f || (q.image && !q.image->opaque);
+      const bool needBlend = turned || rounded || q.alpha < 0.998f || (q.image && !q.image->opaque);
       if (needBlend != blendOn) {
         if (needBlend)
           glEnable(GL_BLEND);
@@ -575,7 +682,31 @@ public:
           glDisable(GL_BLEND);
         blendOn = needBlend;
       }
-      if (!rounded && q.image) {
+      if (turned) {
+        if (activeProg != turnProgram) {
+          glUseProgram(turnProgram);
+          glUniform1i(turnImageLoc, 0);
+          activeProg = turnProgram;
+        }
+        if (q.image) {
+          GLuint tid = textureFor(*q.image);
+          if (tid != boundTex) {
+            glBindTexture(GL_TEXTURE_2D, tid);
+            boundTex = tid;
+          }
+          glUniform1f(turnSolidLoc, 0.0f);
+          glUniform4f(turnTintLoc, q.bright * q.mul[0], q.bright * q.mul[1], q.bright * q.mul[2], q.alpha);
+        } else {
+          glUniform1f(turnSolidLoc, 1.0f);
+          glUniform4f(turnTintLoc, q.color[0] / 255.0f, q.color[1] / 255.0f, q.color[2] / 255.0f, q.alpha);
+        }
+        glUniform4f(turnRectLoc, q.x, q.y, q.w, q.h);
+        glUniform3f(turnShapeLoc, q.w, q.h, q.radius);
+        glUniform4f(turnAngleLoc, std::cos(turnY), std::sin(turnY), std::cos(turnX), std::sin(turnX));
+        glUniform2f(turnPivotLoc, q.pivotX, q.pivotY);
+        // The light shows only while the card leans: a card at rest has none.
+        glUniform2f(turnSheenLoc, q.sheen * std::min(1.0f, 1.5f * std::hypot(v.tiltX, v.tiltY)), 0.5f + 0.35f * v.tiltX + 0.18f);
+      } else if (!rounded && q.image) {
         if (activeProg != quadTexProgram) {
           glUseProgram(quadTexProgram);
           glUniform1i(texImageLocation, 0);
@@ -586,7 +717,7 @@ public:
           glBindTexture(GL_TEXTURE_2D, tid);
           boundTex = tid;
         }
-        glUniform4f(texTintLocation, q.bright, q.bright, q.bright, q.alpha);
+        glUniform4f(texTintLocation, q.bright * q.mul[0], q.bright * q.mul[1], q.bright * q.mul[2], q.alpha);
         glUniform4f(texRectLocation, q.x, q.y, q.w, q.h);
       } else if (!rounded) {
         if (activeProg != quadSolidProgram) {
@@ -608,7 +739,7 @@ public:
             boundTex = tid;
           }
           glUniform1f(solidLocation, 0.0f);
-          glUniform4f(tintLocation, q.bright, q.bright, q.bright, q.alpha);
+          glUniform4f(tintLocation, q.bright * q.mul[0], q.bright * q.mul[1], q.bright * q.mul[2], q.alpha);
         } else {
           glUniform1f(solidLocation, 1.0f);
           glUniform4f(tintLocation, q.color[0] / 255.0f, q.color[1] / 255.0f, q.color[2] / 255.0f, q.alpha);
@@ -1356,6 +1487,22 @@ int runNativeLauncher(bool returning) {
 #endif
         };
         status();
+        // The sensor stops with this block: before a game starts, on exit and
+        // on an error.
+        MotionSensor motion;
+        // Game sizes are counted while nobody is moving around, and never
+        // while a game starts.
+        struct SizeCount {
+          UI &ui;
+          explicit SizeCount(UI &u) : ui(u) {
+#ifdef __vita__
+            ui.appFolder = "app0:";
+#endif
+            ui.startSizes();
+          }
+          ~SizeCount() { ui.stopSizes(); }
+        } sizeCount(ui);
+        Tilt tilt;
         uint32_t lastInputAt = SDL_GetTicks();
         bool gameInfoStarted = false;
         bool newsChecked = false;
@@ -1480,6 +1627,30 @@ int runNativeLauncher(bool returning) {
           double dt = std::min(0.05, (now - lastFrame) / 1000.0);
           lastFrame = now;
           bool moving = ui.animating() || view.animating();
+          // The selected card leans with the Vita (tilt.h). The scene is not
+          // built again for it: the presenter draws the same quads turned.
+          bool tiltRedraw = false;
+          if (!ui.homeActive()) {
+            tilt.reset();
+            motion.stop();
+          } else {
+            float q[4];
+            const bool on = view.gpu && ui.tiltShown();
+            tiltRedraw = tilt.update(motion.read(on, now, q) ? q : nullptr, float(dt));
+          }
+          view.tiltX = tilt.x;
+          view.tiltY = tilt.y;
+          {
+            const bool wanted = ui.page == Page::Storage || ui.page == Page::StorageGames || (ui.homeActive() && ui.home.details);
+            bool rest = !moving && !ui.welcome.active && ui.launchingName.empty() &&
+                        SDL_GetTicks() - lastInputAt > (wanted ? 400u : 2000u) &&
+                        !(ui.homeActive() && (view.pendingLoads || view.coversToMake));
+#ifdef __vita__
+            rest = rest && scanThread < 0 && !fresh && !scan.hasBenchQueue;
+#endif
+            ui.sizes->allow(rest);
+            serviced = ui.pollSizes() || serviced;
+          }
           if (ui.message != shownMessage) {
             shownMessage = ui.message;
             messageAt = now;
@@ -1625,7 +1796,7 @@ int runNativeLauncher(bool returning) {
               }
             }
           } else {
-            present(false);
+            present(tiltRedraw);
             frameStamp = SDL_GetPerformanceCounter();
 #if defined(__vita__) && defined(HARDRPG_LAUNCHER_BENCH)
             if (bench.stressMode) {
@@ -1643,7 +1814,7 @@ int runNativeLauncher(bool returning) {
           }
           // Vsync paces animation; re-check after ui.action/view.draw so a button
           // press starting an animation from idle never sleeps 12 ms before frame 2.
-          const bool stillMoving = moving || ui.animating() || view.animating();
+          const bool stillMoving = moving || tiltRedraw || ui.animating() || view.animating();
           if (!stillMoving) {
             view.warmGlyphs(4);
             SDL_Delay(12);

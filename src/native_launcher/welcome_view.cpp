@@ -181,9 +181,8 @@ const Image &View::welcomeSlide(const UI &u, int slide) {
     break;
   }
   case Welcome::MvMz: {
-    heading("MV and MZ", "MV and MZ games, in early alpha");
-    // The covers of the games tested for this release, as on What's new.
-    const Image &banner = icon("news-banner");
+    heading("MV and MZ", "MV and MZ games, in beta");
+    const Image &banner = icon("mvmz-banner");
     if (!banner.empty()) {
       int h = 132, w = banner.width * h / banner.height;
       blitScaled(banner, textX, y, std::min(w, textW), h);
@@ -191,7 +190,7 @@ const Image &View::welcomeSlide(const UI &u, int slide) {
     }
     paragraph(tr("Games like Fear & Hunger, Termina, The Coffin of Andy and Leyley and Look Outside play from the same library. "
                  "Some still run slowly or stop: every report helps decide which games get fixed first."));
-    paragraph(tr("Report a game at github.com/Asukate/mkxp-z-vita/issues, with the error from Settings, Game error history. "
+    paragraph(tr("Report a game at github.com/Asukate/HardRPG/issues, with the error from Settings, Game error history. "
                  "This guide stays in Settings, Welcome guide."),
               15, muted);
     break;

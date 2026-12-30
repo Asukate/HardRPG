@@ -1,31 +1,60 @@
 #pragma once
 // Update this metadata with each tagged release. UTC avoids locale ambiguity.
-#define HARDRPG_VERSION "0.7.5 Alpha"
-#define HARDRPG_VERSION_TAG "v0.7.5-alpha"
-#define HARDRPG_APP_VER "00.75"
-#define HARDRPG_RELEASE_UTC "2026-12-16"
+#define HARDRPG_VERSION "0.8.0 Beta"
+#define HARDRPG_VERSION_TAG "v0.8.0-beta"
+#define HARDRPG_APP_VER "00.80"
+// Set to the day of the release.
+#define HARDRPG_RELEASE_UTC "2026-12-30"
 namespace hardrpg {
+// The page that makes games smaller. The only place with its address: the
+// launcher shows it from here, and scripts/make-packer-qr.py makes the QR code
+// (launcher/ui/qr-packer.png) from this line.
+static const char *const packerSite = "https://asukate.github.io/HardRPG/packer/";
 // "What's new", shown once on the first start after updating to this
 // version (UI::offerNews). Markdown as in the release notes; empty = none.
-static const char *const releaseNewsHeadline = "Faster MV / MZ games and 15 game fixes";
-static const char *const releaseNews = R"(MV and MZ games now draw on their own CPU core, start faster and use less memory. Fear & Hunger 1 and 2 battles, menus and screen fades are faster.
+static const char *const releaseNewsHeadline = "Pokémon games run, and HardRPG is now in beta";
+static const char *const releaseNews = R"(The biggest update so far: Pokémon Essentials games, far fewer memory crashes, a web tool that makes games smaller, and dozens of reported games fixed.
 
-## Now working
+## Pokémon Essentials games
 
-- Idol of Fear, Your Turn To Die (tap to click), Noelle Does Her Best!, older MV games, Harem in Another World and Escaped Chasm (videos)
-- Vitamin Quest 2ND Attract, Princess of Zeven, Kodachi, Bible Violet, Demoness Litty and Didnapper
-- Pokémon Iberia, Reborn and Nova start
+- Uranium, Infinite Fusion, Insurgence, Reborn, Rejuvenation, Desolation, Xenoverse, Iberia and Nova
 
-## Also new
+## Smaller games: the Game Packer
 
-- Save anywhere in MV and MZ games: six save-state slots in the in-game menu (L+R+Start)
-- HardRPG's menus confirm with the button your Vita uses (Circle or Cross)
-- A CPU speed setting in Settings
-- VX Ace games start faster, and LonaRPG no longer freezes the Vita on map changes
+- Pack your own games in a browser at asukate.github.io/HardRPG: smaller, faster to copy and lighter on memory
+
+## MV and MZ
+
+- Big games such as Fear & Hunger 2 keep running when memory runs low
+- Faster scripts, maps, menus and battles
+- Melty's Quest, In Stars and Time, Once Ever After, Murder Drones: The Manor and many more now start
+
+## XP, VX and VX Ace
+
+- Monster Girl Quest! Paradox 3.06 runs
+- LonaRPG changes maps much faster
+- Faster scripts and shorter pauses
+
+## Launcher
+
+- Settings -> Storage shows what fills each card, and a game's Files tab (L or R) shows its size and saves
+- The selected game leans with the Vita (Settings -> 3D tilt turns it off)
 
 This shows once. The full notes for this version are in About.)";
 static const char *const releaseNotes[] = {
-    "0.7.5 Alpha - " HARDRPG_RELEASE_UTC,
+    "0.8.0 Beta - " HARDRPG_RELEASE_UTC,
+    "- Nine Pokemon Essentials games run (#43)",
+    "- Game Packer: smaller games, less memory",
+    "- MV/MZ: far fewer memory crashes",
+    "- MV/MZ: faster maps, menus and battles",
+    "- Dozens of reported games fixed",
+    "- Monster Girl Quest! Paradox 3.06 (#134)",
+    "- LonaRPG changes maps much faster",
+    "- XP/VX/Ace: faster scripts, rare freeze fixed",
+    "- Settings -> Storage, and a game's Files tab",
+    "- The selected game leans with the Vita",
+    "",
+    "0.7.5 Alpha - 2026-12-16",
     "- Save anywhere in MV/MZ (L+R+Start)",
     "- Faster MV and MZ games (#46 #59)",
     "- MV/MZ fixes (#44 #47 #49 #50 #63 #64)",

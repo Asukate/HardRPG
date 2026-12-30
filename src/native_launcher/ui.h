@@ -3,6 +3,7 @@
 #include "achievements.h"
 #include "art_fetch.h"
 #include "i18n.h"
+#include "game_sizes.h"
 #include "image.h"
 #include "model.h"
 #include "save_backups.h"
@@ -61,7 +62,9 @@ enum class Page {
   SaveVersions, // the kept versions of one save file
   SaveConfirm,  // restore, delete or adopt, asked first
   Backups,      // Settings: every game with backups, installed or not
-  Achievements
+  Achievements,
+  Storage,     // Settings: what fills each card, as a dashboard
+  StorageGames // from it: every game, largest first
 };
 enum class BrowseMode { Games, Rtp, Folder };
 // The home screen: a centred cover carousel over the library, with an
@@ -69,7 +72,7 @@ enum class BrowseMode { Games, Rtp, Folder };
 // covers five across; the list shows names only, with no pictures, title
 // music or game info lookups, so it starts and moves the fastest.
 struct Home {
-  enum Sort { Recent, Name, PlayTime, SortCount };
+  enum Sort { Recent, Name, PlayTime, Size, SortCount };
   enum Panel { NoPanel, Filter, Options, Artwork };
   enum Zone { Shelf, Toolbar, Top };
   enum View { Carousel, Grid, List, ViewCount };
@@ -87,6 +90,7 @@ struct Home {
   // shown full screen (-1 none).
   int shotFocus = -1, viewing = -1;
   bool achievementFocus = false;
+  bool files = false; // its Files tab instead of the Overview
   double sideAmount = 0;      // 1 while the filter panel holds the right half
   Panel panel = NoPanel;
   int panelFocus = 0;
@@ -221,6 +225,13 @@ public:
   // Launcher preferences, kept in launcher-preferences.json: the adult
   // artwork blur, the language and whether the welcome guide was seen.
   bool blurAdult = false; // off unless chosen in Settings
+  // The selected game's card leans with the Vita (tilt.h).
+  bool tiltEffect = true;
+  // A faint light passes over the card as it leans.
+  bool cardGlare = true;
+  // The effect is on and something that tilts is on screen; the motion
+  // sensor runs only then.
+  bool tiltShown() const;
   bool welcomeSeen = false;
   // Sound: interface sounds and each game's title music while it is
   // highlighted, with their levels (0-100).
@@ -271,6 +282,7 @@ public:
   // Screenshots in the details panel as last drawn: how many, and where.
   mutable int shotsShown = 0;
   mutable int shotHit[4][4] = {};
+  mutable int detailsTabHit[2][4] = {}; // Overview and Files, as drawn
   mutable int gridScroll = 0;
   // The list view's scroll, in pixels from its first row.
   mutable int listScroll = 0;
@@ -394,9 +406,12 @@ public:
   void cheatRequest(const char *cmd, int row);
   // PC-98 games have no crash rescue (their runtimes keep no quick save).
   // RPG Maker 2000/2003 (EasyRPG) sets its own CPU speed and writes no power
-  // log, so it has neither row.
+  // log, so it has neither row. Faster scripts is for the Ruby games (XP, VX
+  // and VX Ace), so MV/MZ games end one row earlier.
   int metricsRows() const {
-    return gameOptions && gameEntry.version == formatPC98 ? 2 : gameOptions && gameEntry.version == 4 ? 4 : 6;
+    if (!gameOptions)
+      return 7;
+    return gameEntry.version == formatPC98 ? 2 : gameEntry.version == 4 ? 4 : gameEntry.version > 4 ? 6 : 7;
   }
   // The menu opened over a running game (L+R+Start or the corner icon): the
   // game's page with Resume, Controls, Display, Audio, Performance and speed
@@ -407,6 +422,9 @@ public:
   void openInGame(const Entry &);
   // Set when a setting changed, so the game applies it; the host clears it.
   bool inGameChanged = false;
+  // Set in-game when tap-to-walk was turned on but the running game's custom
+  // movement is not supported by the tap-to-walk adapter.
+  bool tapToWalkUnsupported = false;
   // Opens the game settings of model.list[index].
   void openGameMenu(size_t index);
   // "Remove from library" takes the game off the list, then asks about its
@@ -612,6 +630,17 @@ public:
   // too, so everything that waits for that sheet waits for it.
   bool releaseIsSupport = false, supportFromNews = false;
   void openSupport(bool fromNews);
+  // "Make games smaller": the packer's page, with its QR code. Between the
+  // news and Support HardRPG once per update, from About (Square), and after
+  // the error report of an unpacked game that ran out of memory.
+  enum class PackerFrom { News, About, Crash };
+  bool releaseIsPacker = false;
+  PackerFrom packerFrom = PackerFrom::About;
+  void openPacker(PackerFrom);
+  // After an update nothing closes the packer's page for these seconds:
+  // it lies between pages people know and press through.
+  static constexpr double packerWaitSeconds = 3;
+  double packerWait = 0;
   std::string controlLabel(int row) const;
   // A touch zone's name on the pad page ("Top left").
   std::string zoneName(int row) const;
@@ -637,7 +666,57 @@ public:
   // Touch on the sheets (every screen but home).
   void sheetTouch(int x, int y);
   // Rows on the settings page; the last is Exit.
-  int settingsRows() const { return 14; }
+  int settingsRows() const { return 17; }
+  // The room games take (storage.cpp). Counting runs on its own thread
+  // between startSizes and stopSizes, while sizes->allow() lets it.
+  std::unique_ptr<GameSizes> sizes;
+  GameSizes::Results counted;
+  std::string appFolder;     // the installed app, for HardRPG's own size
+  bool sizesCounting = false;
+  int sizesLeft = 0;
+  HomeListStamp sizesStamp;
+  void startSizes();
+  void stopSizes();
+  void queueSizes(bool recount);
+  bool pollSizes(); // true when the screen shows something new
+  // The files a game is made of, and what they hold together with the saves
+  // kept elsewhere for it.
+  std::vector<std::string> sizePaths(const Entry &) const;
+  std::map<std::string, std::string> unpacked; // the ZIP games' unpacked copies
+  enum class Counted { NotYet, Unreadable, Yes };
+  Counted gameTally(const Entry &, GameSizes::Tally &) const;
+  const GameSizes::Saves *gameSaves(const Entry &) const; // null: not looked for yet
+  int64_t gameBytes(const Entry &) const; // -1 not counted yet, -2 not readable
+  // Focuses the game with this key on home, if it is shown.
+  bool focusGame(const std::string &id);
+  struct StorageRow {
+    Entry entry;
+    std::string id;
+    int64_t bytes;
+  };
+  struct StorageCard {
+    std::string root;
+    int64_t games;
+    CardSpace space;
+    bool ours; // HardRPG's own files are on it
+  };
+  // Everything the dashboard adds up.
+  struct StorageSums {
+    int games = 0, collections = 0, saves = 0;
+    int notCounted = 0, unreadable = 0, savesMissing = 0;
+    GameSizes::Tally all;
+    std::vector<std::pair<int, int64_t>> engines; // Entry::version (-1: collections), largest first
+    int64_t own = 0; // HardRPG itself
+  } storageSums;
+  std::vector<Entry> storageGames;
+  std::vector<StorageRow> storageRows;
+  std::vector<StorageCard> storageCards;
+  int64_t storageTotal = 0;
+  void openStorage();
+  void openStorageGames();
+  void countOwn(); // HardRPG's own files, after the games
+  void refreshStorage();
+  void storageAction(Button);
   // Rows on the Sound page.
   static constexpr int soundRows = 4;
   void changeSound(int step, bool reset = false);

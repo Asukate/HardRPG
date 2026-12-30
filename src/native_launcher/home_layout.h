@@ -14,8 +14,9 @@ constexpr int viewX = 14, addX = 70, addW = 170, searchX = 840, filterX = 896, b
 constexpr int tabH = 40, tabPad = 38;
 // Carousel.
 constexpr int cardW = 154, cardH = 231, cardGap = 172, cardPush = 52;
-constexpr int shelfX = 480, shelfY = 284, detailsShelfX = 182, detailsShelfY = 280;
-constexpr double focusScale = 1.4, detailsScale = 1.25;
+// In details the cover fills the height between the top bar and the buttons.
+constexpr int shelfX = 480, shelfY = 284, detailsShelfX = 182, detailsShelfY = 249;
+constexpr double focusScale = 1.4, detailsScale = 1.53;
 constexpr int captionY = 457;
 // Grid.
 constexpr int gridCols = 5, gridGapX = 22, gridGapY = 18, gridTop = 150, gridLabel = 22;
@@ -26,7 +27,8 @@ constexpr int listX = 36, listW = 960 - 2 * listX, listTop = 126, listRowH = 37,
 constexpr int listBottom = listTop + listRowH * listRows;
 // Details panel; its Play and Options buttons sit under the cover.
 constexpr int detailsX = 344, detailsY = 70, detailsBottom = 494;
-constexpr int playX = 33, playY = 434, playW = 129, optionsX = 170, optionsW = 161, buttonH = 51;
+// Play and Options are the same width, side by side under the cover.
+constexpr int playX = 33, playY = 434, playW = 145, optionsX = 186, optionsW = 145, buttonH = 51;
 // Its screenshots, four across along the bottom of the panel.
 constexpr int shotW = 135, shotH = 76, shotGap = 12, shotY = detailsBottom - shotH;
 constexpr int progressW = 4 * shotW + 3 * shotGap, progressH = 48;
@@ -64,10 +66,18 @@ struct SheetGeom {
 };
 constexpr int wideSheetX = 16, wideSheetW = 928, wideSheetTitleY = 64, wideSheetTop = 132, wideSheetRowH = 48;
 constexpr int wideRtpRowH = 56, keysRowsShown = 5;
+// Pages whose rows are explained in a few lines underneath show fewer rows,
+// so that the text has room.
+constexpr int metricsRowsShown = 5, settingsRowsShown = 6;
 // The menu over a running game (its first page): six taller rows; its help
 // is one line just above the hint bar.
 constexpr int inGameMenuRowH = 56, inGameMenuFooterY = hintsY - 26;
 constexpr int rescueRowW = 520, rescuePreviewGap = 24, rescuePreviewH = 288;
+// The storage dashboard: totals beside the title, a bar for each card, then
+// panels down to the hint bar. Its list of all games: taller rows.
+constexpr int storageTop = 126, storagePanelsBottom = hintsY - 4, storageRowsShown = 6;
+inline int storageCardH(int cards) { return cards > 2 ? 64 : 87; }
+inline int storagePanelsTop(int cards) { return storageTop + std::max(1, cards) * storageCardH(cards) + (cards > 2 ? 0 : 2); }
 // The "What's new" picture: text lines it covers (25 px each).
 constexpr int newsBannerLines = 8;
 // Seven rows (with Cheats) are a little shorter, eight (with Save anywhere)

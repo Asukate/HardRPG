@@ -663,6 +663,40 @@ void View::dropArt() {
   loader.reset();
 }
 
+// Quads from first on turn in 3D with the tilt about px,py and move with
+// it as one piece; the cover gets the light streak. Only the GPU presenter
+// tilts. On home that is the selected card about its own centre; in details
+// the whole panel (cover, text, buttons, screenshots) about the panel's centre.
+void View::tiltCard(size_t first, double px, double py) {
+  if (!gpu)
+    return;
+  for (size_t k = first; k < scene.size(); ++k) {
+    scene[k].turn = true;
+    scene[k].depth = 1;
+    scene[k].pivotX = float(px), scene[k].pivotY = float(py);
+  }
+}
+
+// The 3D edge under a title: darker ruby copies of the image's first rows
+// (rows tall), drawn behind it and shifted against the tilt.
+void View::extrudeTitle(const Image &img, double x, double y, int rows, double alpha, float depth) {
+  if (!gpu || img.empty() || alpha <= 0.004)
+    return;
+  const int n = 5;
+  for (int k = n; k >= 1; --k) {
+    double a = double(k) / n;
+    Quad q;
+    q.image = &img;
+    q.x = float(x), q.y = float(y), q.w = float(img.width), q.h = float(img.height);
+    q.alpha = float(alpha);
+    q.depth = depth;
+    q.extrude = float(k);
+    q.mul = {{float((150 - 90 * a) / 255), float((18 - 12 * a) / 255), float((34 - 22 * a) / 255)}};
+    q.clipTop = int(std::floor(y)), q.clipBottom = int(std::ceil(y + rows));
+    scene.push_back(q);
+  }
+}
+
 void View::buildHome(const UI &u) {
 #if defined(__vita__) && defined(HARDRPG_LAUNCHER_BENCH)
   drawProfile = DrawProfile{};
@@ -856,11 +890,18 @@ void View::buildHome(const UI &u) {
         continue;
       }
       auto &a = artFor(u, u.model.list[list[i]], o.first);
+      size_t cardFirst = scene.size();
       solid({0, 0, 0}, r.x + 4, r.y + r.h - 4, r.w - 8, 10, 0.28 * alpha, 5);
       if (a.cover.empty())
         solid({28, 28, 31}, r.x, r.y, r.w, r.h, alpha, 8);
       else
         quad(&a.cover, r.x, r.y, r.w, r.h, alpha, 0.78 + 0.22 * r.nearness, 8);
+      if (i == target) {
+        for (size_t k = cardFirst; k < scene.size(); ++k)
+          if (scene[k].image)
+            scene[k].sheen = u.cardGlare ? 1 : 0;
+        tiltCard(cardFirst, r.x + r.w / 2 + (480 - r.x - r.w / 2) * details, r.y + r.h / 2 + (282 - r.y - r.h / 2) * details);
+      }
     }
     // The ruby mark under the focused card, and the caption.
 #if defined(__vita__) && defined(HARDRPG_LAUNCHER_BENCH)
@@ -870,7 +911,7 @@ void View::buildHome(const UI &u) {
     if (details < 1) {
       auto r = card(target, u.home.position, details, side);
       double fadeOut = 1 - details;
-      solid(ruby, r.x + r.w / 2 - 22, r.y + r.h + 7, 44, 3, fadeOut, 1);
+      solid(ruby, r.x + r.w / 2 - 22, r.y + r.h + 7, 44, 3, fadeOut, 1)->depth = 1.1f;
       std::string title = current ? current->name : tr("Add games");
       bool fav = current && u.favourites.count(u.entryKey(*current));
       std::string sub = tr("Scan a folder on your memory card");
@@ -909,8 +950,11 @@ void View::buildHome(const UI &u) {
         }
       }
       double cx = 480 + (sideShelfX - 480) * side;
-      if (!ce.image.empty() && fadeOut > 0.004)
-        quad(&ce.image, std::floor(cx - ce.image.width / 2.0 + 0.5), captionY, ce.image.width, ce.image.height, fadeOut);
+      if (!ce.image.empty() && fadeOut > 0.004) {
+        double capX = std::floor(cx - ce.image.width / 2.0 + 0.5);
+        extrudeTitle(ce.image, capX, captionY, 36, fadeOut, 1.1f);
+        quad(&ce.image, capX, captionY, ce.image.width, ce.image.height, fadeOut)->depth = 1.1f;
+      }
     }
 #if defined(__vita__) && defined(HARDRPG_LAUNCHER_BENCH)
     drawProfile.caption = profMs(tCap);
@@ -1006,6 +1050,12 @@ void View::buildHome(const UI &u) {
             solid(ruby, lx, ly + gridLabel + 2, 34, 2, gridAlpha);
         }
       }
+      if (sel && i != count) {
+        for (size_t k = first; k < scene.size(); ++k)
+          if (scene[k].image)
+            scene[k].sheen = u.cardGlare ? 1 : 0;
+        tiltCard(first, gx + w / 2 + (480 - gx - w / 2) * details, gy + h / 2 + (282 - gy - h / 2) * details);
+      }
       if (!(sel && details > 0.01))
         for (size_t k = first; k < scene.size(); ++k) {
           scene[k].clipTop = clipTop;
@@ -1054,7 +1104,11 @@ void View::buildHome(const UI &u) {
 #if defined(__vita__) && defined(HARDRPG_LAUNCHER_BENCH)
     auto tAch = profMark();
 #endif
-    const auto &progress = u.detailsAchievements(*current, !loader);
+    const bool files = u.home.files;
+    const auto &found = u.detailsAchievements(*current, !loader);
+    // The Files tab has the panel to itself.
+    const GameAchievements none;
+    const auto &progress = files ? none : found;
     if (loader && !u.cachedAchievements.count(u.entryKey(*current))) {
       ArtLoader::Request r;
       r.key = u.entryKey(*current);
@@ -1075,13 +1129,16 @@ void View::buildHome(const UI &u) {
 #if defined(__vita__) && defined(HARDRPG_LAUNCHER_BENCH)
     drawProfile.detailsAch = profMs(tAch);
 #endif
-    const bool hasShots = !a.shots.empty() || a.hasShots;
+    const bool hasShots = !files && (!a.shots.empty() || a.hasShots);
     const int progressTop = progressY(hasShots);
     const int detH = std::max(1, (progress.available ? progressTop - 6 : !hasShots ? detailsBottom : shotY - 12) - detailsY);
-    std::string key = u.entryKey(*current) + "|" + std::to_string(fav) + "|" + std::to_string(stat.seconds) + "|" +
+    const int64_t bytes = u.gameBytes(*current);
+    std::string key = u.entryKey(*current) + "|" + (files ? gameFilesKey(u, *current) : std::string()) + "|" + std::to_string(fav) + "|" + std::to_string(stat.seconds) + "|" +
                       std::to_string(stat.last) + "|" + std::to_string(a.logo.id) + "|" + a.info + "|" +
-                      std::to_string(int(hasShots)) + "|" + std::to_string(progress.available) + "|" + languageCode(language());
+                      std::to_string(int(hasShots)) + "|" + std::to_string(progress.available) + "|" + (bytes < 0 ? "" : sizeText(bytes)) +
+                      "|" + languageCode(language());
     if (beginLayer(detailsLayer, key, width - detailsX - 16, detH)) {
+      detailsLayer.image.linear = true; // it turns with the tilt
       int w = width - detailsX - 40;
       // Facts downloaded with the artwork, blended from several sources.
       std::string released, developer, publisher, genres, description, sources, heading = current->name;
@@ -1127,7 +1184,30 @@ void View::buildHome(const UI &u) {
         blitScaled(icon("star-24:ruby"), fx, y + 1, 16, 16);
         label(fx + 20, y, tr("Favourite"), 15, rubyHi);
       }
-      y += 22;
+      y += 34;
+      // Overview and Files, switched with L and R.
+      {
+        label(0, y + 5, "L", 13, faint);
+        const char *names[] = {"Overview", "Files"};
+        int tx = 22;
+        rect(0, y + 28, w, 1, white, 34);
+        for (int i = 0; i < 2; ++i) {
+          const bool on = files == (i == 1);
+          const int tw = measure(tr(names[i]), 20, true);
+          label(tx, y, tr(names[i]), 20, on ? white : muted, 255, true);
+          if (on)
+            rect(tx, y + 26, tw, 3, ruby, 255, 1);
+          int *hit = u.detailsTabHit[i];
+          hit[0] = detailsX + tx - 12, hit[1] = detailsY + y - 12, hit[2] = tw + 24, hit[3] = 48;
+          tx += tw + 24;
+        }
+        label(tx - 8, y + 5, "R", 13, faint);
+      }
+      y += 40;
+      if (files) {
+        gameFiles(u, *current, y, w, detH);
+        endLayer();
+      } else {
       std::string credits = genres;
       if (!publisher.empty() && publisher != developer)
         credits += (credits.empty() ? "" : "  \xc2\xb7  ") + trf("Published by {}", {publisher});
@@ -1135,18 +1215,19 @@ void View::buildHome(const UI &u) {
         label(0, y, credits, 13, faint, 255, false, -1, w);
         y += 20;
       }
-      y += 12;
+      y += 4;
       struct Fact {
         std::string value, name;
       } facts[] = {{playtime(stat.seconds, false), tr("Play time")},
                    {lastPlayed(stat.last), tr("Last played")},
                    {current->kind == Kind::Zip ? "ZIP" : tr(current->kind == Kind::Folder ? "Collection" : "Folder"), tr("Source")},
-                   {engineName(current->version), tr("Engine")}};
+                   {engineName(current->version), tr("Engine")},
+                   {bytes == -1 ? std::string("...") : bytes < 0 ? "?" : sizeText(bytes), tr("Size")}};
       int fx = 0;
       for (auto &f : facts) {
         label(fx, y, f.value, 23, white, 255, true);
         label(fx, y + 29, f.name, 12, faint);
-        fx += std::max(110, measure(f.value, 23, true) + 34);
+        fx += std::max(96, measure(f.value, 23, true) + 30);
       }
       y += 58;
       // The folder line sits above the screenshots, or at the bottom.
@@ -1164,8 +1245,15 @@ void View::buildHome(const UI &u) {
       label(0, by - 20, sources.empty() ? current->node.path() : current->node.path() + "  \xc2\xb7  " + trf("details from {}", {sources}), 12, faint,
             255, false, -1, w);
       endLayer();
+      }
     }
-    layerQuad(detailsLayer, std::floor(detailsX + (1 - details) * 24 + 0.5), detailsY, details);
+    // Everything in the panel turns and moves as one piece with the cover.
+    size_t panelFirst = scene.size();
+    {
+      double dx = std::floor(detailsX + (1 - details) * 24 + 0.5);
+      extrudeTitle(detailsLayer.image, dx, detailsY, a.logo.empty() ? 50 : a.logo.height + 4, details, 1);
+      layerQuad(detailsLayer, dx, detailsY, details);
+    }
     if (progress.available) {
       const auto earned = std::to_string(progress.earned);
       const auto total = std::to_string(progress.total);
@@ -1173,6 +1261,7 @@ void View::buildHome(const UI &u) {
       std::string progressKey = earned + "|" + total + "|" + languageCode(language());
       const int x = detailsX + int((1 - details) * 24);
       if (beginLayer(progressLayer, progressKey, progressW, progressH)) {
+        progressLayer.image.linear = true; // it turns with the tilt
         rect(0, 0, progressW, progressH, {31, 31, 37}, 255, 6);
         const int y = progress.total ? 6 : 12;
         label(14, y, tr("Achievements"), 19, white);
@@ -1196,18 +1285,17 @@ void View::buildHome(const UI &u) {
     }
     // Play and Options, under the cover.
     if (beginLayer(buttonsLayer, std::string("buttons|") + languageCode(language()), optionsX + optionsW - playX, buttonH)) {
-      int ox = optionsX - playX, iy = (buttonH - 30) / 2;
+      buttonsLayer.image.linear = true; // it turns with the tilt
+      int ox = optionsX - playX;
       rect(0, 0, playW, buttonH, ruby, 255, 7);
-      blit(icon(confirmGlyph("btn-cross@30")), 12, iy);
-      label(50, (buttonH - 22) / 2, tr("Play"), 20, white, 255, false, -1, playW - 56);
+      label(playW / 2, (buttonH - 22) / 2, tr("Play"), 20, white, 255, false, 0, playW - 16);
       rect(ox, 0, optionsW, buttonH, white, 31, 7);
-      blit(icon("btn-triangle@30"), ox + 12, iy);
-      label(ox + 50, (buttonH - 22) / 2, tr("Options"), 20, white, 255, false, -1, optionsW - 56);
+      label(ox + optionsW / 2, (buttonH - 22) / 2, tr("Options"), 20, white, 255, false, 0, optionsW - 16);
       endLayer();
     }
     layerQuad(buttonsLayer, playX, std::floor(playY + (1 - details) * 16 + 0.5), details);
     // The screenshots; the focused one is ringed. Each opens full screen.
-    u.shotsShown = int(std::min<size_t>(4, a.shots.size()));
+    u.shotsShown = files ? 0 : int(std::min<size_t>(4, a.shots.size()));
     for (int i = 0; i < u.shotsShown; ++i) {
       int sx = detailsX + int((1 - details) * 24) + i * (shotW + shotGap);
       u.shotHit[i][0] = sx, u.shotHit[i][1] = shotY, u.shotHit[i][2] = shotW, u.shotHit[i][3] = shotH;
@@ -1220,6 +1308,7 @@ void View::buildHome(const UI &u) {
       q.w = float(shotW), q.h = float(shotH), q.alpha = float(details), q.radius = 4;
       scene.push_back(q);
     }
+    tiltCard(panelFirst, 480, 282);
   } else
     u.shotsShown = 0;
 #if defined(__vita__) && defined(HARDRPG_LAUNCHER_BENCH)
@@ -1468,7 +1557,7 @@ void View::buildList(const UI &u, const std::vector<size_t> &list, int target) {
         label(30, 2, tr("Add games"), 19, white);
         endLayer();
       }
-      quad(&listAddLayer.image, nameX, y + (listRowH - nameH) / 2.0, listAddLayer.image.width, nameH, 1, sel ? 1 : 0.7);
+      quad(&listAddLayer.image, nameX, y + (listRowH - nameH) / 2, listAddLayer.image.width, nameH, 1, sel ? 1 : 0.7);
       continue;
     }
     auto &e = u.model.list[list[size_t(i)]];
@@ -1485,17 +1574,27 @@ void View::buildList(const UI &u, const std::vector<size_t> &list, int target) {
       label(0, 1, tagText, 14, comingSoon(v) ? rubyHi : faint);
       endLayer();
     }
-    quad(&tag.image, tagRight - tag.image.width, y + (listRowH - 20) / 2.0, tag.image.width, 20);
+    quad(&tag.image, tagRight - tag.image.width, y + (listRowH - 20) / 2, tag.image.width, 20);
     // A favourite's star sits in the margin left of the row, so every name
     // starts in the same place.
     if (fav) {
       const Image &star = icon("star-24:ruby");
       quad(&star, listX - 24, y + (listRowH - 18) / 2.0, 18, 18);
     }
-    // The name.
-    int maxW = listW - 16 - 150;
+    int maxW = listW - 16 - 230;
     auto &row = listNames[id];
     row.used = frameNumber;
+    // The game's size, in a column of its own left of the engine.
+    const int64_t bytes = u.gameBytes(e);
+    if (bytes >= 0) {
+      auto text = sizeText(bytes);
+      if (beginLayer(row.size, text, measure(text, 14) + 4, 20)) {
+        label(0, 1, text, 14, muted);
+        endLayer();
+      }
+      quad(&row.size.image, tagRight - 118 - row.size.image.width, y + (listRowH - 20) / 2, row.size.image.width, 20);
+    }
+    // The name.
     std::string key = e.name + "|" + lang;
     if (row.layer.key != key) {
       int full = measure(e.name, 19);
@@ -1504,7 +1603,7 @@ void View::buildList(const UI &u, const std::vector<size_t> &list, int target) {
       label(0, 2, e.name, 19, white, 255, false, -1, maxW);
       endLayer();
     }
-    double ny = y + (listRowH - nameH) / 2.0;
+    double ny = y + (listRowH - nameH) / 2; // whole pixels keep the letters sharp
     if (sel && row.cut && marquee(id, e.name, maxW, nameX, ny, nameH, quad))
       continue;
     quad(&row.layer.image, nameX, ny, row.layer.image.width, nameH, 1, sel ? 1 : 0.72);
@@ -1673,8 +1772,11 @@ void View::homePanels(const UI &u, const std::vector<size_t> &list) {
       }
       // Narrow tiles (and tiles with an icon) put the small line under the title.
       bool stacked = !sub.empty() && (iconName || tw < 200);
-      label(lx, ty + (stacked ? 4 : 10), title, 18, on ? white : off ? faint : Color{207, 207, 211}, 255, true, -1,
-            tx + tw - lx - (!sub.empty() && !stacked ? measure(sub, 11) + 16 : iconName ? 6 : 16));
+      const int room = tx + tw - lx - (!sub.empty() && !stacked ? measure(sub, 11) + 16 : iconName ? 6 : 16);
+      int size = 18; // "2000/2003" is a little wide for a quarter of the panel
+      while (size > 15 && measure(title, size, true) > room)
+        --size;
+      label(lx, ty + (stacked ? 4 : 10) + (18 - size) / 2, title, size, on ? white : off ? faint : Color{207, 207, 211}, 255, true, -1, room);
       if (!sub.empty() && !stacked)
         label(tx + tw - 10, ty + 19, sub, 11, faint, 255, false, 1);
       if (stacked)
@@ -1682,26 +1784,26 @@ void View::homePanels(const UI &u, const std::vector<size_t> &list) {
     };
     int sy = y + 50;
     section(sy, "Order by");
-    const char *sortNames[] = {"Last played", "Name", "Play time"};
-    const char *sortIcons[] = {"sort-recent-24", "sort-name-24", "sort-time-24"};
-    const char *down[] = {"Newest first", "A to Z", "Most first"}, *up[] = {"Oldest first", "Z to A", "Least first"};
-    int tw3 = (inner - 12) / 3;
+    const char *sortNames[] = {"Last played", "Name", "Play time", "Size"};
+    const char *sortIcons[] = {"sort-recent-24", "sort-name-24", "sort-time-24", "sort-size-24"};
+    const char *down[] = {"Newest first", "A to Z", "Most first", "Largest first"},
+               *up[] = {"Oldest first", "Z to A", "Least first", "Smallest first"};
+    // Sorts two across; engines four: XP, VX, VX Ace, 2000/2003 / MV, MZ, Dante 98.
+    const int tw2 = (inner - 6) / 2, engineCols = 4, tw4 = (inner - 6 * (engineCols - 1)) / engineCols;
     for (int i = 0; i < Home::SortCount; ++i) {
       bool on = u.home.sort == i;
-      tile(filterEngineCount + 2 + i, x + i * (tw3 + 6), sy + 18, tw3, on, false, tr(sortNames[i]),
+      tile(filterEngineCount + 2 + i, x + (i % 2) * (tw2 + 6), sy + 18 + (i / 2) * 46, tw2, on, false, tr(sortNames[i]),
            on ? std::string(u.home.direction > 0 ? "\xe2\x86\x93 " : "\xe2\x86\x91 ") + tr(u.home.direction > 0 ? down[i] : up[i]) : "", sortIcons[i]);
     }
-    sy += 70;
+    sy += 24 + (Home::SortCount + 1) / 2 * 46;
     section(sy, "Engines");
-    int tw2 = (inner - 6) / 2;
-    // Three across: XP, VX, VX Ace / 2000/2003, MV, MZ / Dante 98.
     for (int i = 0; i < filterEngineCount; ++i) {
       int f = filterEngineFormat(i), n = perEngine[f];
       bool hidden = u.home.hiddenEngines & (1u << f);
-      tile(i, x + (i % 3) * (tw3 + 6), sy + 18 + (i / 3) * 46, tw3, !hidden, hidden, engineName(f),
+      tile(i, x + (i % engineCols) * (tw4 + 6), sy + 18 + (i / engineCols) * 46, tw4, !hidden, hidden, engineName(f),
            n == 1 ? std::string(tr("1 game")) : trf("{} games", {std::to_string(n)}), nullptr);
     }
-    sy += 26 + (filterEngineCount + 2) / 3 * 46;
+    sy += 24 + (filterEngineCount + engineCols - 1) / engineCols * 46;
     section(sy, "Only show");
     tile(filterEngineCount, x, sy + 18, tw2, u.home.favouritesOnly, false, std::string("     ") + tr("Favourites"),
          favs == 1 ? std::string(tr("1 game")) : trf("{} games", {std::to_string(favs)}), nullptr);
@@ -1750,7 +1852,10 @@ void View::homeHints(const UI &u, const std::vector<size_t> &list) {
   } else if (u.home.details) {
     const bool hasProgress = u.home.target < int(list.size()) &&
                              u.detailsAchievements(u.model.list[list[u.home.target]], !loader).available;
-    if (u.home.shotFocus >= 0) {
+    if (u.home.files) {
+      left = {{"btn-cross-26", tr("Play"), Button::Cross}, {"btn-circle-26", tr("Back"), Button::Circle}, {"btn-triangle-26", tr("Options"), Button::Triangle}};
+      right = {{"L R", tr("Overview"), Button::R}};
+    } else if (u.home.shotFocus >= 0) {
       left = {{"btn-cross-26", tr("View"), Button::Cross}, {"btn-circle-26", tr("Back"), Button::Circle}};
       right = {{nullptr, tr(hasProgress ? "Up: achievements" : "Up: game details"), Button::None}};
     } else if (u.home.achievementFocus && hasProgress) {
@@ -1758,7 +1863,8 @@ void View::homeHints(const UI &u, const std::vector<size_t> &list) {
       right = {{nullptr, tr(u.shotsShown ? "Down: screenshots" : "Up: game details"), Button::None}};
     } else {
       left = {{"btn-cross-26", tr("Play"), Button::Cross}, {"btn-circle-26", tr("Back"), Button::Circle}, {"btn-triangle-26", tr("Options"), Button::Triangle}};
-      right = {{nullptr, tr(hasProgress ? "Down: achievements" : u.shotsShown ? "Down: screenshots" : "Other games"), Button::None}};
+      right = {{nullptr, tr(hasProgress ? "Down: achievements" : u.shotsShown ? "Down: screenshots" : "Other games"), Button::None},
+               {"L R", tr("Files"), Button::R}};
     }
   } else {
     left = {{"btn-cross-26", tr(add ? "Add games" : u.home.list() ? "Play" : "Details"), Button::Cross}};

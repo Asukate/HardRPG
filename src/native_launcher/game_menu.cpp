@@ -153,6 +153,9 @@ bool GameMenu::open(const std::string &configPath, bool gpu) {
     ui->rescueNote = rescueNote;
     ui->saveStates = saveStates && cheat;
     ui->openInGame(playing);
+#ifdef __vita__
+    ui->tapToWalkUnsupported = vitaTapToWalkStatus() < 0;
+#endif
     std::unique_ptr<View> view(new View("app0:/font.ttf"));
     view->overlay = true;
     view->gpu = gpu; // true: quads only, the engine draws them

@@ -263,6 +263,10 @@ void UI::loadHome() {
         newsSeen = o.at("newsSeen").as_string();
       if (o.count("autoGameInfo") && o.at("autoGameInfo").is_boolean())
         autoGameInfo = o.at("autoGameInfo").as_boolean();
+      if (o.count("tiltEffect") && o.at("tiltEffect").is_boolean())
+        tiltEffect = o.at("tiltEffect").as_boolean();
+      if (o.count("cardGlare") && o.at("cardGlare").is_boolean())
+        cardGlare = o.at("cardGlare").as_boolean();
       setConfirmButton(o.count("confirmButton") && o.at("confirmButton").is_string()
                            ? confirmButtonFromCode(o.at("confirmButton").as_string())
                            : ConfirmSystem);
@@ -310,6 +314,8 @@ void UI::savePreferences() {
   o["homeStartView"] = std::string(startView >= 0 ? viewNames[startView] : "last");
   o["homeGrid"] = lastView == Home::Grid; // read by 0.4.0
   o["autoGameInfo"] = autoGameInfo;
+  o["tiltEffect"] = tiltEffect;
+  o["cardGlare"] = cardGlare;
   o["confirmButton"] = std::string(confirmButtonCode(confirmButton()));
   o["menuSounds"] = menuSounds;
   o["menuSoundVolume"] = Json::integer_type(effectsVolume);
@@ -399,6 +405,7 @@ std::vector<size_t> UI::homeList() const {
     size_t index;
     Activity stat;
     std::string name;
+    int64_t bytes;
   };
   std::vector<Row> rows;
   rows.reserve(model.list.size());
@@ -413,12 +420,21 @@ std::vector<size_t> UI::homeList() const {
       continue;
     if (home.favouritesOnly && !favourites.count(k))
       continue;
-    rows.push_back({i, stat, home.sort == Home::Name ? lower(e.name) : std::string()});
+    rows.push_back({i, stat, home.sort == Home::Name ? lower(e.name) : std::string(), -1});
   }
   // Stable sorts keep the library order between equal games.
   if (home.sort == Home::Name)
     std::stable_sort(rows.begin(), rows.end(), [&](const Row &a, const Row &b) { return home.direction * a.name.compare(b.name) < 0; });
-  else if (home.sort == Home::PlayTime)
+  else if (home.sort == Home::Size) {
+    // Games not counted yet come last either way round.
+    for (auto &r : rows)
+      r.bytes = gameBytes(model.list[r.index]);
+    std::stable_sort(rows.begin(), rows.end(), [&](const Row &a, const Row &b) {
+      if ((a.bytes < 0) != (b.bytes < 0))
+        return b.bytes < 0;
+      return home.direction > 0 ? a.bytes > b.bytes : a.bytes < b.bytes;
+    });
+  } else if (home.sort == Home::PlayTime)
     std::stable_sort(rows.begin(), rows.end(), [&](const Row &a, const Row &b) {
       return home.direction > 0 ? a.stat.seconds > b.stat.seconds : a.stat.seconds < b.stat.seconds;
     });
@@ -761,7 +777,7 @@ void UI::homeAction(Button b) {
   }
   // Move down from the game to achievement progress and then screenshots.
   // The details panel shows in the carousel and the grid.
-  if (home.details && home.zone == Home::Shelf && !home.list() && home.target < count) {
+  if (home.details && !home.files && home.zone == Home::Shelf && !home.list() && home.target < count) {
     const auto &entry = model.list[list[home.target]];
     const bool hasProgress = detailsAchievements(entry).available;
     if (home.achievementFocus) {
@@ -876,6 +892,7 @@ void UI::homeAction(Button b) {
     // plays it, as tapping does. The list and collections open at once.
     if (hasDetails && home.target < count && !home.details && model.list[list[home.target]].kind != Kind::Folder) {
       home.details = true;
+      home.files = false;
       detailsAchievementKey.clear();
     } else
       launchTarget();
@@ -883,6 +900,7 @@ void UI::homeAction(Button b) {
   case Button::Square:
     if (hasDetails && home.target < count && model.list[list[home.target]].kind != Kind::Folder) {
       home.details = !home.details;
+      home.files = false;
       if (home.details)
         detailsAchievementKey.clear();
     }
@@ -906,6 +924,12 @@ void UI::homeAction(Button b) {
     break;
   case Button::L:
   case Button::R:
+    if (home.details && hasDetails && home.target < count) {
+      home.files = !home.files;
+      home.achievementFocus = false;
+      home.shotFocus = -1;
+      break;
+    }
     switchTab(b == Button::L ? -1 : 1);
     break;
   case Button::Select:
@@ -1042,9 +1066,15 @@ void UI::homeTap(int x, int y) {
     return;
   }
   if (home.details && !home.list() && home.target < count) {
+    for (int i = 0; i < 2; ++i)
+      if (home.files != (i == 1) &&
+          inside(x, y, detailsTabHit[i][0], detailsTabHit[i][1], detailsTabHit[i][2], detailsTabHit[i][3])) {
+        homeAction(Button::R);
+        return;
+      }
     const auto &entry = model.list[list[home.target]];
     const int xStart = detailsX + int((1 - home.detailsAmount) * 24);
-    if (inside(x, y, xStart, progressY(shotsShown > 0), progressW, progressH) &&
+    if (!home.files && inside(x, y, xStart, progressY(shotsShown > 0), progressW, progressH) &&
         detailsAchievements(entry).available) {
       openDetailsAchievements(entry);
       return;
@@ -1109,6 +1139,7 @@ void UI::homeTap(int x, int y) {
     openBrowser(BrowseMode::Games);
   else if (!home.details) {
     home.details = true;
+    home.files = false;
     detailsAchievementKey.clear();
   } else {
     home.achievementFocus = false;
@@ -1198,10 +1229,17 @@ bool UI::homePointer(int state, int x, int y, uint32_t ms) {
   return true;
 }
 
+bool UI::tiltShown() const {
+  return tiltEffect && homeActive() && !home.list() && home.panel == Home::NoPanel && home.viewing < 0 &&
+         launchingName.empty() && homeEntry();
+}
+
 bool UI::animating() const {
   // The guide's slides animate for a moment; the view previews keep moving.
   if (welcome.active)
     return welcome.amount < 1 || welcome.clock < 2.5 || welcome.slide == Welcome::View;
+  if (releaseIsPacker && packerWait > 0)
+    return true;
   if (!homeActive())
     return false;
   return home.dragging || std::fabs(home.target - home.position) > 0.002 ||
@@ -1211,6 +1249,8 @@ bool UI::animating() const {
 }
 
 void UI::tick(double seconds) {
+  if (releaseIsPacker && packerWait > 0)
+    packerWait -= seconds;
   if (welcome.active) {
     welcome.clock += seconds;
     // A slide change takes about a quarter of a second.

@@ -48,8 +48,21 @@ public:
     std::array<int, 3> color{{0, 0, 0}};
     int clipTop = 0, clipBottom = height; // rows outside are not drawn
     int clipLeft = 0, clipRight = width;  // and columns
+    // Tilt (the Vita's motion sensor; the GPU presenter only). depth: how
+    // far the quad shifts with the tilt, in units of tiltPx (0 stays put).
+    // turn: the quad turns in 3D about pivot (the selected card, or the
+    // whole details panel as one piece). extrude: one of the copies behind
+    // a title that make its 3D edge, shifted against the tilt. sheen: the
+    // strength of the light streak across a turning card. mul tints an image.
+    float depth = 0, extrude = 0, sheen = 0;
+    bool turn = false;
+    float pivotX = 0, pivotY = 0;
+    std::array<float, 3> mul{{1, 1, 1}};
   };
   std::vector<Quad> scene;
+  // The tilt the scene is drawn with, -1..1 on each axis (already turned
+  // to face the player), and how many pixels a full tilt moves depth 1.
+  float tiltX = 0, tiltY = 0, tiltPx = 6, tiltTurn = 5.4f;
   // Single-pass GPU home background (hero crossfade + analytic scrims + ruby
   // edge tints) drawn opaque without blending to cut SGX543 full-screen overdraw.
   struct HomeBackground {
@@ -198,6 +211,8 @@ private:
   bool beginLayer(Layer &, const std::string &key, int w, int h);
   void endLayer();
   void buildHome(const UI &);
+  void tiltCard(size_t first, double px, double py);
+  void extrudeTitle(const Image &, double x, double y, int rows, double alpha, float depth);
   void composite();
   std::map<std::string, Art> art;
   std::map<std::string, Image> icons;
@@ -227,8 +242,21 @@ private:
   // Every screen other than home: a header, rows and notes (sheet_view.cpp).
   void buildSheet(const UI &);
   std::vector<std::string> wrap(const std::string &, int size, int width, bool display = false);
+  // The storage numbers (storage_view.cpp).
+  void shareBar(int x, int y, int w, int h, const std::vector<std::pair<int64_t, std::array<int, 3>>> &parts);
+  std::vector<std::string> wrapPath(const std::string &, int size, int width);
+  std::string gameFilesKey(const UI &, const Entry &) const;
+  void gameFiles(const UI &, const Entry &, int y, int w, int bottom);
+  std::string storageStatus(const UI &) const;
+  void storageDashboard(const UI &);
   std::map<std::string, Layer> rowCache;
-  Layer headerLayer, notesLayer, bodyLayer, supportLayer;
+  Layer headerLayer, notesLayer, bodyLayer, supportLayer, packerLayer;
+
+public:
+  // How far the notes reach over the last row, in pixels: 0 when they fit.
+  int notesOver = 0;
+
+private:
   // The achievements page (sheet_view.cpp): the header with the game's cover
   // and progress, and the list of rows with their icons, scrolled by
   // UI::achievementScroll. Icons are read when their row first shows.
@@ -251,7 +279,7 @@ private:
   // The list view: each game's name as a small layer, made when its row is
   // first shown and forgotten once many rows have scrolled away.
   struct ListRow {
-    Layer layer;
+    Layer layer, size;
     uint64_t used = 0;
     bool cut = false; // the name did not fit and ends in "..."
   };
