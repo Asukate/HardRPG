@@ -16,6 +16,7 @@ global_link_args = ['-Wl,--defsym=__sce_headroom=0x1000']
 global_args = ['-DMKXPZ_BUILD_MESON',
     '-DMKXPZ_VERSION="@0@"'.format(meson.project_version()),
     '-DMKXPZ_GIT_HASH="@0@"'.format(git_hash),
+    '-DMKXPZ_RUBY_PATCH_ID="@0@"'.format(import('fs').hash('deps/ruby-vita-a2d396e-clean.patch', 'sha256')),
     '-DHAVE_NANOSLEEP', '-DGLES2_HEADER', '-DMKXPZ_INIT_GL_LATER',
     '-Wno-non-virtual-dtor', '-Wno-reorder', '-Wno-uninitialized',
     '-Wno-unknown-pragmas', '-Wno-stringop-truncation']

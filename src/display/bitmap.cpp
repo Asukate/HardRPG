@@ -45,6 +45,7 @@
 #include <psp2/io/stat.h>
 #include <psp2/kernel/threadmgr.h>
 extern "C" void *vglGetTexDataPointerByID(unsigned int texture);
+extern "C" void vglDrainPurgeRing(void);
 extern "C" void vitaBeginPixelTransfer(const void *pixels);
 extern "C" void vitaEndPixelTransfer(void);
 extern "C" void vitaAllowMappedTexture(int allowed);
@@ -224,6 +225,12 @@ static size_t parkedBytes = 0;
 static unsigned parkedCount = 0;
 /* RAM held by the compressed copies of parked images. */
 static size_t parkCopyBytes = 0;
+/* Monotonic access sequence for within-frame LRU when minIdle == 0. */
+static uint32_t parkUseSeq = 0;
+/* Suppresses reloadable 16-bit file-image RAM copies while the C heap is
+ * fragmented (signaled by freeForRetry calling vitaDropReloadableParkCopies). */
+static unsigned parkCopySuppressUntil = 0;
+static unsigned parkCopyHeapDrops = 0;
 
 /* Dithered 16-bit file images (Vita).
  *
@@ -398,6 +405,23 @@ struct BitmapPrivate
      * kept in RAM and will throw an error if they're used in
      * any context other than as Tilesets */
     SDL_Surface *megaSurface;
+    struct MegaPage
+    {
+        int index;
+        unsigned lastFrame;
+        IntRect rect;
+        std::unique_ptr<Bitmap> bitmap;
+    };
+    std::vector<MegaPage> megaPages;
+    uint32_t megaPageEpoch = 1;
+    void clearMegaPages()
+    {
+        if (!megaPages.empty())
+        {
+            megaPages.clear();
+            ++megaPageEpoch;
+        }
+    }
     
     /* A cached version of the bitmap in client memory, for
      * getPixel calls. Is invalidated any time the bitmap
@@ -471,6 +495,9 @@ struct BitmapPrivate
     bool parked32 = false;
     unsigned useFrame = 0;
     unsigned writeFrame = 0;
+    uint32_t useSeq = 0;
+    /* contentVersion at which parkTarget rejected this bitmap as incompressible. */
+    uint32_t parkTargetFailVer = ~0u;
     /* While parked: the texture's 16-bit pixels run-length coded (see
      * Park::keepCopy), so the restore needs no file read or decode. Empty
      * when the image did not compress well or the copy budget was full. */
@@ -515,6 +542,7 @@ struct BitmapPrivate
         pixman_region32_init(&tainted);
         useFrame = cpuFrame;
         writeFrame = cpuFrame;
+        useSeq = ++parkUseSeq;
 #ifdef __vita__
         if (!parkOwnerThread)
             parkOwnerThread = sceKernelGetThreadId();
@@ -524,6 +552,7 @@ struct BitmapPrivate
     
     ~BitmapPrivate()
     {
+        clearMegaPages();
         allBitmapList.erase(allIter);
         if (parked)
         {
@@ -604,7 +633,8 @@ struct BitmapPrivate
         return result != PIXMAN_REGION_OUT;
     }
     
-    void bindTexture(ShaderBase &shader, bool substituteLoresSize = true, bool allowImageCrop = false)
+    void bindTexture(ShaderBase &shader, bool substituteLoresSize = true, bool allowImageCrop = false,
+                     bool markShown = true)
     {
         if (selfHires) {
             selfHires->bindTex(shader, substituteLoresSize);
@@ -623,7 +653,8 @@ struct BitmapPrivate
         }
         /* Sampling this bitmap as a texture observes its pixels. */
         ensureResident(this);
-        everShown = true;
+        if (markShown)
+            everShown = true;
         clearRead(this);
         if (imageCrop.active() && !allowImageCrop)
             cpuPromote(this);
@@ -746,6 +777,7 @@ struct BitmapPrivate
     {
         ++contentVersion;
         writeFrame = cpuFrame;
+        clearMegaPages();
         if (surface && freeSurface)
             dropReadback();
         
@@ -1229,6 +1261,11 @@ static void cpuPromote(BitmapPrivate *p)
 {
 #ifdef __vita__
     ensureResident(p);
+    if (p->imageCrop.active() && (p->imageCrop.logicalWidth > glState.caps.maxTexSize ||
+                                  p->imageCrop.logicalHeight > glState.caps.maxTexSize))
+        throw Exception(Exception::MKXPError,
+                        "This operation requires a full GPU texture for bitmap %dx%d; the texture limit is %d",
+                        p->imageCrop.logicalWidth, p->imageCrop.logicalHeight, glState.caps.maxTexSize);
     if (bandsCurrent(p))
     {
         const ImageCrop logical = p->imageCrop;
@@ -2237,11 +2274,12 @@ static bool parkable(const BitmapPrivate *p)
  * eligible, and only when they RLE-compress cleanly into a lossless copy. */
 static bool parkableTarget(const BitmapPrivate *p)
 {
-    return !p->parked && !p->parkPin && !p->gl.fmt16 && p->gl.tex != TEX::ID(0) && p->gl.fbo != FBO::ID(0) &&
+    return !p->parked && !p->parkPin && !p->gl.fmt16 && p->gl.tex != TEX::ID(0) &&
            !p->cpu && p->bands.empty() && !p->animation.enabled && !p->selfHires &&
            !p->selfLores && !p->megaSurface && !p->pendingClear && p->fileKey.empty() &&
+           p->parkTargetFailVer != p->contentVersion &&
            size_t(p->gl.width) * p->gl.height >= 65536u &&
-           p->gl.fbo != FBO::boundFramebufferID;
+           (p->gl.fbo == FBO::ID(0) || p->gl.fbo != FBO::boundFramebufferID);
 }
 
 /* At most this much RAM for compressed copies; a copy may be at most
@@ -2377,12 +2415,14 @@ static void keepCopy(BitmapPrivate *p)
     stats.copyReadMs += double(SDL_GetPerformanceCounter() - t0) * 1000.0 / double(SDL_GetPerformanceFrequency());
     std::vector<uint16_t> &out = p->parkCopy;
     out.clear();
+    bool ok = tryCode;
+    try
+    {
     if (tryCode)
         out.reserve(std::min(limit, size_t(4096)));
     size_t litAt = SIZE_MAX; /* index of the open literal header */
     uint16_t prev = 0;
     size_t runLen = 0;
-    bool ok = tryCode;
     auto flushRun = [&]()
     {
         while (runLen)
@@ -2441,6 +2481,11 @@ static void keepCopy(BitmapPrivate *p)
     }
     if (ok)
         flushRun();
+    }
+    catch (const std::bad_alloc &)
+    {
+        ok = false;
+    }
     bool raw = false;
     if (!ok || out.size() > limit)
     {
@@ -2594,6 +2639,8 @@ static size_t parkTarget(BitmapPrivate *p, bool &finishedGpu)
         }
         if (est * size_t(h) / 16 > limit + limit / 4)
         {
+            if (limit == maxWords)
+                p->parkTargetFailVer = p->contentVersion;
             ++stats.copySkippedCode;
             ++stats.copyRefused;
             return 0;
@@ -2602,6 +2649,7 @@ static size_t parkTarget(BitmapPrivate *p, bool &finishedGpu)
     std::vector<uint32_t> &out = p->parkCopy32;
     out.clear();
     bool ok = true;
+    bool oom = false;
     try
     {
     out.reserve(std::min(limit, size_t(4096)));
@@ -2670,12 +2718,15 @@ static size_t parkTarget(BitmapPrivate *p, bool &finishedGpu)
     catch (const std::bad_alloc &)
     {
         ok = false;
+        oom = true;
     }
     const double ms = double(SDL_GetPerformanceCounter() - t0) * 1000.0 / double(SDL_GetPerformanceFrequency());
     stats.copyMs += ms;
     stats.maxCopyMs = std::max(stats.maxCopyMs, ms);
     if (!ok || out.empty() || out.size() > limit)
     {
+        if (!oom && limit == maxWords)
+            p->parkTargetFailVer = p->contentVersion;
         std::vector<uint32_t>().swap(out);
         ++stats.copyRefused;
         return 0;
@@ -2761,10 +2812,13 @@ static bool expandCopy32(const BitmapPrivate *p, uint32_t *dst, size_t dstPitch)
     return y == h && x == 0;
 }
 
-static size_t park(BitmapPrivate *p)
+static size_t park(BitmapPrivate *p, bool allowCopy = true)
 {
     const size_t bytes = size_t(p->gl.width) * p->gl.height * 2;
-    keepCopy(p);
+    /* Skip reloadable RAM copies during emergency same-frame OOM parks or
+     * while the C heap is fragmented (freeForRetry drops them immediately). */
+    if (allowCopy && (int)(cpuFrame - parkCopySuppressUntil) >= 0)
+        keepCopy(p);
     p->dropReadback();
     TEXFBO old = p->gl;
     shState->texPool().releaseUncached(old);
@@ -2792,14 +2846,18 @@ static size_t parkIdle(size_t freeNow, size_t want, unsigned minIdle, unsigned m
     for (BitmapPrivate *p : allBitmapList)
         if (cpuFrame - p->useFrame >= (p->everShown ? minIdleShown : minIdle) && parkable(p))
             candidates.push_back(p);
-    /* Never-shown images first, then the least recently used. */
+    /* Never-shown images first, then the least recently used (including
+     * within-frame access order when minIdle == 0). */
     std::sort(candidates.begin(), candidates.end(),
               [](const BitmapPrivate *a, const BitmapPrivate *b)
               {
                   if (a->everShown != b->everShown)
                       return !a->everShown;
-                  return a->useFrame < b->useFrame;
+                  if (a->useFrame != b->useFrame)
+                      return a->useFrame < b->useFrame;
+                  return a->useSeq < b->useSeq;
               });
+    const bool allowCopy = minIdle > 0;
     size_t parked = 0;
     unsigned n = 0;
     unsigned nTargets = 0;
@@ -2807,7 +2865,7 @@ static size_t parkIdle(size_t freeNow, size_t want, unsigned minIdle, unsigned m
     {
         if (freeNow + parked >= want)
             break;
-        parked += park(p);
+        parked += park(p, allowCopy);
         ++n;
     }
     /* If file images alone did not restore headroom and caller allows target
@@ -2828,7 +2886,9 @@ static size_t parkIdle(size_t freeNow, size_t want, unsigned minIdle, unsigned m
                   {
                       if (a->everShown != b->everShown)
                           return !a->everShown;
-                      return a->useFrame < b->useFrame;
+                      if (a->useFrame != b->useFrame)
+                          return a->useFrame < b->useFrame;
+                      return a->useSeq < b->useSeq;
                   });
         bool finishedGpu = false;
         for (BitmapPrivate *p : targets)
@@ -2856,14 +2916,27 @@ static size_t parkIdle(size_t freeNow, size_t want, unsigned minIdle, unsigned m
 #endif
 } // namespace Park
 
+static size_t clearComposePartsOnly();
+
 #ifdef __vita__
 extern "C" bool vitaDropReloadableParkCopies(size_t needBytes)
 {
-    if (!parkCopyBytes || parkListBusy || !parkOwnerThread || sceKernelGetThreadId() != parkOwnerThread)
+    /* C heap just failed an allocation: stop making new reloadable 16-bit RAM
+     * copies for a cooldown window even if parkCopyBytes is currently 0, so
+     * keepCopy does not fragment the heap and spend seconds copying textures
+     * that freeForRetry immediately drops. */
+    ++parkCopyHeapDrops;
+    const unsigned cooldown = (parkCopyHeapDrops >= 2 && Park::stats.copyRestores == 0) ? 3600u : 600u;
+    parkCopySuppressUntil = cpuFrame + cooldown;
+    if (parkListBusy || !parkOwnerThread || sceKernelGetThreadId() != parkOwnerThread)
         return false;
     parkListBusy = 1;
-    const size_t target = std::max<size_t>(needBytes, 4u << 20);
-    const size_t freed = Park::evictFileCopies(target, true);
+    size_t freed = clearComposePartsOnly();
+    if (parkCopyBytes)
+    {
+        const size_t target = std::max<size_t>(needBytes, 4u << 20);
+        freed += Park::evictFileCopies(target, true);
+    }
     parkListBusy = 0;
     return freed > 0;
 }
@@ -2874,6 +2947,7 @@ extern "C" bool vitaDropReloadableParkCopies(size_t needBytes)
 static void ensureResident(BitmapPrivate *p)
 {
     p->useFrame = cpuFrame;
+    p->useSeq = ++parkUseSeq;
 #ifdef __vita__
     if (!p->parked)
         return;
@@ -3181,6 +3255,374 @@ size_t Bitmap::parkForRoom(size_t wantFree, unsigned minIdleFrames)
 #endif
 }
 
+static bool drainFreedGpu = true;
+static bool bltNoShown = true;
+static bool cpuSheetCompose = true; /* rgss-off.txt: cpu-sheet-compose */
+
+void Bitmap::setDrainFreedGpu(bool on)
+{
+    drainFreedGpu = on;
+}
+
+void Bitmap::setBltNoShown(bool on)
+{
+    bltNoShown = on;
+}
+
+void Bitmap::setCpuSheetCompose(bool on)
+{
+    cpuSheetCompose = on;
+}
+
+bool Bitmap::cpuSheetComposeEnabled()
+{
+    return cpuSheetCompose;
+}
+
+namespace SheetCompose
+{
+struct Span
+{
+    uint16_t y, x, len;
+    uint32_t offset;
+};
+
+struct SparsePart
+{
+    int width = 0, height = 0;
+    bool allOpaque = true;
+    size_t memBytes = 0;
+    std::vector<Span> spans;
+    std::vector<uint32_t> pixels;
+};
+
+#ifdef __vita__
+constexpr size_t maxCacheBytes = 10u << 20;
+constexpr size_t minHeapFloor = 16u << 20;
+#else
+constexpr size_t maxCacheBytes = 32u << 20;
+#endif
+
+struct CacheEntry
+{
+    std::string key;
+    std::shared_ptr<SparsePart> part;
+};
+
+static std::list<CacheEntry> lruList;
+static std::unordered_map<std::string, std::list<CacheEntry>::iterator> lruMap;
+static size_t cacheBytes = 0;
+static SDL_Surface *scratchSurface = nullptr;
+static size_t scratchPixels = 0;
+static bool composing = false;
+
+static uint32_t *ensureScratchCanvas(size_t needPixels)
+{
+    if (scratchSurface && scratchPixels >= needPixels)
+        return static_cast<uint32_t *>(scratchSurface->pixels);
+    if (scratchSurface)
+    {
+        SDL_FreeSurface(scratchSurface);
+        scratchSurface = nullptr;
+        scratchPixels = 0;
+    }
+    const int sw = 1024;
+    const int sh = static_cast<int>((needPixels + 1023u) / 1024u);
+    SDL_Surface *s = SDL_CreateRGBSurface(0, sw, sh, 32,
+                                          0x000000FFu, 0x0000FF00u,
+                                          0x00FF0000u, 0xFF000000u);
+    if (!s)
+        return nullptr;
+    if (s->pitch != sw * 4)
+    {
+        SDL_FreeSurface(s);
+        return nullptr;
+    }
+    scratchSurface = s;
+    scratchPixels = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+    return static_cast<uint32_t *>(scratchSurface->pixels);
+}
+
+static std::string normKey(const std::string &name)
+{
+    std::string k = name;
+    for (char &c : k)
+        c = (c == '\\') ? '/' : char(std::tolower(static_cast<unsigned char>(c)));
+    while (k.compare(0, 2, "./") == 0)
+        k.erase(0, 2);
+    const size_t slash = k.rfind('/'), dot = k.rfind('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+        k.resize(dot);
+    return k;
+}
+
+static size_t clearPartsOnly()
+{
+    const size_t freed = cacheBytes;
+    lruMap.clear();
+    lruList.clear();
+    cacheBytes = 0;
+    return freed;
+}
+
+static void clearCache()
+{
+    clearPartsOnly();
+    if (!composing && scratchSurface)
+    {
+        SDL_FreeSurface(scratchSurface);
+        scratchSurface = nullptr;
+        scratchPixels = 0;
+    }
+}
+
+static void evictFor(size_t needBytes)
+{
+    while (!lruList.empty() && cacheBytes + needBytes > maxCacheBytes)
+    {
+        const CacheEntry &oldest = lruList.back();
+        cacheBytes -= oldest.part->memBytes;
+        lruMap.erase(oldest.key);
+        lruList.pop_back();
+    }
+}
+
+static bool hasPart(const char *filename)
+{
+    if (!filename || !*filename)
+        return false;
+    return lruMap.find(normKey(filename)) != lruMap.end();
+}
+
+static std::shared_ptr<SparsePart> extractSparse(SDL_Surface *s)
+{
+    int offX = 0, offY = 0;
+    int logW = s->w, logH = s->h;
+#ifdef __vita__
+    SDL_VitaImageCrop dc;
+    const bool packedCrop = SDL_VitaGetImageCrop(s, &dc);
+    if (packedCrop)
+    {
+        offX = dc.x;
+        offY = dc.y;
+        logW = dc.logicalWidth;
+        logH = dc.logicalHeight;
+    }
+    else
+#endif
+    {
+        BitmapPrivate::ensureFormat(s, SDL_PIXELFORMAT_ABGR8888);
+    }
+
+    auto part = std::make_shared<SparsePart>();
+    part->width = logW;
+    part->height = logH;
+    const int sw = s->w, sh = s->h;
+    const uint8_t *base = static_cast<const uint8_t *>(s->pixels);
+    const size_t pitch = static_cast<size_t>(s->pitch);
+
+    for (int ry = 0; ry < sh; ++ry)
+    {
+        const uint32_t *row = reinterpret_cast<const uint32_t *>(base + size_t(ry) * pitch);
+        const uint16_t dstY = static_cast<uint16_t>(ry + offY);
+        int x = 0;
+        while (x < sw)
+        {
+            /* Skip runs of transparent pixels (most part sheets are ~97% transparent). */
+            while (x + 4 <= sw)
+            {
+                if (((row[x] | row[x + 1] | row[x + 2] | row[x + 3]) >> 24) != 0)
+                    break;
+                x += 4;
+            }
+            while (x < sw && (row[x] >> 24) == 0)
+                ++x;
+            if (x >= sw)
+                break;
+            const int x0 = x;
+            const uint32_t offset = static_cast<uint32_t>(part->pixels.size());
+            while (x < sw && (row[x] >> 24) != 0)
+            {
+                const uint32_t px = row[x];
+                if ((px >> 24) != 255)
+                    part->allOpaque = false;
+                part->pixels.push_back(px);
+                ++x;
+            }
+            const int len = x - x0;
+            if (len > 0)
+                part->spans.push_back({dstY, static_cast<uint16_t>(x0 + offX), static_cast<uint16_t>(len), offset});
+        }
+    }
+    part->spans.shrink_to_fit();
+    part->pixels.shrink_to_fit();
+    part->memBytes = sizeof(SparsePart) + part->spans.capacity() * sizeof(Span) +
+                     part->pixels.capacity() * sizeof(uint32_t);
+    return part;
+}
+
+static std::shared_ptr<SparsePart> loadPart(const std::string &filename)
+{
+    const std::string k = normKey(filename);
+    auto it = lruMap.find(k);
+    if (it != lruMap.end())
+    {
+        lruList.splice(lruList.begin(), lruList, it->second);
+        return it->second->part;
+    }
+
+    SDL_Surface *surf = nullptr;
+#ifdef __vita__
+    AssetPrefetch::FileInfo pfInfo;
+    surf = AssetPrefetch::takeImage(filename, &pfInfo);
+#endif
+    if (!surf)
+    {
+        BitmapOpenHandler handler;
+        try
+        {
+            FrameProfile::Scope decode(FrameProfile::ImageReadDecode);
+            AssetPrefetch::ForegroundLoad first;
+            shState->fileSystem().openRead(handler, filename.c_str());
+        }
+        catch (const Exception &e)
+        {
+            if (e.type == Exception::NoFileError)
+                return nullptr;
+            throw;
+        }
+        if (handler.gif)
+            return nullptr;
+        if (!handler.error.empty())
+            throw Exception(Exception::SDLError, "Error loading image '%s': %s",
+                            filename.c_str(), handler.error.c_str());
+        if (!handler.surface)
+            throw Exception(Exception::SDLError, "Error loading image '%s': %s",
+                            filename.c_str(), SDL_GetError());
+        surf = handler.surface;
+    }
+
+#ifdef __vita__
+    if (SDL_VitaGetImageBands(surf))
+    {
+        SDL_FreeSurface(surf);
+        return nullptr;
+    }
+#endif
+
+    std::shared_ptr<SparsePart> part;
+    try
+    {
+        part = extractSparse(surf);
+    }
+    catch (const std::bad_alloc &)
+    {
+        SDL_FreeSurface(surf);
+        clearCache();
+        throw Exception(Exception::SDLError, "Out of memory decoding sparse part '%s'", filename.c_str());
+    }
+    SDL_FreeSurface(surf);
+
+    bool canKeep = part->memBytes <= maxCacheBytes / 4;
+#ifdef __vita__
+    if (canKeep)
+    {
+        const size_t kfree = Park::kernelUserFree();
+        if (Park::heapFree() < minHeapFloor + part->memBytes ||
+            (kfree > 0 && kfree < (12u << 20)))
+            canKeep = false;
+    }
+#endif
+    if (canKeep)
+    {
+        evictFor(part->memBytes);
+        if (cacheBytes + part->memBytes <= maxCacheBytes)
+        {
+            /* A failed allocation here must not empty the lists being changed
+             * (vitaDropReloadableParkCopies). */
+#ifdef __vita__
+            const int wasBusy = parkListBusy;
+            parkListBusy = 1;
+#endif
+            bool listed = false;
+            try
+            {
+                lruList.push_front({k, part});
+                listed = true;
+                lruMap[k] = lruList.begin();
+                cacheBytes += part->memBytes;
+            }
+            catch (const std::bad_alloc &)
+            {
+                /* Not kept; the sheet is still built from this copy. */
+                if (listed)
+                    lruList.pop_front();
+            }
+#ifdef __vita__
+            parkListBusy = wasBusy;
+#endif
+        }
+    }
+    return part;
+}
+} // namespace SheetCompose
+
+static size_t clearComposePartsOnly()
+{
+    return SheetCompose::clearPartsOnly();
+}
+
+static inline uint32_t sheetOver(uint32_t d, uint32_t s, uint32_t opacity)
+{
+    const uint32_t sa8 = s >> 24;
+    if (sa8 == 0 || opacity == 0)
+        return d;
+    if (opacity == 255 && sa8 == 255)
+        return s;
+    const float co1 = (static_cast<float>(sa8) * (1.0f / 255.0f)) *
+                      (static_cast<float>(opacity) * (1.0f / 255.0f));
+    const uint32_t da8 = d >> 24;
+    if (da8 == 0)
+    {
+        const uint32_t ra = static_cast<uint32_t>(std::nearbyintf(co1 * 255.0f));
+        return ra ? ((s & 0x00FFFFFFu) | (ra << 24)) : 0u;
+    }
+    const float co2 = (static_cast<float>(da8) * (1.0f / 255.0f)) * (1.0f - co1);
+    const float ra = co1 + co2;
+    if (ra <= 0.0f)
+        return 0u;
+    const float inv = 1.0f / ra;
+    const uint32_t r = static_cast<uint32_t>(std::nearbyintf(
+        (co1 * static_cast<float>(s & 0xFFu) + co2 * static_cast<float>(d & 0xFFu)) * inv));
+    const uint32_t g = static_cast<uint32_t>(std::nearbyintf(
+        (co1 * static_cast<float>((s >> 8) & 0xFFu) + co2 * static_cast<float>((d >> 8) & 0xFFu)) * inv));
+    const uint32_t b = static_cast<uint32_t>(std::nearbyintf(
+        (co1 * static_cast<float>((s >> 16) & 0xFFu) + co2 * static_cast<float>((d >> 16) & 0xFFu)) * inv));
+    const uint32_t a = static_cast<uint32_t>(std::nearbyintf(ra * 255.0f));
+    return (r > 255u ? 255u : r) | ((g > 255u ? 255u : g) << 8) |
+           ((b > 255u ? 255u : b) << 16) | ((a > 255u ? 255u : a) << 24);
+}
+
+bool Bitmap::hasComposePart(const char *filename)
+{
+    return SheetCompose::hasPart(filename);
+}
+
+void Bitmap::releaseComposePartCache()
+{
+    SheetCompose::clearCache();
+}
+
+void Bitmap::drainFreedGpuStorage()
+{
+#ifdef __vita__
+    if (!drainFreedGpu)
+        return;
+    shState->texPool().clearCache();
+    vglDrainPurgeRing();
+#endif
+}
+
 bool Bitmap::trimReusedImages(size_t wantFree)
 {
     bool dropped = false;
@@ -3303,14 +3745,25 @@ bool texReclaimOnOOM(size_t bytes, int tier)
         if (Park::parkIdle(0, want, 2, 2, true, 2) > 0)
             return true;
     }
+    /* Before evicting same-frame textures, drain vitaGL's deferred purge ring
+     * so storage already deleted by GC/disposals on this frame returns first. */
+    if (drainFreedGpu)
+    {
+        const size_t before = vitaGraphicsFreeBytes();
+        vglDrainPurgeRing();
+        if (vitaGraphicsFreeBytes() > before && vitaGraphicsFreeBytes() >= bytes + (4u << 20))
+            return true;
+    }
     /* Last resort before throwing MKXPError: reclaim unpinned reloadable 16-bit
      * file images even if touched on this frame (e.g. source parts already
      * blitted during a single-frame map character build) and unpinned targets
-     * from earlier frames (>= 1 frame idle). vitaGL's unsafe allocator drains
-     * the deferred purge ring on retry after glFinish(). */
+     * from earlier frames (>= 1 frame idle). */
     if (Park::parkIdle(0, want, 0, 0, true, 1) > 0)
     {
-        gl.Finish();
+        if (drainFreedGpu)
+            vglDrainPurgeRing();
+        else
+            gl.Finish();
         return true;
     }
     return freed;
@@ -3928,6 +4381,123 @@ Bitmap::Bitmap(TEXFBO &other)
     p->addTaintedArea(rect());
 }
 
+Bitmap::Bitmap(TEXFBO owned, bool)
+{
+    p = new BitmapPrivate(this);
+    p->gl = owned;
+    p->addTaintedArea(rect());
+}
+
+Bitmap *Bitmap::composeLayers(int width, int height, const std::vector<ComposeLayer> &layers)
+{
+    if (width <= 0 || height <= 0)
+        throw Exception(Exception::RGSSError, "failed to create bitmap");
+    if (!cpuSheetCompose || shState->config().enableHires ||
+        width > glState.caps.maxTexSize || height > glState.caps.maxTexSize)
+        return nullptr;
+
+    const size_t totalPixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    uint32_t *canvas = SheetCompose::ensureScratchCanvas(totalPixels);
+    if (!canvas)
+    {
+        SheetCompose::clearCache();
+        canvas = SheetCompose::ensureScratchCanvas(totalPixels);
+        if (!canvas)
+            throw Exception(Exception::SDLError, "Out of memory composing %dx%d bitmap", width, height);
+    }
+
+    struct ComposeGuard {
+        ComposeGuard() { SheetCompose::composing = true; }
+        ~ComposeGuard() { SheetCompose::composing = false; }
+    } composeGuard;
+
+    std::memset(canvas, 0, totalPixels * sizeof(uint32_t));
+
+    bool canvasTainted = false;
+    std::vector<uint8_t> bmpScratch;
+
+    for (const ComposeLayer &layer : layers)
+    {
+        const int opacity = clamp(layer.opacity, 0, 255);
+        if (opacity == 0)
+            continue;
+
+        if (!layer.filename.empty())
+        {
+            std::shared_ptr<SheetCompose::SparsePart> part = SheetCompose::loadPart(layer.filename);
+            if (!part)
+                continue;
+            if (part->spans.empty())
+                continue;
+
+            const bool fastCopy = (!canvasTainted || part->allOpaque) && opacity == 255;
+            for (const SheetCompose::Span &sp : part->spans)
+            {
+                if (sp.y >= height)
+                    break;
+                if (sp.x >= width)
+                    continue;
+                const int len = std::min<int>(sp.len, width - sp.x);
+                uint32_t *dst = canvas + static_cast<size_t>(sp.y) * width + sp.x;
+                const uint32_t *src = part->pixels.data() + sp.offset;
+                if (fastCopy)
+                {
+                    std::memcpy(dst, src, static_cast<size_t>(len) * sizeof(uint32_t));
+                }
+                else if (!canvasTainted)
+                {
+                    for (int i = 0; i < len; ++i)
+                    {
+                        const uint32_t out = sheetOver(0u, src[i], static_cast<uint32_t>(opacity));
+                        if (out)
+                            dst[i] = out;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < len; ++i)
+                    {
+                        const uint32_t s = src[i];
+                        if (opacity == 255 && (s >> 24) == 255)
+                            dst[i] = s;
+                        else
+                            dst[i] = sheetOver(dst[i], s, static_cast<uint32_t>(opacity));
+                    }
+                }
+            }
+            canvasTainted = true;
+        }
+        else if (layer.bitmap && !layer.bitmap->isDisposed())
+        {
+            const uint8_t *srcPixels = nullptr;
+            int srcPitch = 0;
+            if (!layer.bitmap->dllReadPixels(bmpScratch, &srcPixels, &srcPitch) || !srcPixels)
+                continue;
+            const int bw = std::min(layer.bitmap->width(), width);
+            const int bh = std::min(layer.bitmap->height(), height);
+            for (int y = 0; y < bh; ++y)
+            {
+                const uint32_t *src = reinterpret_cast<const uint32_t *>(srcPixels + static_cast<size_t>(y) * srcPitch);
+                uint32_t *dst = canvas + static_cast<size_t>(y) * width;
+                for (int x = 0; x < bw; ++x)
+                {
+                    const uint32_t s = src[x];
+                    if ((s >> 24) == 0)
+                        continue;
+                    if ((!canvasTainted || (s >> 24) == 255) && opacity == 255)
+                        dst[x] = s;
+                    else
+                        dst[x] = sheetOver(dst[x], s, static_cast<uint32_t>(opacity));
+                }
+            }
+            canvasTainted = true;
+        }
+    }
+
+    TEXFBO tex = shState->texPool().requestImage(width, height, canvas);
+    return new Bitmap(tex, true);
+}
+
 Bitmap::Bitmap(SDL_Surface *imgSurf, SDL_Surface *imgSurfHires, bool forceMega)
 {
 
@@ -3968,8 +4538,10 @@ void Bitmap::initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool for
      * ordinary full texture first, as for a cropped image. */
     if (const SDL_VitaImageBands *bandInfo = SDL_VitaGetImageBands(imgSurf))
     {
-        if (hiresBitmap || forceMega || bandInfo->logicalWidth > glState.caps.maxTexSize ||
-            bandInfo->logicalHeight > glState.caps.maxTexSize)
+        bool tooWide = false;
+        for (int i = 0; i < bandInfo->count; ++i)
+            tooWide = tooWide || bandInfo->band[i].width > glState.caps.maxTexSize;
+        if (hiresBitmap || forceMega || tooWide)
         {
             delete hiresBitmap;
             SDL_FreeSurface(imgSurf);
@@ -4016,8 +4588,8 @@ void Bitmap::initFromSurface(SDL_Surface *imgSurf, Bitmap *hiresBitmap, bool for
     const bool alreadyPacked = SDL_VitaGetImageCrop(imgSurf, &decodedCrop);
     if (alreadyPacked)
     {
-        if (hiresBitmap || forceMega || decodedCrop.logicalWidth > glState.caps.maxTexSize ||
-            decodedCrop.logicalHeight > glState.caps.maxTexSize)
+        if (hiresBitmap || forceMega || decodedCrop.width > glState.caps.maxTexSize ||
+            decodedCrop.height > glState.caps.maxTexSize)
         {
             delete hiresBitmap;
             SDL_FreeSurface(imgSurf);
@@ -4441,6 +5013,131 @@ void Bitmap::drawExternalTexture(unsigned int glTexture, int texWidth, int texHe
     p->onModified();
 }
 
+void Bitmap::skewRows(const Bitmap &source, double tanAngle)
+{
+    guardDisposed();
+    if (source.isDisposed())
+        return;
+    const int sw = source.width(), sh = source.height();
+    const int dw = width(), dh = height();
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || tanAngle == 0.0)
+        return;
+
+    ensureResident(p);
+    ScopedParkPin pinDst(p);
+    ensureResident(source.p);
+    ScopedParkPin pinSrc(source.p);
+
+    const bool simple = !hasHires() && !source.hasHires() && !source.megaSurface() &&
+                        !source.isAnimated() && source.p != p;
+
+    /* If destination is a fresh CPU bitmap and source is already on the GPU,
+     * promote dest once instead of reading back or promoting mid-loop. */
+    if (simple && p->cpu && !source.p->cpu && !cpuOversized(p))
+    {
+        try
+        {
+            cpuPromote(p);
+        }
+        catch (const Exception &)
+        {
+        }
+    }
+
+    if (simple && !p->cpu && !source.p->cpu)
+    {
+        clearRead(source.p);
+        clearRead(p);
+        const IntRect fullDst(0, 0, dw, dh);
+        if (!p->touchesTaintedArea(fullDst))
+        {
+            FrameProfile::Scope submit(FrameProfile::BlitSubmit);
+            GLMeta::blitBegin(getGLTypes());
+            GLMeta::blitSource(source.getGLTypesForSampling());
+            int minX = dw, minY = dh, maxX = 0, maxY = 0;
+            int i = 0;
+            while (i < sh)
+            {
+                const int x = (int)(long)((double)i / tanAngle);
+                int j = i + 1;
+                while (j < sh && (int)(long)((double)j / tanAngle) == x) ++j;
+                int sy = sh - (j - 1);
+                int bh = j - i;
+                int sx = 0, bw = sw, dx = x, dy = sy, ddw = sw, ddh = bh;
+                if (!shrinkRects(sx, bw, sw, dx, ddw, dw) &&
+                    !shrinkRects(sy, bh, sh, dy, ddh, dh))
+                {
+                    GLMeta::blitRectangle(IntRect(sx, sy, bw, bh), IntRect(dx, dy, ddw, ddh), false);
+                    if (dx < minX) minX = dx;
+                    if (dy < minY) minY = dy;
+                    if (dx + ddw > maxX) maxX = dx + ddw;
+                    if (dy + ddh > maxY) maxY = dy + ddh;
+                }
+                i = j;
+            }
+            GLMeta::blitEnd();
+            if (maxX > minX && maxY > minY)
+                p->addTaintedArea(IntRect(minX, minY, maxX - minX, maxY - minY));
+            p->onModified();
+            return;
+        }
+    }
+
+    if (simple && p->cpu)
+    {
+        SDL_Surface *pixels = cpuSourcePixels(source, source.p);
+        if (pixels)
+        {
+            const uint32_t *spans = (pixels == source.p->cpu || pixels == source.p->surface)
+                                    ? cpuRowSpans(source.p, pixels) : 0;
+            int minX = dw, minY = dh, maxX = 0, maxY = 0;
+            int i = 0;
+            while (i < sh)
+            {
+                const int x = (int)(long)((double)i / tanAngle);
+                int j = i + 1;
+                while (j < sh && (int)(long)((double)j / tanAngle) == x) ++j;
+                int sy = sh - (j - 1);
+                int bh = j - i;
+                int sx = 0, bw = sw, dx = x, dy = sy, ddw = sw, ddh = bh;
+                if (!shrinkRects(sx, bw, sw, dx, ddw, dw) &&
+                    !shrinkRects(sy, bh, sh, dy, ddh, dh))
+                {
+                    cpuBlit(p->cpu, IntRect(dx, dy, ddw, ddh), pixels, IntRect(sx, sy, bw, bh), 255, false, spans);
+                    if (dx < minX) minX = dx;
+                    if (dy < minY) minY = dy;
+                    if (dx + ddw > maxX) maxX = dx + ddw;
+                    if (dy + ddh > maxY) maxY = dy + ddh;
+                }
+                i = j;
+            }
+            if (maxX > minX && maxY > minY)
+            {
+                const IntRect changed = cpuClip(IntRect(minX, minY, maxX - minX, maxY - minY), p->cpu->w, p->cpu->h);
+                p->addTaintedArea(changed);
+                cpuTouch(p, changed);
+            }
+            p->onModified();
+            return;
+        }
+    }
+
+    int i = 0;
+    while (i < sh)
+    {
+        const int x = (int)(long)((double)i / tanAngle);
+        int j = i + 1;
+        while (j < sh && (int)(long)((double)j / tanAngle) == x) ++j;
+        const int y0 = sh - (j - 1);
+        blt(x, y0, source, IntRect(0, y0, sw, j - i), 255);
+        i = j;
+    }
+}
+
+/* Off only for timing/A-B checks (rgss-off.txt: bush-bitmap-fast). */
+bool g_bltUntaintedAlphaFast = true;
+uint64_t g_bltUntaintedAlphaHits = 0;
+
 void Bitmap::stretchBlt(IntRect destRect,
                         const Bitmap &source, IntRect sourceRect,
                         int opacity, bool smooth,
@@ -4506,6 +5203,11 @@ void Bitmap::stretchBlt(IntRect destRect,
     
     float normOpacity = bltNormOpacity(mode, opacity);
     
+    if (bltNoShown && mode == NORMAL && !source.megaSurface() && !source.isAnimated() && !source.hasHires() &&
+        ((source.p->pendingClear && source.p->pendingColor == Vec4()) ||
+         (source.p->cpu && (source.p->cpuContent.w <= 0 || source.p->cpuContent.h <= 0))))
+        return;
+
     if(shrinkRects(sourceRect.x, sourceRect.w, source.width(), destRect.x, destRect.w, width()))
         return;
     if(shrinkRects(sourceRect.y, sourceRect.h, source.height(), destRect.y, destRect.h, height()))
@@ -4615,7 +5317,8 @@ void Bitmap::stretchBlt(IntRect destRect,
      * for opaque blits: otherwise the copy pass blends source over stale
      * storage instead of clear. */
     clearRead(p);
-    bool touchesTaintedArea = mode != NORMAL || opacity < 255 || p->touchesTaintedArea(destRect);
+    bool rectTainted = p->touchesTaintedArea(destRect);
+    bool touchesTaintedArea = mode != NORMAL || opacity < 255 || rectTainted;
     bool unpack_subimage = srcSurf && gl.unpack_subimage;
 
     const bool scaleIsOne = sourceRect.w == destRect.w && sourceRect.h == destRect.h;
@@ -4632,6 +5335,39 @@ void Bitmap::stretchBlt(IntRect destRect,
         GLMeta::blitSource(source.getGLTypesForSampling());
         GLMeta::blitRectangle(sourceRect, destRect, smooth);
         GLMeta::blitEnd();
+    }
+    else if (g_bltUntaintedAlphaFast && !srcSurf && mode == NORMAL && !rectTainted &&
+             opacity < 255 && source.p != p)
+    {
+        static const float kIdentMat[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        FrameProfile::Scope submit(FrameProfile::BlitSubmit);
+        AlphaSpriteShader &shader = shState->shaders().alphaSprite;
+        shader.bind();
+        source.p->bindTexture(shader, false, false, !bltNoShown);
+        shader.setSpriteMat(kIdentMat);
+        shader.setAlpha(normOpacity);
+
+        Quad &quad = shState->gpQuad();
+        quad.setTexPosRect(sourceRect, destRect);
+
+        p->bindFBO();
+        p->pushSetViewport(shader);
+
+        if (smooth)
+            TEX::setSmooth(true);
+
+        p->blitQuad(quad);
+
+        p->popViewport();
+
+        if (smooth)
+            TEX::setSmooth(false);
+        ++g_bltUntaintedAlphaHits;
     }
     else
     {
@@ -4905,7 +5641,7 @@ void Bitmap::stretchBlt(IntRect destRect,
             }
             else
             {
-                source.p->bindTexture(shader, false);
+                source.p->bindTexture(shader, false, false, !bltNoShown);
             }
             shader.setSource();
             shader.setDestination(gpTex.tex);
@@ -6816,6 +7552,310 @@ void Bitmap::drawText(const IntRect &rect, const char *str, int align)
     vitaDiagLog("TEXTFLOW", "draw_text_done");
 }
 
+bool Bitmap::drawStyledText(const IntRect &rect,
+                            const char *str, int align,
+                            const Color *baseColor,
+                            const Color *shadowColor,
+                            const int8_t *shadowOffsets,
+                            int shadowCount)
+{
+    FrameProfile::Scope profile(FrameProfile::TextPrep);
+    guardDisposed();
+    ensureResident(p);
+
+    GUARD_MEGA;
+    GUARD_ANIMATED;
+
+    if (hasHires() || p->selfLores)
+        return false;
+    if (!p->font || p->font->getOutline() || p->font->getShadow())
+        return false;
+    if (shadowCount < 0 || shadowCount > 8)
+        return false;
+    if (shadowCount > 0 && !shadowOffsets)
+        return false;
+
+    const SDL_Color bc = baseColor ? baseColor->toSDLColor() : SDL_Color{0, 0, 0, 0};
+    const SDL_Color sc = (shadowColor && shadowCount > 0) ? shadowColor->toSDLColor() : SDL_Color{0, 0, 0, 0};
+    const int activeShadows = (sc.a > 0) ? shadowCount : 0;
+
+    int minDx = 0, maxDx = 0, minDy = 0, maxDy = 0;
+    for (int i = 0; i < activeShadows; ++i)
+    {
+        const int dx = shadowOffsets[i * 2];
+        const int dy = shadowOffsets[i * 2 + 1];
+        if (dx < -4 || dx > 4 || dy < -4 || dy > 4)
+            return false;
+        if (dx < minDx) minDx = dx;
+        if (dx > maxDx) maxDx = dx;
+        if (dy < minDy) minDy = dy;
+        if (dy > maxDy) maxDy = dy;
+    }
+
+    auto applyFinalFontColor = [&]() {
+        if (baseColor && bc.a > 0)
+        {
+            Color c(*baseColor);
+            p->font->setColor(c);
+        }
+        else if (shadowColor && sc.a > 0)
+        {
+            Color c(*shadowColor);
+            p->font->setColor(c);
+        }
+    };
+
+    if (rect.w <= 0 || rect.h <= 0)
+    {
+        applyFinalFontColor();
+        return true;
+    }
+    if (rect.x + minDx >= width() || rect.y + minDy >= height() ||
+        rect.x + maxDx + rect.w <= 0 || rect.y + maxDy + rect.h <= 0)
+    {
+        applyFinalFontColor();
+        return true;
+    }
+
+    std::string fixed = fixupString(str);
+    str = fixed.c_str();
+    if (*str == '\0' || (str[0] == ' ' && str[1] == '\0'))
+    {
+        applyFinalFontColor();
+        return true;
+    }
+    if (bc.a == 0 && sc.a == 0)
+    {
+        applyFinalFontColor();
+        return true;
+    }
+
+    TTF_Font *sdlFont = p->font->getSdlFont(0);
+    const int padL = -minDx;
+    const int padR = maxDx;
+    const int padT = -minDy;
+    const int padB = maxDy;
+
+    std::string textKey(str);
+    {
+        struct
+        {
+            TTF_Font *font;
+            int size;
+            uint8_t base[4], shadow[4], bold, italic, solid, count;
+            int8_t offsets[16];
+        } fields;
+        memset(&fields, 0, sizeof(fields));
+        fields.font = sdlFont;
+        fields.size = p->font->getSize();
+        fields.base[0] = bc.r; fields.base[1] = bc.g; fields.base[2] = bc.b; fields.base[3] = bc.a;
+        fields.shadow[0] = sc.r; fields.shadow[1] = sc.g; fields.shadow[2] = sc.b; fields.shadow[3] = sc.a;
+        fields.bold = p->font->getBold();
+        fields.italic = p->font->getItalic();
+        fields.solid = p->font->isSolid();
+        fields.count = (uint8_t)activeShadows;
+        if (activeShadows > 0)
+            memcpy(fields.offsets, shadowOffsets, (size_t)activeShadows * 2);
+        textKey.push_back('\0');
+        textKey.push_back('S');
+        textKey.append((const char *)&fields, sizeof(fields));
+    }
+
+    const TextCacheEntry *cached = textCacheFind(textKey);
+    const bool textCached = cached != 0;
+    SDL_Surface *compSurf = 0;
+    int alignmentWidth = 0, alignmentHeight = 0;
+
+    if (textCached)
+    {
+        compSurf = cached->surface;
+        alignmentWidth = cached->alignW;
+        alignmentHeight = cached->alignH;
+        const int glyphW = compSurf->w - padL - padR;
+        const int glyphH = compSurf->h - padT - padB;
+        if (alignmentWidth > rect.w || alignmentHeight > rect.h ||
+            glyphW > rect.w || glyphH > rect.h)
+            return false;
+    }
+    else
+    {
+        const IntRect &ts = textSize(str);
+        alignmentWidth = ts.w;
+        alignmentHeight = ts.h;
+        if (!alignmentWidth)
+        {
+            applyFinalFontColor();
+            return true;
+        }
+        /* Squeezed or vertically clipped text falls back to exact multi-pass drawText. */
+        if (alignmentWidth > rect.w || alignmentHeight > rect.h)
+            return false;
+        const int minLimitWidth = std::min(width() - (rect.x + maxDx), rect.w);
+        if (minLimitWidth <= 0 || alignmentWidth > minLimitWidth * 2)
+            return false;
+
+        SDL_Color white = {255, 255, 255, 255};
+        SDL_Surface *glyph = p->font->isSolid()
+            ? TTF_RenderUTF8_Solid(sdlFont, str, white)
+            : TTF_RenderUTF8_Blended(sdlFont, str, white);
+        if (!glyph)
+            throw Exception(Exception::SDLError, "Error creating text: %s", SDL_GetError());
+        p->ensureFormat(glyph, SDL_PIXELFORMAT_ABGR8888);
+
+        if (glyph->w > rect.w || glyph->h > rect.h)
+        {
+            SDL_FreeSurface(glyph);
+            return false;
+        }
+
+        const int compW = glyph->w + padL + padR;
+        const int compH = glyph->h + padT + padB;
+        compSurf = SDL_CreateRGBSurface(0, compW, compH, p->format->BitsPerPixel,
+                                        p->format->Rmask, p->format->Gmask,
+                                        p->format->Bmask, p->format->Amask);
+        if (!compSurf)
+        {
+            SDL_FreeSurface(glyph);
+            throw Exception(Exception::SDLError, "Error creating styled text surface: %s", SDL_GetError());
+        }
+
+        const uint8_t *gp = (const uint8_t *)glyph->pixels;
+        uint8_t *cp = (uint8_t *)compSurf->pixels;
+
+        if (sc.a > 0 && shadowCount > 0)
+        {
+            std::vector<uint8_t> shadowA((size_t)compW * compH, 0);
+            for (int k = 0; k < shadowCount; ++k)
+            {
+                const int ox = padL + shadowOffsets[k * 2];
+                const int oy = padT + shadowOffsets[k * 2 + 1];
+                for (int y = 0; y < glyph->h; ++y)
+                {
+                    const uint32_t *gRow = (const uint32_t *)(gp + (size_t)y * glyph->pitch);
+                    uint8_t *aRow = shadowA.data() + (size_t)(y + oy) * compW + ox;
+                    for (int x = 0; x < glyph->w; ++x)
+                    {
+                        const uint32_t ga = gRow[x] >> 24;
+                        if (!ga)
+                            continue;
+                        const uint32_t sa = (sc.a == 255) ? ga : (ga * sc.a + 127) / 255;
+                        if (!sa)
+                            continue;
+                        const uint32_t da = aRow[x];
+                        if (sa == 255 || da == 0)
+                            aRow[x] = (uint8_t)sa;
+                        else
+                            aRow[x] = (uint8_t)(sa + (da * (255 - sa) + 127) / 255);
+                    }
+                }
+            }
+            const uint32_t scRGB = (uint32_t)sc.r | ((uint32_t)sc.g << 8) | ((uint32_t)sc.b << 16);
+            for (int y = 0; y < compH; ++y)
+            {
+                const uint8_t *aRow = shadowA.data() + (size_t)y * compW;
+                uint32_t *cRow = (uint32_t *)(cp + (size_t)y * compSurf->pitch);
+                for (int x = 0; x < compW; ++x)
+                {
+                    const uint32_t a = aRow[x];
+                    if (a)
+                        cRow[x] = scRGB | (a << 24);
+                }
+            }
+        }
+
+        if (bc.a > 0)
+        {
+            const uint32_t *recip = cpuReciprocals();
+            const uint32_t bcRGB = (uint32_t)bc.r | ((uint32_t)bc.g << 8) | ((uint32_t)bc.b << 16);
+            for (int y = 0; y < glyph->h; ++y)
+            {
+                const uint32_t *gRow = (const uint32_t *)(gp + (size_t)y * glyph->pitch);
+                uint32_t *cRow = (uint32_t *)(cp + (size_t)(y + padT) * compSurf->pitch) + padL;
+                for (int x = 0; x < glyph->w; ++x)
+                {
+                    const uint32_t ga = gRow[x] >> 24;
+                    if (!ga)
+                        continue;
+                    const uint32_t ba = (bc.a == 255) ? ga : (ga * bc.a + 127) / 255;
+                    if (!ba)
+                        continue;
+                    const uint32_t s = bcRGB | (ba << 24);
+                    const uint32_t d = cRow[x];
+                    if (ba == 255 || (d >> 24) == 0)
+                        cRow[x] = s;
+                    else
+                        cRow[x] = cpuOver(d, s, 255, recip);
+                }
+            }
+        }
+
+        SDL_FreeSurface(glyph);
+        textCacheStore(textKey, compSurf, alignmentWidth, alignmentHeight);
+    }
+
+    int alignX = rect.x;
+    switch (align)
+    {
+        default:
+        case Left:
+            break;
+        case Center:
+            alignX += (rect.w - alignmentWidth) / 2;
+            break;
+        case Right:
+            alignX += rect.w - alignmentWidth;
+            break;
+    }
+    if (alignX < rect.x)
+        alignX = rect.x;
+
+    int alignY = rect.y + ((rect.h - alignmentHeight) / 2);
+    if (alignY < rect.y)
+        alignY = rect.y;
+
+    IntRect destRect(alignX - padL, alignY - padT, compSurf->w, compSurf->h);
+    IntRect sourceRect(0, 0, compSurf->w, compSurf->h);
+
+    if (p->cpu)
+    {
+        if (!shrinkRects(sourceRect.x, sourceRect.w, compSurf->w, destRect.x, destRect.w, width()) &&
+            !shrinkRects(sourceRect.y, sourceRect.h, compSurf->h, destRect.y, destRect.h, height()) &&
+            sourceRect.w > 0 && sourceRect.h > 0 && destRect.w > 0 && destRect.h > 0)
+        {
+            cpuBlit(p->cpu, destRect, compSurf, sourceRect, 255, false);
+            const IntRect changed = cpuClip(destRect, p->cpu->w, p->cpu->h);
+            p->addTaintedArea(changed);
+            cpuTouch(p, changed);
+            p->onModified();
+        }
+        if (!textCached)
+            SDL_FreeSurface(compSurf);
+    }
+    else
+    {
+        if (!shrinkRects(sourceRect.x, sourceRect.w, compSurf->w, destRect.x, destRect.w, width()) &&
+            !shrinkRects(sourceRect.y, sourceRect.h, compSurf->h, destRect.y, destRect.h, height()) &&
+            sourceRect.w > 0 && sourceRect.h > 0 && destRect.w > 0 && destRect.h > 0)
+        {
+            if (textCached)
+            {
+                compSurf = textCacheCopy(compSurf);
+                if (!compSurf)
+                    throw Exception(Exception::SDLError, "Error copying cached text: %s", SDL_GetError());
+            }
+            Bitmap txtBitmap(compSurf, nullptr, true);
+            stretchBlt(destRect, txtBitmap, sourceRect, 255, false);
+        }
+        else if (!textCached)
+        {
+            SDL_FreeSurface(compSurf);
+        }
+    }
+
+    applyFinalFontColor();
+    return true;
+}
+
 /* http://www.lemoda.net/c/utf8-to-ucs2/index.html */
 static uint16_t utf8_to_ucs2(const char *_input,
                              const char **end_ptr)
@@ -6871,7 +7911,42 @@ IntRect Bitmap::textSize(const char *str)
     // Need to double-check this.
 
     TTF_Font *sdlFont = p->font->getSdlFont(0);
-    
+    const int fontStyle = TTF_GetFontStyle(sdlFont);
+    const bool isItalic = p->font->getItalic();
+    const int fhRep = shState->config().fontHeightReporting;
+    const uint32_t styleKey = (uint32_t(fontStyle) & 0xFFFFu) |
+                              (isItalic ? 0x10000u : 0u) |
+                              (uint32_t(fhRep & 0xFF) << 17);
+
+    /* Direct-mapped cache for short strings (<= 32 bytes): Essentials'
+     * getFormattedText measures dialogue/menu text one character or word at a
+     * time, hitting the same glyphs thousands of times per window. TTF_Font*
+     * pointers live in SharedFontState's pool until program exit. */
+    struct TextSizeCacheEntry {
+        TTF_Font *font;
+        uint32_t styleKey;
+        uint8_t len;
+        char bytes[32];
+        int w;
+        int h;
+    };
+    static TextSizeCacheEntry tsCache[512];
+
+    const size_t strLen = strlen(str);
+    uint32_t cacheIdx = 0;
+    const bool cacheable = (strLen <= 32);
+    if (cacheable)
+    {
+        uint32_t h = (uint32_t)((uintptr_t)sdlFont >> 3) ^ (styleKey * 2654435761u);
+        for (size_t i = 0; i < strLen; ++i)
+            h = (h ^ (uint8_t)str[i]) * 16777619u;
+        cacheIdx = h & 511u;
+        const TextSizeCacheEntry &e = tsCache[cacheIdx];
+        if (e.font == sdlFont && e.styleKey == styleKey && e.len == strLen &&
+            (strLen == 0 || memcmp(e.bytes, str, strLen) == 0))
+            return IntRect(0, 0, e.w, e.h);
+    }
+
     // freetype sometimes treats the last character of the string as being
     // a pixel wider than it should be. Adding a space at the end and then
     // removing it's width should make character-by-character text
@@ -6881,8 +7956,27 @@ IntRect Bitmap::textSize(const char *str)
     int w, h;
     TTF_SizeUTF8(sdlFont, fixed.c_str(), &w, &h);
     
+    /* Cache the trailing space width per (sdlFont, fontStyle) so we don't
+     * re-shape " " through FreeType on every single textSize call. */
+    struct SpaceWidthEntry {
+        TTF_Font *font;
+        int style;
+        int ws;
+    };
+    static SpaceWidthEntry spCache[16];
+    const uint32_t spIdx = (((uint32_t)((uintptr_t)sdlFont >> 3)) ^ (uint32_t)fontStyle) & 15u;
     int ws;
-    TTF_SizeUTF8(sdlFont, " ", &ws, 0);
+    if (spCache[spIdx].font == sdlFont && spCache[spIdx].style == fontStyle)
+    {
+        ws = spCache[spIdx].ws;
+    }
+    else
+    {
+        TTF_SizeUTF8(sdlFont, " ", &ws, 0);
+        spCache[spIdx].font = sdlFont;
+        spCache[spIdx].style = fontStyle;
+        spCache[spIdx].ws = ws;
+    }
     w -= ws;
     
     /* If str is one character long, *endPtr == 0 */
@@ -6891,10 +7985,10 @@ IntRect Bitmap::textSize(const char *str)
     
     /* For cursive characters, returning the advance
      * as width yields better results */
-    if (p->font->getItalic() && *endPtr == '\0')
+    if (isItalic && *endPtr == '\0')
         TTF_GlyphMetrics(sdlFont, ucs2, 0, 0, 0, 0, &w);
 
-    if (shState->config().fontHeightReporting == 0) {
+    if (fhRep == 0) {
         if(!w) {
             h = 0;
         } else {
@@ -6903,6 +7997,18 @@ IntRect Bitmap::textSize(const char *str)
              * of some characters being cut off. */
              h = TTF_FontHeight(sdlFont);
         }
+    }
+
+    if (cacheable)
+    {
+        TextSizeCacheEntry &e = tsCache[cacheIdx];
+        e.font = sdlFont;
+        e.styleKey = styleKey;
+        e.len = (uint8_t)strLen;
+        if (strLen)
+            memcpy(e.bytes, str, strLen);
+        e.w = w;
+        e.h = h;
     }
     
     return IntRect(0, 0, w, h);
@@ -7008,6 +8114,20 @@ bool Bitmap::uploadMemoryRegion(const Bitmap &source, const IntRect &region)
         return false;
 
     const int w = p->gl.width, h = p->gl.height;
+    /* Full-width contiguous slice: upload directly from source pixels without
+     * a temporary surface copy (tall tileset pages). */
+    if (w == region.w && h == region.h && region.x == 0 && src->pitch == w * 4)
+    {
+        clearFullOverwrite(p);
+        TEX::bind(p->gl.tex);
+        TEX::uploadSubImage(0, 0, w, h,
+                            (const uint8_t *)src->pixels + (size_t)region.y * src->pitch,
+                            GL_RGBA);
+        relinkAfterUpload(p->gl);
+        p->addTaintedArea(rect());
+        p->onModified();
+        return true;
+    }
     SDL_Surface *pixels = SDL_CreateRGBSurface(0, w, h, p->format->BitsPerPixel,
                                                p->format->Rmask, p->format->Gmask,
                                                p->format->Bmask, p->format->Amask);
@@ -7039,6 +8159,125 @@ bool Bitmap::uploadMemoryRegion(const Bitmap &source, const IntRect &region)
     p->addTaintedArea(rect());
     p->onModified();
     return true;
+}
+
+uint32_t Bitmap::megaPageEpoch() const
+{
+    if (isDisposed() || !p)
+        return 0;
+    return p->megaPageEpoch;
+}
+
+Bitmap *Bitmap::getMegaPage(const IntRect &selected, IntRect &pageRect)
+{
+    if (isDisposed() || !p || !p->megaSurface || hasHires() || p->selfLores)
+        return nullptr;
+
+    SDL_Surface *src = p->megaSurface;
+    const int limit = Bitmap::maxSize();
+    if (selected.w <= 0 || selected.h <= 0 ||
+        selected.x < 0 || selected.y < 0 ||
+        selected.x + selected.w > src->w || selected.y + selected.h > src->h)
+        return nullptr;
+
+    int idx = -1;
+    IntRect rect;
+    if (src->w <= limit && src->h > limit)
+    {
+        /* Tall sheet (RMXP / Essentials tilesets): 256x1024 pages with 64 px
+         * overlap so 32x32 and 64x64 tiles never straddle a page boundary. */
+        const int pageH = std::min(limit, 1024);
+        const int stride = pageH > 64 ? pageH - 64 : pageH;
+        if (selected.h > pageH)
+            return nullptr;
+        idx = selected.y / stride;
+        const int py = idx * stride;
+        const int ph = std::min(pageH, src->h - py);
+        if (selected.y < py || selected.y + selected.h > py + ph)
+            return nullptr;
+        rect = IntRect(0, py, src->w, ph);
+    }
+    else if (src->w > limit && src->h <= limit)
+    {
+        /* Wide strip (animated battler sheets): 2048xh pages with 128 px
+         * overlap so frames up to 128 px wide stay inside one page. */
+        const int pageW = std::min(limit, 2048);
+        const int stride = pageW > 128 ? pageW - 128 : pageW;
+        if (selected.w > pageW)
+            return nullptr;
+        idx = selected.x / stride;
+        const int px = idx * stride;
+        const int pw = std::min(pageW, src->w - px);
+        if (selected.x < px || selected.x + selected.w > px + pw)
+            return nullptr;
+        rect = IntRect(px, 0, pw, src->h);
+    }
+    else
+    {
+        return nullptr;
+    }
+
+    for (auto &mp : p->megaPages)
+    {
+        if (mp.index == idx && mp.bitmap && !mp.bitmap->isDisposed())
+        {
+            mp.lastFrame = cpuFrame;
+            pageRect = mp.rect;
+            return mp.bitmap.get();
+        }
+    }
+
+    static const size_t kMaxMegaPages = 8;
+    BitmapPrivate::MegaPage *victim = nullptr;
+    for (auto &mp : p->megaPages)
+        if (!mp.bitmap)
+            victim = &mp; /* given back when memory ran short */
+    if (!victim && p->megaPages.size() >= kMaxMegaPages)
+    {
+        for (auto &mp : p->megaPages)
+        {
+            /* Never evict a page already handed out on this frame. */
+            if (mp.lastFrame < cpuFrame && (!victim || mp.lastFrame < victim->lastFrame))
+                victim = &mp;
+        }
+    }
+
+    if (victim)
+    {
+        ++p->megaPageEpoch;
+        /* Making the page can run out of memory, and that gives pages back
+         * (releaseMegaPages): in use from here, so this one stays, and no
+         * index, so a page that could not be filled is never handed out. */
+        victim->index = -1;
+        victim->lastFrame = cpuFrame;
+        if (victim->bitmap && !victim->bitmap->isDisposed() &&
+            victim->bitmap->width() == rect.w && victim->bitmap->height() == rect.h &&
+            victim->bitmap->uploadMemoryRegion(*this, rect))
+        {
+            victim->index = idx;
+            victim->lastFrame = cpuFrame;
+            victim->rect = rect;
+            pageRect = rect;
+            return victim->bitmap.get();
+        }
+        std::unique_ptr<Bitmap> next(new Bitmap(rect.w, rect.h, true));
+        if (!next->uploadMemoryRegion(*this, rect))
+            next->blt(0, 0, *this, rect);
+        victim->bitmap.swap(next);
+        victim->index = idx;
+        victim->lastFrame = cpuFrame;
+        victim->rect = rect;
+        pageRect = rect;
+        return victim->bitmap.get();
+    }
+
+    std::unique_ptr<Bitmap> next(new Bitmap(rect.w, rect.h, true));
+    if (!next->uploadMemoryRegion(*this, rect))
+        next->blt(0, 0, *this, rect);
+    Bitmap *out = next.get();
+    p->megaPages.push_back({idx, cpuFrame, rect, std::move(next)});
+    pageRect = rect;
+    return out;
 }
 
 void Bitmap::ensureNonMega() const
@@ -7744,6 +8983,29 @@ void Bitmap::bindImageBand(ShaderBase &shader, int index)
     shader.setTexOrigin(Vec2i(band.crop.x, band.crop.y));
 }
 
+int Bitmap::imagePieceCount() const
+{
+    if (p->selfHires || p->animation.enabled || !p->imageCrop.active())
+        return 0;
+    return bandsCurrent(p) ? (int)p->bands.size() : 1;
+}
+
+void Bitmap::imagePiece(int index, IntRect &shows, Vec2i &origin) const
+{
+    const bool banded = !p->bands.empty();
+    const ImageCrop &crop = banded ? p->bands[index].crop : p->imageCrop;
+    const int top = banded ? p->bands[index].ownTop : crop.y;
+    const int bottom = banded ? p->bands[index].ownBottom : crop.y + crop.height;
+    shows = IntRect(crop.x, top, crop.width, bottom - top);
+    origin = Vec2i(crop.x, crop.y);
+}
+
+void Bitmap::bindImagePiece(ShaderBase &shader, int index)
+{
+    if (!p->bands.empty())
+        bindImageBand(shader, index);
+}
+
 void Bitmap::bindTex(ShaderBase &shader, bool substituteLoresSize, bool allowImageCrop)
 {
     // Hires mode is handled by p->bindTexture.
@@ -7846,6 +9108,20 @@ void Bitmap::taintArea(const IntRect &rect)
 }
 
 
+/* Pages handed out on this frame stay: sprites already prepared draw with them.
+ * The entries stay too, as getMegaPage may be filling one when this runs. */
+static void releaseMegaPages()
+{
+    for (BitmapPrivate *bitmap : allBitmapList)
+        for (auto &page : bitmap->megaPages)
+            if (page.bitmap && page.lastFrame != cpuFrame)
+            {
+                page.bitmap.reset();
+                page.index = -1;
+                ++bitmap->megaPageEpoch;
+            }
+}
+
 /* Called when an image could not be allocated: give back every pixel copy
  * that can be made again, and move CPU-composed bitmaps to the GPU. */
 /* Copies that can all be made again: cached text, read-backs, and the
@@ -7856,8 +9132,10 @@ void Bitmap::releaseRecreatableMemory()
     Park::parkIdle(0, SIZE_MAX, 2, 2);
 #endif
     textCacheClear();
+    releaseComposePartCache();
     dropAllReadbacks();
     releaseReusedImages();
+    releaseMegaPages();
     AssetPrefetch::releaseMemory();
     for (BitmapPrivate *bitmap : cpuBitmapList)
         if (bitmap->windowTex != TEX::ID(0))
@@ -7980,6 +9258,8 @@ void Bitmap::assumeRubyGC()
 
 void Bitmap::releaseResources()
 {
+    /* Balance the bytes told to Ruby's GC when the bitmap was made. */
+    vitaNoteBitmapFreed((unsigned long long)width() * height() * 4);
     /* Disposal drops a pending clear: no pixels will ever be observed. A
      * cleared image is no longer the file's, so it is not kept for reuse. */
     if (p && p->pendingClear)
@@ -7994,6 +9274,7 @@ void Bitmap::releaseResources()
 
     if (p->megaSurface)
     {
+        p->clearMegaPages();
         vitaDiagLog("BITMAP", "mega_surface_free_begin self=%p surface=%p",
                     (void *)this, (void *)p->megaSurface);
         SDL_FreeSurface(p->megaSurface);

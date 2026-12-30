@@ -28,6 +28,7 @@
 #include "sharedstate.h"
 #include "graphics.h"
 #ifdef __vita__
+#include "asset_prefetch.h"
 #include "vita_error_report.h"
 #include "texpool.h"
 #endif
@@ -212,6 +213,123 @@ static VALUE bitmapNew32(int argc, VALUE *argv, VALUE self) {
                      bitmapNew32Restore, was ? Qtrue : Qfalse);
 }
 
+/* Bitmap.__hardrpg_compose_layers(width, height, layers):
+ * Composes an array of [filename_or_Bitmap, opacity] layers at (0, 0) on CPU
+ * using compact sparse spans and uploads only the finished sheet to GPU.
+ * Returns nil when disabled via rgss-off.txt (cpu-sheet-compose) or oversize. */
+RB_METHOD_GUARD(bitmapComposeLayers) {
+    if (!Bitmap::cpuSheetComposeEnabled())
+        return Qnil;
+    int width, height;
+    VALUE layersVal;
+    rb_get_args(argc, argv, "iio", &width, &height, &layersVal RB_ARG_END);
+    if (!RB_TYPE_P(layersVal, T_ARRAY))
+        rb_raise(rb_eTypeError, "Expected Array of [path_or_bitmap, opacity]");
+
+    vitaGpuPressureSafePoint("bitmap_new");
+
+    const long count = RARRAY_LEN(layersVal);
+    std::vector<Bitmap::ComposeLayer> layers;
+    layers.reserve(static_cast<size_t>(count));
+    for (long i = 0; i < count; ++i) {
+        VALUE item = RARRAY_AREF(layersVal, i);
+        if (!RB_TYPE_P(item, T_ARRAY) || RARRAY_LEN(item) < 2)
+            continue;
+        VALUE src = RARRAY_AREF(item, 0);
+        int opacity = NUM2INT(RARRAY_AREF(item, 1));
+        if (opacity <= 0)
+            continue;
+        Bitmap::ComposeLayer layer;
+        layer.opacity = opacity;
+        if (RB_TYPE_P(src, T_STRING)) {
+            layer.filename.assign(RSTRING_PTR(src), RSTRING_LEN(src));
+            if (layer.filename.empty())
+                continue;
+        } else if (!NIL_P(src)) {
+            layer.bitmap = getPrivateDataCheck<Bitmap>(src, BitmapType);
+            if (!layer.bitmap || layer.bitmap->isDisposed())
+                continue;
+        } else {
+            continue;
+        }
+        layers.push_back(std::move(layer));
+    }
+
+    Bitmap *b = nullptr;
+#ifdef __vita__
+    bool retry = false;
+    try {
+        GFX_GUARD_EXC(b = Bitmap::composeLayers(width, height, layers);)
+    } catch (const Exception &error) {
+        if (!vitaOutOfMemory(error))
+            throw;
+        retry = true;
+    }
+    if (retry) {
+        vitaErrorImageStart();
+        vitaErrorMemoryEvent("before-gc-retry", "Bitmap.compose_layers");
+        vitaReclaimImageMemory("Bitmap.compose_layers");
+        vitaErrorMemoryEvent("after-gc-before-retry", "Bitmap.compose_layers");
+        try {
+            GFX_GUARD_EXC(b = Bitmap::composeLayers(width, height, layers);)
+        } catch (const Exception &) {
+            vitaErrorMemoryEvent("retry-failed", "Bitmap.compose_layers");
+            throw;
+        }
+        vitaErrorMemoryEvent("retry-succeeded", "Bitmap.compose_layers");
+    }
+#else
+    GFX_GUARD_EXC(b = Bitmap::composeLayers(width, height, layers);)
+#endif
+    if (!b)
+        return Qnil;
+
+    VALUE obj = rb_obj_alloc(self);
+    setPrivateData(obj, b);
+    bitmapInitProps(b, obj);
+    vitaNoteBitmapBytes((unsigned long long)b->width() * b->height() * 4);
+    return obj;
+}
+RB_METHOD_GUARD_END
+
+/* Bitmap.__hardrpg_prefetch_files(paths): queue image files on the background
+ * worker thread ahead of composition, skipping ones already in the sparse cache. */
+RB_METHOD_GUARD(bitmapPrefetchFiles) {
+    RB_UNUSED_PARAM;
+    VALUE pathsVal;
+    rb_get_args(argc, argv, "o", &pathsVal RB_ARG_END);
+#ifdef __vita__
+    if (!RB_TYPE_P(pathsVal, T_ARRAY))
+        return INT2FIX(0);
+    const long count = RARRAY_LEN(pathsVal);
+    long queued = 0;
+    for (long i = 0; i < count; ++i) {
+        VALUE s = RARRAY_AREF(pathsVal, i);
+        if (!RB_TYPE_P(s, T_STRING) || RSTRING_LEN(s) <= 0)
+            continue;
+        std::string name(RSTRING_PTR(s), RSTRING_LEN(s));
+        if (Bitmap::hasComposePart(name.c_str()))
+            continue;
+        AssetPrefetch::request('I', name, true);
+        ++queued;
+    }
+    return LONG2NUM(queued);
+#else
+    (void)pathsVal;
+    return INT2FIX(0);
+#endif
+}
+RB_METHOD_GUARD_END
+
+RB_METHOD_GUARD(bitmapDrainFreedGpu) {
+    RB_UNUSED_PARAM;
+#ifdef __vita__
+    GFX_GUARD_EXC(Bitmap::drainFreedGpuStorage();)
+#endif
+    return Qnil;
+}
+RB_METHOD_GUARD_END
+
 RB_METHOD_GUARD(bitmapWidth) {
     RB_UNUSED_PARAM;
     
@@ -339,21 +457,7 @@ RB_METHOD_GUARD(bitmapSkewRows) {
     Bitmap *src = getPrivateDataCheck<Bitmap>(srcObj, BitmapType);
     const double t = NUM2DBL(tanObj);
     if (src) {
-        const int w = src->width(), h = src->height();
-        GFX_GUARD_EXC(
-            /* Rows that share an x offset are next to each other: copy each run as one band
-             * (about tan rows per blt instead of one). Same pixels as the row loop. */
-            int i = 0;
-            while (i < h) {
-                const int x = (int)(long)((double)i / t);
-                int j = i + 1;
-                while (j < h && (int)(long)((double)j / t) == x) ++j;
-                /* rows i..j-1 -> y from h-(j-1) up to h-i */
-                const int y0 = h - (j - 1);
-                b->blt(x, y0, *src, IntRect(0, y0, w, j - i), 255);
-                i = j;
-            }
-        );
+        GFX_GUARD_EXC(b->skewRows(*src, t););
     }
     return self;
 }
@@ -657,6 +761,44 @@ RB_METHOD_GUARD(bitmapDrawText) {
     }
     
     return self;
+}
+RB_METHOD_GUARD_END
+
+RB_METHOD_GUARD(bitmapDrawStyledText) {
+    Bitmap *b = getPrivateData<Bitmap>(self);
+    int x, y, width, height, align = Bitmap::Left;
+    VALUE strObj, baseObj, shadowObj, offsetsObj;
+    rb_get_args(argc, argv, "iiiioiooo", &x, &y, &width, &height, &strObj,
+                &align, &baseObj, &shadowObj, &offsetsObj RB_ARG_END);
+
+    const char *str = objAsStringPtr(strObj);
+    const Color *base = NIL_P(baseObj) ? nullptr : getPrivateDataCheck<Color>(baseObj, ColorType);
+    const Color *shadow = NIL_P(shadowObj) ? nullptr : getPrivateDataCheck<Color>(shadowObj, ColorType);
+
+    int8_t offsets[16];
+    int shadowCount = 0;
+    if (!NIL_P(offsetsObj)) {
+        if (!RB_TYPE_P(offsetsObj, RUBY_T_ARRAY))
+            return Qfalse;
+        long len = RARRAY_LEN(offsetsObj);
+        if (len < 0 || (len & 1) != 0 || len > 16)
+            return Qfalse;
+        shadowCount = (int)(len / 2);
+        for (long i = 0; i < len; ++i) {
+            VALUE v = rb_ary_entry(offsetsObj, i);
+            if (!FIXNUM_P(v))
+                return Qfalse;
+            long n = FIX2LONG(v);
+            if (n < -4 || n > 4)
+                return Qfalse;
+            offsets[i] = (int8_t)n;
+        }
+    }
+
+    bool ok = false;
+    GFX_GUARD_EXC(ok = b->drawStyledText(IntRect(x, y, width, height), str, align,
+                                         base, shadow, offsets, shadowCount););
+    return ok ? Qtrue : Qfalse;
 }
 RB_METHOD_GUARD_END
 
@@ -1279,6 +1421,9 @@ void bitmapBindingInit() {
     _rb_define_method(klass, "initialize", bitmapInitialize);
     _rb_define_method(klass, "initialize_copy", bitmapInitializeCopy);
     rb_define_singleton_method(klass, "__hardrpg_new32", RUBY_METHOD_FUNC(bitmapNew32), -1);
+    rb_define_singleton_method(klass, "__hardrpg_compose_layers", RUBY_METHOD_FUNC(bitmapComposeLayers), -1);
+    rb_define_singleton_method(klass, "__hardrpg_prefetch_files", RUBY_METHOD_FUNC(bitmapPrefetchFiles), -1);
+    rb_define_singleton_method(klass, "__hardrpg_drain_freed_gpu", RUBY_METHOD_FUNC(bitmapDrainFreedGpu), -1);
     
     _rb_define_method(klass, "width", bitmapWidth);
     _rb_define_method(klass, "__hardrpg_version", bitmapContentVersion);
@@ -1296,6 +1441,7 @@ void bitmapBindingInit() {
     _rb_define_method(klass, "set_pixel", bitmapSetPixel);
     _rb_define_method(klass, "hue_change", bitmapHueChange);
     _rb_define_method(klass, "draw_text", bitmapDrawText);
+    _rb_define_method(klass, "__hardrpg_draw_styled_text", bitmapDrawStyledText);
     _rb_define_method(klass, "text_size", bitmapTextSize);
     
 #ifdef __vita__

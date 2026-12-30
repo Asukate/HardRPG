@@ -20,6 +20,7 @@
 */
 
 #include "rgssad.h"
+#include "debugwriter.h"
 #include "boost-hash.h"
 
 #include <stdint.h>
@@ -249,17 +250,17 @@ advanceMagicN(uint32_t &magic, uint32_t n) {
     return old;
 }
 
-static PHYSFS_sint64
-RGSS_ioRead(PHYSFS_Io *self, void *buffer, PHYSFS_uint64 len)
+/* Reads and decrypts len bytes at the entry's place; len stays inside the entry.
+ * False when the archive did not give all of them. */
+static bool
+RGSS_readPart(RGSS_entryHandle *entry, void *buffer, uint64_t len)
 {
-	RGSS_entryHandle *entry = static_cast<RGSS_entryHandle*>(self->opaque);
-
 	PHYSFS_Io *io = entry->io;
 
-	uint64_t toRead = std::min<uint64_t>(entry->data.size - entry->currentOffset, len);
 	uint64_t offs = entry->currentOffset;
 
-	io->seek(io, entry->data.offset + offs);
+	if (!io->seek(io, entry->data.offset + offs))
+		return false;
 
 	/* We divide up the bytes to be read in 3 categories:
 	 *
@@ -296,7 +297,8 @@ RGSS_ioRead(PHYSFS_Io *self, void *buffer, PHYSFS_uint64 len)
 	if (preAlign > 0)
 	{
 		uint32_t dword;
-		io->read(io, &dword, preAlign);
+		if (!IO_READ(io, &dword, preAlign))
+			return false;
 
 		/* Need to align the bytes with the
 		 * magic before xoring */
@@ -321,7 +323,8 @@ RGSS_ioRead(PHYSFS_Io *self, void *buffer, PHYSFS_uint64 len)
 		uint32_t *dwBufferP = reinterpret_cast<uint32_t*>(bBufferP);
 
 		/* Read aligned dwords in one go */
-		io->read(io, bBufferP, align);
+		if (io->read(io, bBufferP, align) != static_cast<PHYSFS_sint64>(align))
+			return false;
 
 		/* Then xor them */
 		for (uint64_t i = 0; i < (align / 4); ++i)
@@ -333,11 +336,52 @@ RGSS_ioRead(PHYSFS_Io *self, void *buffer, PHYSFS_uint64 len)
 	if (postAlign > 0)
 	{
 		uint32_t dword;
-		io->read(io, &dword, postAlign);
+		if (!IO_READ(io, &dword, postAlign))
+			return false;
 
 		/* Bytes are already aligned with magic */
 		dword ^= entry->currentMagic;
 		memcpy(bBufferP, &dword, postAlign);
+	}
+
+	return true;
+}
+
+static PHYSFS_sint64
+RGSS_ioRead(PHYSFS_Io *self, void *buffer, PHYSFS_uint64 len)
+{
+	RGSS_entryHandle *entry = static_cast<RGSS_entryHandle*>(self->opaque);
+
+	uint64_t toRead = std::min<uint64_t>(entry->data.size - entry->currentOffset, len);
+	if (!toRead)
+		return 0;
+
+	/* A read that comes up short (the console slept) is done once more from the start.
+	 * What it left in the buffer must not pass for the file. */
+	const uint32_t magic = entry->currentMagic;
+	if (!RGSS_readPart(entry, buffer, toRead))
+	{
+		entry->currentMagic = magic;
+		bool again = RGSS_readPart(entry, buffer, toRead);
+		if (!again)
+		{
+			/* An archive that was cut off still gives what it has of the file. */
+			const PHYSFS_sint64 left = entry->io->length(entry->io) - entry->data.offset -
+			                           static_cast<PHYSFS_sint64>(entry->currentOffset);
+			entry->currentMagic = magic;
+			if (left > 0 && static_cast<uint64_t>(left) < toRead)
+			{
+				toRead = left;
+				again = RGSS_readPart(entry, buffer, toRead);
+			}
+		}
+		Debug() << "Archive read at" << entry->data.offset + entry->currentOffset
+		        << (again ? "repeated" : "failed twice");
+		if (!again)
+		{
+			entry->currentMagic = magic;
+			return -1;
+		}
 	}
 
 	entry->currentOffset += toRead;
@@ -353,7 +397,8 @@ RGSS_ioSeek(PHYSFS_Io *self, PHYSFS_uint64 offset)
 	if (offset == entry->currentOffset)
 		return 1;
 
-	if (offset > entry->data.size-1)
+	/* The very end is a place too: that is how the length of a sound is found. */
+	if (offset > entry->data.size)
 		return 0;
 
 	/* If rewinding, we need to rewind to begining */

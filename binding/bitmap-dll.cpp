@@ -15,10 +15,12 @@
 **  TRGSSX (KGC Bitmap Extension; a bitmap is [object_id, width, height]
 **    packed): BlendBlt, RopBlt, StretchBltR, SkewBltR, DrawPolygon,
 **    FillPolygon, DrawRegularPolygon, FillRegularPolygon, DrawSpoke, the
-**    interpolation/smoothing mode get/set pairs, SaveToBitmapA, DllGetVersion.
+**    interpolation/smoothing mode get/set pairs, DrawTextNAA/DrawTextFastA,
+**    GetTextSizeNAA/GetTextSizeFastA, SaveToBitmapA, DllGetVersion.
 **
 ** Not done (the caller gets the generic zero): tktk ChangeSize (a Bitmap can't
-** be resized in place), TRGSSX ClipBlt (GDI regions) and its text functions.
+** be resized in place), TRGSSX ClipBlt (GDI regions). TRGSSX text ignores the
+** underline, strikeout and gradation options.
 */
 
 #include "bitmap-dll.h"
@@ -27,6 +29,7 @@
 
 #include "binding-util.h"
 #include "display/bitmap.h"
+#include "display/font.h"
 #include "util/bitmap-dll-ops.h"
 #include "util/debugwriter.h"
 
@@ -235,6 +238,48 @@ bool badoCall(const char *name, VALUE args, VALUE *result) {
 int interpolationMode = 0; /* IM_DEFAULT */
 int smoothingMode = 0;     /* SM_DEFAULT */
 
+std::string textArg(VALUE v) {
+    return RB_TYPE_P(v, T_STRING) ? std::string(RSTRING_PTR(v), strnlen(RSTRING_PTR(v), RSTRING_LEN(v))) : std::string();
+}
+
+/* Gives a bitmap the font of one TRGSSX text call, and its own one back after. */
+class TextFont {
+public:
+    /* color: [main, gradation, shadow/frame, use gradation].pack('l!4'), or nil to only measure. */
+    TextFont(Bitmap *b, VALUE name, int size, int flags, VALUE color) : bitmap(b) {
+        saved = b->getFont();
+        Font font;
+        font = saved;
+        const std::string family = textArg(name);
+        if (!family.empty())
+            font.setName(std::vector<std::string>(1, family));
+        if (size > 0)
+            font.setSize(size, false);
+        font.setBold(flags & 1);
+        font.setItalic(flags & 2);
+        font.setShadow((flags & 0x10) && !(flags & 0x20));
+        font.setOutline(flags & 0x20);
+        if (RB_TYPE_P(color, T_STRING) && RSTRING_LEN(color) >= (long)(3 * sizeof(long))) {
+            long argb[3];
+            memcpy(argb, RSTRING_PTR(color), sizeof argb);
+            Color text = toColor((uint32_t)argb[0]), edge = toColor((uint32_t)argb[2]);
+            font.setColor(text);
+            font.setOutColor(edge);
+        }
+        b->setFont(font);
+    }
+    ~TextFont() { bitmap->setFont(saved); }
+    TextFont(const TextFont &) = delete;
+    TextFont &operator=(const TextFont &) = delete;
+
+private:
+    static Color toColor(uint32_t argb) {
+        return Color((argb >> 16) & 255, (argb >> 8) & 255, argb & 255, argb >> 24);
+    }
+    Bitmap *bitmap;
+    Font saved;
+};
+
 bool trgssxCall(const char *name, VALUE args, VALUE *result) {
     const long argc = RARRAY_LEN(args);
     auto is = [&](const char *n, long count) { return !strcmp(name, n) && argc == count; };
@@ -312,6 +357,32 @@ bool trgssxCall(const char *name, VALUE args, VALUE *result) {
         const uint32_t c0 = argColor(args, 5), c1 = argColor(args, 6);
         *result = ok(editAll(bitmapFromInfo(rb_ary_entry(args, 0)),
                              [&](const Pixels &p) { fillPolygon(p, regularPolygon(x, y, r, n), c0, c1); }));
+    } else if (is("DrawTextFastA", 11) || is("DrawTextNAA", 11)) {
+        /* (dest, dx, dy, dw, dh, text, font name, font size, colors, align, flags) */
+        Bitmap *b = bitmapFromInfo(rb_ary_entry(args, 0));
+        const std::string text = textArg(rb_ary_entry(args, 5));
+        if (b) {
+            TextFont font(b, rb_ary_entry(args, 6), (int)arg(args, 7), (int)arg(args, 10), rb_ary_entry(args, 8));
+            b->drawText(IntRect((int)arg(args, 1), (int)arg(args, 2), (int)arg(args, 3), (int)arg(args, 4)),
+                        text.c_str(), (int)arg(args, 9));
+        }
+        *result = ok(b != nullptr);
+    } else if (is("GetTextSizeFastA", 6) || is("GetTextSizeNAA", 6)) {
+        /* (dest, text, font name, font size, flags, size): size is [0, 0].pack('l!2') to fill in.
+         * Without an answer it kept its zeros, and Liar Jeannie's half-width font script divided
+         * by that width: "float NaN out of range" in its gold window (issue 108). */
+        Bitmap *b = bitmapFromInfo(rb_ary_entry(args, 0));
+        VALUE size = rb_ary_entry(args, 5);
+        const bool usable = b && RB_TYPE_P(size, T_STRING) && RSTRING_LEN(size) >= (long)(2 * sizeof(long));
+        if (usable) {
+            const std::string text = textArg(rb_ary_entry(args, 1));
+            TextFont font(b, rb_ary_entry(args, 2), (int)arg(args, 3), (int)arg(args, 4), Qnil);
+            const IntRect rect = b->textSize(text.c_str());
+            const long wh[2] = {rect.w, rect.h};
+            rb_str_modify(size);
+            memcpy(RSTRING_PTR(size), wh, sizeof wh);
+        }
+        *result = ok(usable);
     } else if (is("SaveToBitmapA", 2)) {
         Bitmap *b = bitmapFromInfo(rb_ary_entry(args, 1));
         VALUE file = rb_ary_entry(args, 0);

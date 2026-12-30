@@ -97,6 +97,10 @@ public:
     DECL_ATTR( LastMileScaling, bool )
     DECL_ATTR( Threadsafe, bool )
     double averageFrameRate();
+    /* How long the last update waited for the next frame, in microseconds */
+    uint32_t lastWaitUs() const;
+    /* Spare microseconds left in the current frame before redrawScreen() + delay() */
+    uint32_t spareBeforeUpdateUs() const;
 
 	/* <internal> */
 	Scene *getScreen() const;

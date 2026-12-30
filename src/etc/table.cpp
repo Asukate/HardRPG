@@ -31,11 +31,13 @@
 /* Init normally */
 Table::Table(int x, int y /*= 1*/, int z /*= 1*/)
     : xs(x), ys(y), zs(z),
+      rev(1),
       data(x*y*z)
 {}
 
 Table::Table(const Table &other)
     : xs(other.xs), ys(other.ys), zs(other.zs),
+      rev(1),
       data(other.data)
 {}
 
@@ -54,6 +56,7 @@ void Table::set(int16_t value, int x, int y, int z)
 	}
 
 	data[xs*ys*z + xs*y + x] = value;
+	++rev;
 
 	modified();
 }
@@ -75,6 +78,7 @@ void Table::resize(int x, int y, int z)
 	xs = x;
 	ys = y;
 	zs = z;
+	++rev;
 
 	return;
 }

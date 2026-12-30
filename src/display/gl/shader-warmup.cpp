@@ -31,6 +31,7 @@ struct Step {
 const Step steps[] = {
     {"pictures", make<SimpleShader>},
     {"sprites", make<SimpleSpriteShader>},
+    {"tinted sprites", make<ToneSpriteShader>},
     {"sprite effects", make<SpriteShader>},
     {"sprites with opacity", make<AlphaSpriteShader>},
     {"fades", make<SimpleAlphaShader>},

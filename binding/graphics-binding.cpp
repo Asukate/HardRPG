@@ -29,6 +29,8 @@
 #ifdef __vita__
 #include "vita_error_report.h"
 #include "vita_startup_timer.h"
+#include <algorithm>
+#include <psp2/kernel/processmgr.h>
 #endif
 
 #ifdef __vita__
@@ -36,6 +38,19 @@ RB_METHOD(graphicsStartupElapsedMs)
 {
     RB_UNUSED_PARAM;
     return rb_float_new(static_cast<double>(vitaStartupTimerElapsedUs()) / 1000.0);
+}
+
+/* [[step, ms from process entry], ...] of this start. */
+RB_METHOD(graphicsStartupMarks)
+{
+    RB_UNUSED_PARAM;
+    VALUE steps = rb_ary_new();
+    const char *name;
+    uint32_t us;
+    for (int i = 0, got; (got = vitaStartupTimerStep(i, &name, &us)) >= 0; ++i)
+        if (got)
+            rb_ary_push(steps, rb_assoc_new(rb_utf8_str_new_cstr(name), rb_float_new(us / 1000.0)));
+    return steps;
 }
 
 RB_METHOD(graphicsStartupMark)
@@ -1085,6 +1100,7 @@ static inline void s42lBindingMark(const char *) {}
 
 #ifdef __vita__
 void vitaTapToWalkTick();
+void vitaRubyJitFrame();
 #endif
 
 /* HardRPGProf: samples asked for during a frame call count as frame time. */
@@ -1095,12 +1111,34 @@ struct ProfFrameScope {
     ~ProfFrameScope() { g_profInFrame.fetch_sub(1, std::memory_order_relaxed); }
 };
 
+void scriptTextTick(); /* binding-mri.cpp */
+
+#ifdef __vita__
+extern "C" int rb_vita_gc_mark_slice(unsigned int usec); /* the Ruby patch, gc.c */
+
+/* A full collection is marked in steps, whenever a page of free objects is used up: a few long
+ * frames. Mark in small pieces instead, BEFORE Graphics::update() renders and sleeps to the frame
+ * deadline, using only time still left in the current frame after recent render cost + 2 ms
+ * headroom so fpsLimiter.delay() absorbs the work instead of overshooting into the next frame.
+ * The steps leave out what was marked here. rgss-off.txt: gc-even-steps. */
+static void markInSpareTime()
+{
+    const uint32_t spare = shState->graphics().spareBeforeUpdateUs();
+    if (spare < 1000)
+        return;
+    rb_vita_gc_mark_slice(std::min<uint32_t>(spare, 6000));
+}
+#endif
+
 RB_METHOD_GUARD(graphicsUpdate)
 {
     ProfFrameScope profFrame_;
+    scriptTextTick();
     vitaGpuPressureSafePoint("graphics_update");
 #ifdef __vita__
     vitaTapToWalkTick();
+    vitaRubyJitFrame();
+    markInSpareTime();
 #endif
     RB_UNUSED_PARAM;
 #if RAPI_MAJOR >= 2
@@ -1576,7 +1614,30 @@ DEF_GRA_PROP_B(ShowCursor)
 DEF_GRA_PROP_F(Scale)
 DEF_GRA_PROP_B(Frameskip)
 DEF_GRA_PROP_B(FixedAspectRatio)
-DEF_GRA_PROP_I(SmoothScaling)
+
+RB_METHOD(graphicsGetSmoothScaling)
+{
+    RB_UNUSED_PARAM;
+    return rb_fix_new(shState->graphics().getSmoothScaling());
+}
+
+/* A mode number here, but true or false in mkxp, which some games were
+ * shipped with: Impostor Factory writes `true` at every start (issue 76).
+ * There, true is the filter chosen in the settings and false is none. */
+RB_METHOD(graphicsSetSmoothScaling)
+{
+    RB_UNUSED_PARAM;
+    static const int chosen = shState->graphics().getSmoothScaling();
+    int value;
+    if (argc == 1 && (argv[0] == Qtrue || argv[0] == Qfalse))
+        value = argv[0] == Qtrue ? chosen : 0;
+    else
+        rb_get_args(argc, argv, "i", &value RB_ARG_END);
+    GFX_LOCK;
+    shState->graphics().setSmoothScaling(value);
+    GFX_UNLOCK;
+    return rb_fix_new(value);
+}
 DEF_GRA_PROP_B(IntegerScaling)
 DEF_GRA_PROP_B(LastMileScaling)
 DEF_GRA_PROP_B(Threadsafe)
@@ -1680,6 +1741,7 @@ void graphicsBindingInit()
     _rb_define_module_function(module, "average_frame_rate", graphicsAverageFrameRate);
 #ifdef __vita__
     _rb_define_module_function(module, "startup_elapsed_ms", graphicsStartupElapsedMs);
+    _rb_define_module_function(module, "startup_marks", graphicsStartupMarks);
     _rb_define_module_function(module, "startup_mark", graphicsStartupMark);
 #endif
 

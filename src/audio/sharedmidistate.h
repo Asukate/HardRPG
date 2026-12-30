@@ -71,6 +71,14 @@ struct SharedMidiState
 		fluid.delete_settings(flSettings);
 	}
 
+	/* The SF2 bank HardRPG ships, whose Music Box needs a fade (see MidiSource) */
+	bool usesBundledBank() const
+	{
+		static const std::string name = "TimGM6mb.sf2";
+		return soundFont.size() >= name.size() &&
+		       !soundFont.compare(soundFont.size() - name.size(), name.size(), name);
+	}
+
 	void initIfNeeded(const Config &conf)
 	{
 		if (inited)

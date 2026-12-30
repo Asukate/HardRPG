@@ -201,6 +201,17 @@ unless Kernel.respond_to?(:rgss_main, true) || defined?(HardRPGProcReturn)
     end
   end
   Proc.prepend(HardRPGProcReturn)
+
+  # Games with loose script files (Pokemon Xenoverse, Nova, Infinite Fusion) evaluate all of them,
+  # the main loop last, from one method. That method is still running while the game plays, so such a
+  # return does not raise: it leaves the method, and the game ends without an error (Xenoverse after
+  # "Continue" and after every won battle). The engine's eval (binding-mri.cpp) passes script files
+  # here, so each is evaluated from a call of its own, which is over once the file is loaded.
+  class Object # not Kernel: the file's classes, constants and methods must land where a script section's do
+    private def __hardrpg_eval_script_file(__hardrpg_code, __hardrpg_file, __hardrpg_line = 1)
+      __hardrpg_eval(__hardrpg_code, nil, __hardrpg_file, __hardrpg_line)
+    end
+  end
 end
 
 # Other Ruby 1.8 methods that 1.9 removed, for RGSS1/2 games (VX Ace already
@@ -291,7 +302,7 @@ module HardRPGLegacyErrinfo
   def self.rewrite(source)
     # Matched as bytes: an RGSS1 section may not be valid UTF-8 (Pokemon Uranium).
     return nil unless source.include?('$!') && source.b =~ CLEAR
-    source.gsub(CLEAR, 'nil')
+    source.b.gsub(CLEAR, 'nil').force_encoding(source.encoding)
   end
 
   def self.apply(scripts)
@@ -303,7 +314,6 @@ module HardRPGLegacyErrinfo
     end
   end
 end
-HardRPGLegacyErrinfo.apply($RGSS_SCRIPTS) unless Kernel.respond_to?(:rgss_main, true)
 
 # Ruby 1.8/1.9 read a class variable inside a top-level `class << Graphics`
 # as Object's class variable, with a warning; Ruby 3.0 raises "class variable
@@ -364,7 +374,6 @@ module HardRPGToplevelClassVars
     end
   end
 end
-HardRPGToplevelClassVars.apply($RGSS_SCRIPTS)
 
 # Ruby 1.8 (RGSS1/2) read `name (x).width` as `name(x).width`: a space
 # before the parentheses still made them the argument list. Ruby 1.9 and
@@ -386,20 +395,60 @@ module HardRPGSpacedCall
     !Kernel.respond_to?(:rgss_main, true)
   end
 
+  # A place the rewrite can apply to: a space, a parenthesis, and after some later ")" of the line
+  # what CONDITION or the dot and bracket ask for. Reading the parser's whole tree for every section
+  # took 14 s of the first start of the Pokemon games on the Vita; most sections have no such place.
+  PLACE = / \((?=[^\n]*\)(?:[.\[]|[ \t]+\?[ \t]|[ \t]*(?:&&|\|\|)))/n
+  CALLED = /\w[?!]? *\z/n
+  KEYWORD = /(?<![\w.:@$])(?:if|unless|while|until|and|or|not|elsif|when|return|next|break|then|else|do|in|case) *\z/n
+  COMMENT = /\A[^"'`\/%#?$]*#(?!.*#\{)(?!\{)/n
+  HEREDOC = /<<[-~]?["'`A-Za-z_]/n
+
+  # The lines of those places, from 1.
+  def self.places(bin)
+    lines = []
+    line = 1
+    counted = at = 0
+    while (at = bin.index(PLACE, at))
+      open = at + 1
+      start = (bin.rindex("\n", at) || -1) + 1
+      before = bin.byteslice(start, open - start)
+      if CALLED.match?(before) && !KEYWORD.match?(before) && !COMMENT.match?(before) &&
+         (close = matching(bin, open)) && followed?(bin, close + 1)
+        line += bin.byteslice(counted, at - counted).count("\n")
+        counted = at
+        lines << line unless lines[-1] == line
+      end
+      at = open
+    end
+    lines
+  end
+
+  def self.followed?(bin, at)
+    c = bin[at]
+    return true if c == '.' || c == '['
+    return false unless c == ' ' || c == "\t" || c == '&' || c == '|'
+    CONDITION.match?(bin.byteslice(at, (bin.index("\n", at) || bin.bytesize) - at + 1))
+  end
+
   def self.rewrite(source)
     # Matched as bytes: an RGSS1 section may not be valid UTF-8 (Pokemon Uranium),
     # and a regexp raises ArgumentError on such text.
-    return nil unless source.is_a?(String) && HINT.match?(source.b)
+    return nil unless source.is_a?(String)
+    bin = source.b
+    lines = places(bin)
+    return nil if lines.empty? || !HINT.match?(bin)
     root = begin
       RubyVM::AbstractSyntaxTree.parse(source)
     rescue SyntaxError, StandardError
       return nil
     end
-    bin = source.dup.force_encoding(Encoding::BINARY)
     starts = [0]
     bin.each_line { |line| starts << starts[-1] + line.bytesize }
     cuts = []
-    walk(root) do |node|
+    # The text of a heredoc is outside the lines of the nodes around it.
+    lines = nil if HEREDOC.match?(bin)
+    walk(root, lines) do |node|
       next unless CALLS.include?(node.type)
       args = node.children[-1]
       next unless args.is_a?(RubyVM::AbstractSyntaxTree::Node) && args.type == :LIST
@@ -412,7 +461,7 @@ module HardRPGSpacedCall
       next unless space && bin[to] == '('
       close = matching(bin, to)
       next unless close && close < starts[arg.last_lineno - 1] + arg.last_column - 1
-      next unless bin[close + 1] == '.' || bin[close + 1] == '[' || CONDITION.match?(bin[(close + 1)..])
+      next unless followed?(bin, close + 1)
       cuts << [to - space[1].size, space[1].size]
     end
     return nil if cuts.empty?
@@ -420,10 +469,15 @@ module HardRPGSpacedCall
     bin.force_encoding(source.encoding)
   end
 
-  def self.walk(node, &block)
+  # Every node, or with lines only those that hold one of them.
+  def self.walk(node, lines = nil, &block)
     return unless node.is_a?(RubyVM::AbstractSyntaxTree::Node)
+    if lines
+      first = lines.bsearch { |line| line >= node.first_lineno }
+      return unless first && first <= node.last_lineno
+    end
     yield node
-    node.children.each { |child| walk(child, &block) }
+    node.children.each { |child| walk(child, lines, &block) }
   end
 
   # The ")" closing the "(" at open (quoted text skipped), or nil.
@@ -457,7 +511,229 @@ module HardRPGSpacedCall
     end
   end
 end
-HardRPGSpacedCall.apply($RGSS_SCRIPTS)
+
+# Ruby 1.8 (RGSS1/2) gave `str = *value` the value itself when there was one
+# element (nil when there was none); Ruby 1.9 and later always give an Array.
+# Bevel's Painting draws every text with a picture font whose draw_text reads
+# `str = *args[4]` and returns unless str is a String, so no text appeared at
+# all (issue 107). Such assignments are found with Ruby's parser and their
+# right side goes through HardRPGLoneSplat.value. `a = [*b]`, `a = *b, c` and
+# `a, b = *c` mean the same in both and are left alone.
+module HardRPGLoneSplat
+  ASSIGNS = %i[LASGN DASGN DASGN_CURR IASGN GASGN CVASGN CDECL].freeze
+  HINT = /[\w?!][ \t]*=[ \t]*\*/n.freeze
+  # Looked for first: HINT starts a match at every letter, about 2 s on the Vita
+  # for the 3.4 MB of scripts of Shin Megami Tensei VX.
+  QUICK = /=[ \t]*\*/n.freeze
+
+  # What Ruby 1.8 assigned for `x = *value`.
+  def self.value(value)
+    list = case value
+           when nil then return nil
+           when Array then value
+           when String then value.lines # 1.8: String#to_a
+           else value.respond_to?(:to_a) ? value.to_a : [value]
+           end
+    list.size > 1 ? list : list[0]
+  end
+
+  def self.rewrite(source)
+    return nil unless source.is_a?(String)
+    bin = source.b
+    return nil unless QUICK.match?(bin) && HINT.match?(bin)
+    root = begin
+      RubyVM::AbstractSyntaxTree.parse(source)
+    rescue SyntaxError, StandardError
+      return nil
+    end
+    starts = [0]
+    bin.each_line { |line| starts << starts[-1] + line.bytesize }
+    edits = []
+    HardRPGSpacedCall.walk(root) do |node|
+      next unless ASSIGNS.include?(node.type)
+      splat = node.children[-1]
+      next unless splat.is_a?(RubyVM::AbstractSyntaxTree::Node) && splat.type == :SPLAT
+      from = starts[splat.first_lineno - 1] + splat.first_column
+      next unless bin[from] == '*' # `[*x]` parses to the same node
+      edits << [from, 1, '::HardRPGLoneSplat.value((']
+      edits << [starts[splat.last_lineno - 1] + splat.last_column, 0, '))']
+    end
+    return nil if edits.empty?
+    edits.sort_by { |edit| edit[0] }.reverse_each { |at, size, text| bin[at, size] = text }
+    bin.force_encoding(source.encoding)
+  end
+
+  def self.apply(scripts)
+    return unless scripts.is_a?(Array)
+    scripts.each do |section|
+      next unless section.is_a?(Array) && section[3].is_a?(String)
+      fixed = rewrite(section[3])
+      section[3] = fixed if fixed
+    end
+  end
+end
+
+# Until Ruby 2.4 a small whole number's class was Fixnum; now it is Integer.
+# The constant still works in Ruby 3.1 (Fixnum == Integer), but text made from
+# the class changed: Zeus81's animation module calls
+# "update_animation_#{value.class}" and has only update_animation_Fixnum,
+# _Bignum and _Float, so Claroscuro ended with NoMethodError
+# (update_animation_Integer) in its intro (issue 105). Each method whose name
+# ends in Fixnum also gets the Integer name, unless the scripts have that
+# name already, and the text "Fixnum" and the symbol :Fixnum become Integer.
+# Comparisons with the constant are not touched.
+module HardRPGFixnumNames
+  METHOD = /\w*Fixnum\z/.freeze
+  LITERAL = /(["'])Fixnum\1|(?<![:\w]):Fixnum\b(?![?!=])/n.freeze
+
+  def self.rewrite(source, taken = nil)
+    return nil unless source.is_a?(String) && source.b.include?('Fixnum')
+    bin = source.b
+    names = bin.scan(/\w+Fixnum\b/n).uniq
+    bin = add_names(source, taken || bin) || bin unless names.empty?
+    bin = bin.gsub(LITERAL) { |text| text.sub('Fixnum', 'Integer') }
+    bin == source.b ? nil : bin.force_encoding(source.encoding)
+  end
+
+  def self.add_names(source, taken)
+    root = begin
+      RubyVM::AbstractSyntaxTree.parse(source)
+    rescue SyntaxError, StandardError
+      return nil
+    end
+    bin = source.b
+    starts = [0]
+    bin.each_line { |line| starts << starts[-1] + line.bytesize }
+    edits = []
+    HardRPGSpacedCall.walk(root) do |node|
+      own = false
+      name = case node.type
+             when :DEFN then node.children[0]
+             when :DEFS then own = true; node.children[1]
+             when :ALIAS then node.children[0].children[0]
+             end
+      next unless name.is_a?(Symbol) && name != :Fixnum && METHOD.match?(name)
+      name = name.to_s.b
+      other = name.sub(/Fixnum\z/n, 'Integer')
+      next if taken.match?(/(?<!\w)#{Regexp.escape(other)}(?!\w)/n)
+      add = "alias #{other} #{name}"
+      if own
+        next unless node.children[0].type == :SELF
+        add = "class << self; #{add}; end"
+      end
+      edits << [starts[node.first_lineno - 1] + node.first_column, '(']
+      edits << [starts[node.last_lineno - 1] + node.last_column, "; #{add})"]
+    end
+    return nil if edits.empty?
+    edits.sort_by { |edit| edit[0] }.reverse_each { |at, text| bin.insert(at, text) }
+    bin
+  end
+
+  def self.apply(scripts)
+    return unless scripts.is_a?(Array)
+    texts = scripts.map { |section| section.is_a?(Array) && section[3].is_a?(String) ? section[3].b : ''.b }
+    return unless texts.any? { |text| text.include?('Fixnum') }
+    taken = texts.select { |text| text.include?('Integer') }.join("\n")
+    scripts.each do |section|
+      next unless section.is_a?(Array) && section[3].is_a?(String)
+      fixed = rewrite(section[3], taken)
+      section[3] = fixed if fixed
+    end
+  end
+end
+# Runs the repairs above on the whole game, in their order, and keeps what they
+# changed on the memory card. Finding the places reads every script several
+# times and parses many of them: about 5 s of every start of Shin Megami Tensei
+# VX on the Vita, more for the big Pokemon games. The same scripts always need the
+# same repairs, so the next start only checks that the scripts are the same.
+module HardRPGScriptRepairs
+  # Change it whenever a repair can give another result for the same scripts
+  # (tests/script-repairs-cache.rb fails when their text changed and this did not).
+  VERSION = 1
+  @status = 'off'
+
+  class << self
+    attr_reader :status
+
+    def folder
+      $hardrpg_script_repairs_cache || 'ux0:/data/hardrpg/cache/repairs-v1'
+    end
+
+    def texts(scripts)
+      scripts.map { |section| section[3] if section.is_a?(Array) && section[3].is_a?(String) }
+    end
+
+    def key(texts)
+      crc = 0
+      adler = 1
+      texts.each do |text|
+        next unless text
+        crc = Zlib.crc32(text, crc)
+        adler = Zlib.adler32(text, adler)
+      end
+      sizes = texts.map { |text| text ? text.bytesize : -1 }.pack('l*')
+      [VERSION, Kernel.respond_to?(:rgss_main, true), crc, adler, Zlib.crc32(sizes), texts.size]
+    end
+
+    def repair(scripts)
+      ace = Kernel.respond_to?(:rgss_main, true)
+      HardRPGLegacyErrinfo.apply(scripts) unless ace
+      HardRPGToplevelClassVars.apply(scripts)
+      HardRPGSpacedCall.apply(scripts)
+      HardRPGLoneSplat.apply(scripts) unless ace
+      HardRPGFixnumNames.apply(scripts)
+    end
+
+    # The kept changes, [[section, encoding, text], ...], or nil.
+    def load(path, key)
+      return nil unless File.file?(path)
+      bytes = File.binread(path)
+      return nil if bytes.bytesize < 8 || bytes.unpack1('N') != Zlib.crc32(bytes.byteslice(4..))
+      kept = Marshal.load(bytes.byteslice(4..))
+      kept.is_a?(Array) && kept[0] == key ? kept[1] : nil
+    rescue StandardError
+      nil
+    end
+
+    def save(path, key, changes)
+      [File.dirname(folder), folder].each { |d| Dir.mkdir(d) unless File.directory?(d) }
+      bytes = Marshal.dump([key, changes])
+      File.binwrite("#{path}.tmp", [Zlib.crc32(bytes)].pack('N') + bytes)
+      File.rename("#{path}.tmp", path)
+    rescue StandardError, NotImplementedError
+      nil
+    end
+
+    def apply(scripts)
+      return unless scripts.is_a?(Array)
+      begin
+        require 'zlib' unless defined?(Zlib)
+      rescue LoadError
+        return repair(scripts)
+      end
+      if Array($hardrpg_off).include?('repairs-cache')
+        @status = 'looked for (keeping is switched off)'
+        return repair(scripts)
+      end
+      before = texts(scripts)
+      key = key(before)
+      path = format('%s/%08x%08x.dat', folder, key[2], key[3])
+      if (changes = load(path, key))
+        changes.each { |i, encoding, text| scripts[i][3] = text.dup.force_encoding(encoding) }
+        return @status = "kept (#{changes.size} sections changed)"
+      end
+      repair(scripts)
+      changes = []
+      before.each_with_index do |text, i|
+        now = scripts[i][3] if text
+        changes << [i, now.encoding.name, now.b] unless now.equal?(text) || now == text
+      end
+      save(path, key, changes)
+      @status = "looked for (#{changes.size} sections changed)"
+    end
+  end
+end
+HardRPGScriptRepairs.apply($RGSS_SCRIPTS)
 
 # Ruby 3.1's peephole pass sometimes crashes the Vita build while compiling
 # a large script (iseq_peephole_optimize). Shin Megami Tensei VX hit it at
@@ -878,8 +1154,12 @@ module HardRPGLegacySyntax
   # those in RGSS1/2 games), whose errors are reported as "(eval):line".
   def self.repair(source, message, eval_code = false)
     fixed = repair_syntax(source, message, eval_code)
-    return fixed unless fixed && HardRPGSpacedCall.enabled?
-    HardRPGSpacedCall.rewrite(fixed) || fixed
+    return fixed unless fixed
+    if HardRPGSpacedCall.enabled?
+      fixed = HardRPGSpacedCall.rewrite(fixed) || fixed
+      fixed = HardRPGLoneSplat.rewrite(fixed) || fixed
+    end
+    HardRPGFixnumNames.rewrite(fixed) || fixed
   end
 
   def self.repair_syntax(source, message, eval_code = false)
@@ -1197,8 +1477,12 @@ module HardRPGLegacyRegexp
   INTERP_N = /#\{[^\n]*\/[imxoues]*n[imxoues]*(?![\w])/
 
   def self.prepare(source)
-    bytes = source.include?('\\x') && source.b.match?(HIGH)
-    interp = source.include?('#{') && source.b.match?(INTERP_N)
+    has_x = source.include?('\\x')
+    has_i = source.include?('#{') && source.include?('/')
+    return nil unless has_x || has_i
+    scan = source.valid_encoding? ? source : source.b
+    bytes = has_x && scan.match?(HIGH)
+    interp = has_i && scan.match?(INTERP_N)
     return nil unless bytes || interp
     text = source.b
     changed = false

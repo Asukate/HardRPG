@@ -17,7 +17,7 @@ def verify_livearea_image(data: bytes, name: str) -> None:
         "sce_sys/icon0.png": (128, 128),
         "sce_sys/pic0.png": (960, 544),
         "sce_sys/livearea/contents/bg0.png": (840, 500),
-        "sce_sys/livearea/contents/startup.png": (280, 158),
+        "sce_sys/livearea/contents/startup.png": (226, 198),
     }
     if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 33:
         raise ValueError(f"invalid LiveArea PNG: {name}")

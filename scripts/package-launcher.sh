@@ -176,6 +176,7 @@ VPK="$OUT/HardRPG-$TITLE_ID-$PROFILE.vpk"
     -a "$ROOT/assets/ca-certificates.crt=ca-certificates.crt" \
     -a "$ROOT/assets/TimGM6mb.sf2=TimGM6mb.sf2" \
     -a "$ROOT/LICENSES/FluidLite.txt=licenses/FluidLite.txt" \
+    -a "$ROOT/LICENSES/sljit.txt=licenses/sljit.txt" \
     -a "$ROOT/LICENSES/TimGM6mb.txt=licenses/TimGM6mb.txt" \
     -a "$ROOT/assets/liberation.ttf=font.ttf" \
     -a "$ROOT/assets/wqymicrohei.ttf=font-cjk.ttf" \

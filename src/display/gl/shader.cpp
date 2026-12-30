@@ -1152,6 +1152,39 @@ void AlphaSpriteShader::setAlpha(float value)
 	gl.Uniform1f(u_alpha, value);
 }
 
+ToneSpriteShader::ToneSpriteShader()
+	: ShaderBase("ToneSpriteShader")
+{
+	INIT_SHADER(sprite, tilemap, ToneSpriteShader);
+
+	ShaderBase::init();
+
+	GET_U(spriteMat);
+	GET_U(tone);
+	GET_U(color);
+	GET_U(opacity);
+}
+
+void ToneSpriteShader::setSpriteMat(const float value[16])
+{
+	gl.UniformMatrix4fv(u_spriteMat, 1, GL_FALSE, value);
+}
+
+void ToneSpriteShader::setTone(const Vec4 &value)
+{
+	setVec4Uniform(u_tone, value);
+}
+
+void ToneSpriteShader::setColor(const Vec4 &value)
+{
+	setVec4Uniform(u_color, value);
+}
+
+void ToneSpriteShader::setOpacity(float value)
+{
+	gl.Uniform1f(u_opacity, value);
+}
+
 
 TransShader::TransShader()
 	: ShaderBase("TransShader")

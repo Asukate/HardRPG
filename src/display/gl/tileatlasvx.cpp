@@ -33,6 +33,7 @@
 #include "glstate.h"
 #include "texpool.h"
 #include "util.h"
+#include "util/vx-wall-shadow.h"
 
 #include <assert.h>
 #include <vector>
@@ -284,7 +285,7 @@ void build(TEXFBO &tf, Bitmap *bitmaps[BM_COUNT])
 	glState.clearColor.pop();
 	vitaDiagLog("ATLAS", "after clear");
 
-	if (rgssVer >= 3)
+	/* VX Ace maps carry shadows, VX draws its own (see readWallShadows) */
 	{
 		SDL_Surface *shadow = createShadowSet();
 		if (tf.selfHires != nullptr) {
@@ -684,11 +685,31 @@ readShadowLayer(Reader &reader, const Table &data,
 		}
 }
 
+/* VX has no shadow layer: the player shades the floor beside walls itself,
+ * above the bottom layer and below the others */
+static void
+readWallShadows(Reader &reader, const Table &data,
+                const Table *flags, int ox, int oy, int w, int h)
+{
+	const int leftHalf = (1 << 0) | (1 << 2);
+	const auto tileAt = [&](int x, int y) { return (int) data.get(x, y, 0); };
+	const auto flagsOf = [&](int tile) { return (int) tableGetSafe(flags, tile); };
+
+	for (int y = 0; y < h; ++y)
+		for (int x = 0; x < w; ++x)
+			if (vxshadow::falls(wrap(x+ox, data.xSize()), wrap(y+oy, data.ySize()), tileAt, flagsOf))
+				onShadowTile(reader, leftHalf, x, y);
+}
+
 void readTiles(Reader &reader, const Table &data,
                const Table *flags, int ox, int oy, int w, int h)
 {
-	for (int i = 0; i < 2; ++i)
-		readLayer(reader, data, flags, ox, oy, w, h, i);
+	readLayer(reader, data, flags, ox, oy, w, h, 0);
+
+	if (rgssVer <= 2)
+		readWallShadows(reader, data, flags, ox, oy, w, h);
+
+	readLayer(reader, data, flags, ox, oy, w, h, 1);
 
 	if (rgssVer >= 3)
 		readShadowLayer(reader, data, ox, oy, w, h);

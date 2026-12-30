@@ -203,6 +203,20 @@ private:
 	GLint u_spriteMat, u_alpha;
 };
 
+class ToneSpriteShader : public ShaderBase
+{
+public:
+	ToneSpriteShader();
+
+	void setSpriteMat(const float value[16]);
+	void setTone(const Vec4 &value);
+	void setColor(const Vec4 &value);
+	void setOpacity(float value);
+
+private:
+	GLint u_spriteMat, u_tone, u_color, u_opacity;
+};
+
 class TransShader : public ShaderBase
 {
 public:
@@ -566,6 +580,7 @@ struct ShaderSet
 #endif
 	SHADER_SET_MEMBER(SimpleSpriteShader, simpleSprite);
 	SHADER_SET_MEMBER(AlphaSpriteShader, alphaSprite);
+	SHADER_SET_MEMBER(ToneSpriteShader, toneSprite);
 	SHADER_SET_MEMBER(SpriteShader, sprite);
 	SHADER_SET_MEMBER(PlaneShader, plane);
 	SHADER_SET_MEMBER(GrayShader, gray);

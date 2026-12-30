@@ -513,7 +513,7 @@ diff -ruN --no-dereference a/source/gxm.c b/source/gxm.c
  #else
  #ifdef LOG_ERRORS
  	vgl_log("%s:%d Failed to create a shared rendertarget of size %dx%d (Out of rendertargets handles).\n", __FILE__, __LINE__, w, h);
-@@ -272,27 +318,42 @@
+@@ -272,27 +318,44 @@
  	for (;;) {
  		// Waiting for garbage collection request
  		sceKernelWaitSema(gc_mutex[0], 1, NULL);
@@ -525,6 +525,8 @@ diff -ruN --no-dereference a/source/gxm.c b/source/gxm.c
 +				// Duplicate-pointer guard: scan the remainder of this slot
 +				// for the same address before freeing (double-free detector).
 +				for (int j = i + 1; j < FRAME_PURGE_LIST_SIZE; j++) {
++					if (!frame_purge_list[frame_purge_clean_idx][j])
++						break;
 +					if (frame_purge_list[frame_purge_clean_idx][j] == frame_purge_list[frame_purge_clean_idx][i]) {
 +						vgl_log("[VGLGC] DUP-DETECT ptr=%p at idx=%d (also idx=%d)\n", frame_purge_list[frame_purge_clean_idx][i], i, j);
 +						break;
@@ -1159,7 +1161,7 @@ diff -ruN --no-dereference a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
  #include "texture_swizzler.h"
  
  #ifdef HAVE_TEX_CACHE
-@@ -85,16 +89,50 @@
+@@ -85,16 +89,54 @@
  }
  
  static int unsafe_allocator_counter = 0;
@@ -1189,30 +1191,40 @@ diff -ruN --no-dereference a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
 +	return res;
 +}
 +
++void vglDrainPurgeRing(void) {
++	/* Submit the open scene and wait for all GPU work to complete, then sweep
++	 * every slot in the deferred purge ring so freed textures and rendertargets
++	 * return to vglMemFree() immediately without waiting for 4 frame swaps. */
++	glFinish();
++	for (int k = 0; k < FRAME_PURGE_FREQ; k++) {
++#if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
++		garbage_collector(0, NULL);
++#else
++		sceKernelWaitSema(gc_mutex[1], 1, NULL);
++		sceKernelSignalSema(gc_mutex[0], 1);
++		sceKernelWaitSema(gc_mutex[1], FRAME_PURGE_FREQ, NULL);
++		sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_FREQ);
++#endif
++	}
++}
++
  void *gpu_alloc_mapped_aligned_unsafe(size_t alignment, size_t size, vglMemType type) {
  	// Performing a garbage collection cycle prior to attempting to allocate the memory again
  	unsafe_allocator_counter++;
 -	sceGxmFinish(gxm_context);
 +	if (mkxp_gpu_allocation_recovery)
 +		mkxp_gpu_allocation_recovery();
-+	/* Submit the open scene before reclamation can advance beyond its
-+	 * deferred resources. Waiting for submitted work alone is insufficient. */
-+	glFinish();
- #if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
- 	garbage_collector(0, NULL);
- #else
- 	sceKernelWaitSema(gc_mutex[1], 1, NULL);
- 	sceKernelSignalSema(gc_mutex[0], 1);
++	vglDrainPurgeRing();
+-#if defined(HAVE_SINGLE_THREADED_GC) && !defined(HAVE_PTHREAD)
+-	garbage_collector(0, NULL);
+-#else
+-	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+-	sceKernelSignalSema(gc_mutex[0], 1);
 -	sceKernelDelayThread(1000000);
-+	/* Wait for the collector to go idle instead of sleeping a fixed second:
-+	 * every outstanding request has returned its token once the full count
-+	 * is available again. The GPU was drained by glFinish above. */
-+	sceKernelWaitSema(gc_mutex[1], FRAME_PURGE_FREQ, NULL);
-+	sceKernelSignalSema(gc_mutex[1], FRAME_PURGE_FREQ);
- #endif
+-#endif
  
  	// Allocating requested memblock
-@@ -335,11 +373,19 @@
+@@ -335,11 +377,19 @@
  	// Allocating texture data buffer
  	const int aligned_w = VGL_ALIGN(w, 8);
  	const int tex_size = aligned_w * h * bpp;
@@ -1284,21 +1296,20 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  
  #include "../shared.h"
  
+-#define HEAP_COOKIE 0x13371337
 +/* Imported pixel blocks share the normal deferred GPU lifetime, but their
 + * allocation is owned by the image decoder rather than an internal mspace. */
 +extern int mkxp_free_texture_pixels(void *) __attribute__((weak));
 +extern size_t mkxp_texture_pixels_size(const void *) __attribute__((weak));
-+
- #define HEAP_COOKIE 0x13371337
--
+ 
++#define HEAP_COOKIE 0x13371337
  GLboolean has_cached_mem = GL_FALSE; // Flag for whether to use cached memory for mempools or not
  
  #ifndef HAVE_CUSTOM_HEAP
-@@ -35,6 +39,109 @@
- static size_t mempool_size[VGL_MEM_ALL] = {0, 0, 0, 0, 0}; // sizes of heap memlbocks (VRAM, RAM, PHYCONT RAM, EXTERNAL)
+@@ -36,6 +40,171 @@
  
  static int mempool_initialized = GL_FALSE;
-+
+ 
 +#ifndef HAVE_CUSTOM_HEAP
 +/* Deferred tail of the main-memory pool (vglSetRamPoolDeferral). Allocating
 + * uncached main memory costs about 13 ms per MiB in the kernel, so a large
@@ -1313,8 +1324,30 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
 +static size_t ram_ext_size = 0;
 +static void *ram_ext_addr = NULL;
 +static void *ram_ext_mspace = NULL;
-+enum { RAM_EXT_NONE, RAM_EXT_PENDING, RAM_EXT_READY, RAM_EXT_ADOPTED, RAM_EXT_FAILED };
++enum { RAM_EXT_NONE, RAM_EXT_PENDING, RAM_EXT_READY, RAM_EXT_ADOPTED, RAM_EXT_FAILED, RAM_EXT_RELEASED };
 +static volatile int ram_ext_state = RAM_EXT_NONE;
++/* The tail can be given back while it is empty (vglReleaseRamPoolTail), from any
++ * thread. The lock covers its state, its allocations and its frees; a live
++ * allocation keeps it in place, so a pointer into it needs no lock to be recognised. */
++static volatile int ram_ext_lock = 0;
++static int32_t ram_ext_live = 0;
++
++static inline __attribute__((always_inline)) GLboolean ram_ext_try_enter(void) {
++	return !__sync_lock_test_and_set(&ram_ext_lock, 1);
++}
++
++static void ram_ext_enter(void) {
++	int spins = 0;
++	while (!ram_ext_try_enter())
++		if (++spins >= 64) { // no endless spin: the holder may have a lower priority
++			sceKernelDelayThread(50);
++			spins = 0;
++		}
++}
++
++static inline __attribute__((always_inline)) void ram_ext_leave(void) {
++	__sync_lock_release(&ram_ext_lock);
++}
 +
 +static int ram_ext_alloc_thread(SceSize args, void *argp) {
 +	SceUID block = sceKernelAllocMemBlock("ram_mempool_ext", ram_ext_type, ram_ext_size, NULL);
@@ -1350,12 +1383,12 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
 +	__atomic_sub_fetch(used, (int32_t)(sceClibMspaceMallocUsableSize(ptr) + MSPACE_CHUNK_OVERHEAD), __ATOMIC_RELAXED);
 +}
 +
-+// GL thread only. With wait, blocks until the background allocation is done.
++// With the lock held. With wait, blocks until the background allocation is done.
 +static GLboolean ram_ext_adopt(GLboolean wait) {
 +	int state = ram_ext_state;
 +	if (state == RAM_EXT_ADOPTED)
 +		return GL_TRUE;
-+	if (state == RAM_EXT_NONE || (state == RAM_EXT_PENDING && !wait))
++	if (state == RAM_EXT_NONE || state == RAM_EXT_RELEASED || (state == RAM_EXT_PENDING && !wait))
 +		return GL_FALSE;
 +	if (ram_ext_thread >= 0) {
 +		sceKernelWaitThreadEnd(ram_ext_thread, NULL, NULL);
@@ -1383,15 +1416,25 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
 +
 +// VGL_MEM_RAM allocation: the eager region first, then the deferred tail.
 +static void *ram_alloc(size_t alignment, size_t size, GLboolean zero) {
-+	if (ram_ext_state == RAM_EXT_READY)
++	if (ram_ext_state == RAM_EXT_READY) {
++		ram_ext_enter();
 +		ram_ext_adopt(GL_FALSE);
++		ram_ext_leave();
++	}
 +	void *res = NULL;
 +	if (mempool_mspace[VGL_MEM_RAM])
 +		res = mspace_track(&mspace_used[VGL_MEM_RAM], alignment ? sceClibMspaceMemalign(mempool_mspace[VGL_MEM_RAM], alignment, size) :
 +			zero ? sceClibMspaceCalloc(mempool_mspace[VGL_MEM_RAM], 1, size) : sceClibMspaceMalloc(mempool_mspace[VGL_MEM_RAM], size));
-+	if (!res && ram_ext_state != RAM_EXT_NONE && ram_ext_adopt(GL_TRUE))
-+		res = mspace_track(&ram_ext_used, alignment ? sceClibMspaceMemalign(ram_ext_mspace, alignment, size) :
-+			zero ? sceClibMspaceCalloc(ram_ext_mspace, 1, size) : sceClibMspaceMalloc(ram_ext_mspace, size));
++	if (!res && ram_ext_state != RAM_EXT_NONE && ram_ext_state != RAM_EXT_RELEASED) {
++		ram_ext_enter();
++		if (ram_ext_adopt(GL_TRUE)) {
++			res = mspace_track(&ram_ext_used, alignment ? sceClibMspaceMemalign(ram_ext_mspace, alignment, size) :
++				zero ? sceClibMspaceCalloc(ram_ext_mspace, 1, size) : sceClibMspaceMalloc(ram_ext_mspace, size));
++			if (res)
++				++ram_ext_live;
++		}
++		ram_ext_leave();
++	}
 +	return res;
 +}
 +#endif
@@ -1401,10 +1444,41 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
 +	ram_eager_size = VGL_ALIGN(eager_size, 1024 * 1024);
 +#endif
 +}
- 
++
++uint32_t vglReleaseRamPoolTail(void) {
++#ifndef HAVE_CUSTOM_HEAP
++	if ((ram_ext_state != RAM_EXT_READY && ram_ext_state != RAM_EXT_ADOPTED) || !ram_ext_try_enter())
++		return 0;
++	uint32_t released = 0;
++	if (ram_ext_state == RAM_EXT_READY || (ram_ext_state == RAM_EXT_ADOPTED && !ram_ext_live)) {
++		const GLboolean adopted = ram_ext_state == RAM_EXT_ADOPTED;
++		void *addr = ram_ext_addr;
++		ram_ext_state = RAM_EXT_RELEASED;
++		__sync_synchronize();
++		if (adopted) {
++			sceClibMspaceDestroy(ram_ext_mspace);
++			sceGxmUnmapMemory(addr);
++		} else if (ram_ext_thread >= 0) {
++			sceKernelWaitThreadEnd(ram_ext_thread, NULL, NULL);
++			sceKernelDeleteThread(ram_ext_thread);
++			ram_ext_thread = -1;
++		}
++		ram_ext_mspace = ram_ext_addr = NULL;
++		if (sceKernelFreeMemBlock(ram_ext_block) >= 0)
++			released = ram_ext_size;
++		ram_ext_block = -1;
++	}
++	ram_ext_leave();
++	return released;
++#else
++	return 0;
++#endif
++}
++
  #ifdef HAVE_WRAPPED_ALLOCATORS
  void *__real_calloc(uint32_t nmember, uint32_t size);
-@@ -304,6 +411,20 @@
+ void __real_free(void *addr);
+@@ -304,6 +473,20 @@
  	heap_destroy();
  #endif
  
@@ -1425,7 +1499,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  	for (int i = 0; i < VGL_MEM_EXTERNAL; i++) {
  #ifndef HAVE_CUSTOM_HEAP
  		sceClibMspaceDestroy(mempool_mspace[i]);
-@@ -333,6 +454,14 @@
+@@ -333,6 +516,14 @@
  	mempool_size[VGL_MEM_SLOW] = VGL_ALIGN(size_phycont, 1024 * 1024);
  #endif
  	mempool_size[VGL_MEM_BUDGET] = VGL_ALIGN(size_cdlg, 4 * 1024);
@@ -1440,7 +1514,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  
  #ifdef HAVE_CUSTOM_HEAP
  	// Initialize heap
-@@ -365,6 +494,7 @@
+@@ -365,6 +556,7 @@
  				sceGxmMapMemory(mempool_addr[i], mempool_size[i], SCE_GXM_MEMORY_ATTRIB_RW);
  #ifndef HAVE_CUSTOM_HEAP
  				mempool_mspace[i] = sceClibMspaceCreate(mempool_addr[i], mempool_size[i]);
@@ -1448,7 +1522,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  #else
  				heap_extend(i, mempool_addr[i], mempool_size[i]);
  #endif
-@@ -401,6 +531,22 @@
+@@ -401,6 +593,22 @@
  	mempool_size[VGL_MEM_EXTERNAL] = info.mappedSize;
  	mempool_addr[VGL_MEM_EXTERNAL] = info.mappedBase;
  
@@ -1471,7 +1545,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  	mempool_initialized = 1;
  }
  
-@@ -414,6 +560,10 @@
+@@ -414,6 +622,10 @@
  		return VGL_MEM_VRAM;
  	else if (addr >= mempool_addr[VGL_MEM_RAM] && (addr < (void *)((uint8_t *)mempool_addr[VGL_MEM_RAM] + mempool_size[VGL_MEM_RAM])))
  		return VGL_MEM_RAM;
@@ -1482,11 +1556,14 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  #ifndef PHYCONT_ON_DEMAND
  	else if (addr >= mempool_addr[VGL_MEM_SLOW] && (addr < (void *)((uint8_t *)mempool_addr[VGL_MEM_SLOW] + mempool_size[VGL_MEM_SLOW])))
  		return VGL_MEM_SLOW;
-@@ -458,13 +608,40 @@
+@@ -458,15 +670,42 @@
  		return tm_free[type];
  	}
  #else
 -	} else if (mempool_size[type]) {
+-		SceClibMspaceStats stats;
+-		sceClibMspaceMallocStats(mempool_mspace[type], &stats);
+-		return stats.capacity - stats.current_in_use;
 +	} else if (mempool_size[type] && mempool_mspace[type]) {
 +		int32_t used = __atomic_load_n(&mspace_used[type], __ATOMIC_RELAXED);
 +		size_t res = (size_t)used < mspace_capacity[type] ? mspace_capacity[type] - (size_t)used : 0;
@@ -1500,21 +1577,17 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
 +				res += ram_ext_size;
 +		}
 +		return res;
-+	} else
-+		return 0;
-+#endif
-+}
-+
+ 	} else
+ 		return 0;
+ #endif
+ }
+ 
 +/* The same figure from a full walk of the heap (slow): for checking the counters only. */
 +size_t vgl_mem_get_free_space_walk(vglMemType type) {
 +#ifndef HAVE_CUSTOM_HEAP
 +	if (type < VGL_MEM_EXTERNAL && type != VGL_MEM_SLOW && mempool_size[type] && mempool_mspace[type]) {
- 		SceClibMspaceStats stats;
- 		sceClibMspaceMallocStats(mempool_mspace[type], &stats);
--		return stats.capacity - stats.current_in_use;
--	} else
--		return 0;
--#endif
++		SceClibMspaceStats stats;
++		sceClibMspaceMallocStats(mempool_mspace[type], &stats);
 +		size_t res = stats.capacity - stats.current_in_use;
 +		if (type == VGL_MEM_RAM && ram_ext_state == RAM_EXT_ADOPTED) {
 +			sceClibMspaceMallocStats(ram_ext_mspace, &stats);
@@ -1525,19 +1598,20 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
 +	}
 +#endif
 +	return vgl_mem_get_free_space(type);
- }
- 
++}
++
  size_t vgl_mem_get_total_space(vglMemType type) {
-@@ -474,12 +651,20 @@
+ 	if (type == VGL_MEM_ALL) {
+ 		size_t size = 0;
+@@ -474,12 +713,20 @@
  			size += vgl_mem_get_total_space(i);
  		}
  		return size;
 -	} else {
 -		return mempool_size[type];
--	}
-+	}
+ 	}
 +#ifndef HAVE_CUSTOM_HEAP
-+	if (type == VGL_MEM_RAM && ram_ext_state != RAM_EXT_NONE && ram_ext_state != RAM_EXT_FAILED)
++	if (type == VGL_MEM_RAM && ram_ext_state != RAM_EXT_NONE && ram_ext_state != RAM_EXT_FAILED && ram_ext_state != RAM_EXT_RELEASED)
 +		return mempool_size[type] + ram_ext_size;
 +#endif
 +	return mempool_size[type];
@@ -1552,7 +1626,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  	vglMemType type = vgl_mem_get_type_by_addr(ptr);
  	if (type == VGL_MEM_EXTERNAL)
  		return malloc_usable_size(ptr);
-@@ -496,6 +681,10 @@
+@@ -496,6 +743,10 @@
  }
  
  void vgl_free(void *ptr) {
@@ -1563,14 +1637,17 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  	vglMemType type = vgl_mem_get_type_by_addr(ptr);
  	if (type == VGL_MEM_EXTERNAL)
  #ifdef HAVE_WRAPPED_ALLOCATORS
-@@ -513,8 +702,13 @@
+@@ -513,8 +764,16 @@
  	else
  		heap_blk_free(ptr);
  #else
 -	else if (mempool_mspace[type])
 +	else if (type == VGL_MEM_RAM && ram_ext_contains(ptr)) {
++		ram_ext_enter();
 +		mspace_untrack(&ram_ext_used, ptr);
 +		sceClibMspaceFree(ram_ext_mspace, ptr);
++		--ram_ext_live;
++		ram_ext_leave();
 +	} else if (mempool_mspace[type]) {
 +		mspace_untrack(&mspace_used[type], ptr);
  		sceClibMspaceFree(mempool_mspace[type], ptr);
@@ -1578,7 +1655,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  #endif
  }
  
-@@ -533,8 +727,10 @@
+@@ -533,8 +792,10 @@
  	else if (size <= tm_free[type])
  		return heap_alloc(type, size, MEM_ALIGNMENT);
  #else
@@ -1590,7 +1667,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  #endif
  	return NULL;
  }
-@@ -554,8 +750,10 @@
+@@ -554,8 +815,10 @@
  	else if (num * size <= tm_free[type])
  		return heap_alloc(type, num * size, MEM_ALIGNMENT);
  #else
@@ -1602,7 +1679,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  #endif
  	return NULL;
  }
-@@ -575,13 +773,37 @@
+@@ -575,13 +838,37 @@
  	else if (size <= tm_free[type])
  		return heap_alloc(type, size, alignment);
  #else
@@ -1642,7 +1719,7 @@ diff -ruN --no-dereference a/source/utils/mem_utils.c b/source/utils/mem_utils.c
  	vglMemType type = vgl_mem_get_type_by_addr(ptr);
  	if (type == VGL_MEM_EXTERNAL)
  #ifdef HAVE_WRAPPED_ALLOCATORS
-@@ -603,8 +825,23 @@
+@@ -603,8 +890,23 @@
  	}
  #endif
  #ifndef HAVE_CUSTOM_HEAP
@@ -1722,21 +1799,26 @@ diff -ruN --no-dereference a/source/vitaGL.h b/source/vitaGL.h
  // Simple vitaGL init function. Legacy pool size is the amount of memory to reserve to handle immediate mode usage.
  GLboolean vglInit(int legacy_pool_size);
  
-@@ -1104,6 +1120,8 @@
+@@ -1104,6 +1120,10 @@
  
  // Gets the total amount of free memory in a given internal memory pool.
  size_t vglMemFree(vglMemType type);
 +// Same as vglMemFree, from a full walk of the heap (slow): for checking only.
 +size_t vglMemFreeExact(vglMemType type);
++// Finishes all submitted GPU work and immediately drains all deferred purge-ring slots.
++void vglDrainPurgeRing(void);
  
  // Gets the total amount of free and used memory in a given internal memory pool.
  size_t vglMemTotal(vglMemType type);
-@@ -1123,6 +1141,9 @@
+@@ -1123,6 +1143,12 @@
  // Change the total memory to use for internal circular pools to use in vitaGL. Disabled with NO_CIRCULAR_POOL. Default value: 32 * 1024 * 1024.
  void vglSetCircularPoolSize(uint32_t size);
  
 +// Allocate only eager_size bytes of the main-memory (VGL_MEM_RAM) pool in vglInit and the rest on a background thread. Default: 0 (the whole pool in vglInit).
 +void vglSetRamPoolDeferral(uint32_t eager_size);
++
++// Give the deferred part of the VGL_MEM_RAM pool back to the kernel if nothing is allocated in it. Any thread. Returns the bytes released, 0 if it is in use, still being allocated, or already gone. Later allocations use the other pools.
++uint32_t vglReleaseRamPoolTail(void);
 +
  // Sets the number of buffers to use for the display swapchain. Default value: 3.
  void vglSetDisplayBufferCount(int count);

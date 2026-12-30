@@ -37,6 +37,9 @@
 
 #include "sigslot/signal.hpp"
 
+#include <algorithm>
+#include <vector>
+
 static float fwrap(float value, float range)
 {
 	float res = fmod(value, range);
@@ -145,6 +148,60 @@ struct PlanePrivate
 			}
 
 		qArray.commit();
+	}
+
+	/* A bitmap stored as a crop or in bands, because the whole image does not
+	 * fit in memory (issue 87: a 3200x2816 world map): the visible part of
+	 * each piece, for every repeat of the image. Texture repeat cannot be
+	 * used, as no texture holds the whole image. */
+	SimpleQuadArray pieceQuads;
+
+	void drawPieces(ShaderBase &shader)
+	{
+		const float w = bitmap->width(), h = bitmap->height();
+		const FloatRect area(sceneGeo.rect);
+		if (zoomX <= 0 || zoomY <= 0 || area.w <= 0 || area.h <= 0)
+			return;
+
+		/* The visible area in image pixels, moved into the first repeat. */
+		const float left = fwrap((sceneGeo.orig.x + ox) / zoomX, w);
+		const float top = fwrap((sceneGeo.orig.y + oy) / zoomY, h);
+		const float right = left + area.w / zoomX, bottom = top + area.h / zoomY;
+
+		struct Draw { int piece; FloatRect tex, pos; };
+		std::vector<Draw> draws;
+		for (int i = 0; i < bitmap->imagePieceCount(); ++i)
+		{
+			IntRect shows;
+			Vec2i origin;
+			bitmap->imagePiece(i, shows, origin);
+			for (float ty = 0; ty < bottom; ty += h)
+				for (float tx = 0; tx < right; tx += w)
+				{
+					const float x0 = std::max(left, tx + shows.x);
+					const float y0 = std::max(top, ty + shows.y);
+					const float x1 = std::min(right, tx + shows.x + shows.w);
+					const float y1 = std::min(bottom, ty + shows.y + shows.h);
+					if (x1 <= x0 || y1 <= y0)
+						continue;
+					const float px0 = area.x + (x0 - left) * zoomX, py0 = area.y + (y0 - top) * zoomY;
+					const float px1 = area.x + (x1 - left) * zoomX, py1 = area.y + (y1 - top) * zoomY;
+					draws.push_back(Draw{i, FloatRect(x0 - tx - origin.x, y0 - ty - origin.y, x1 - x0, y1 - y0),
+					                     FloatRect(px0, py0, px1 - px0, py1 - py0)});
+				}
+		}
+		if (draws.empty())
+			return;
+
+		pieceQuads.resize(draws.size());
+		for (size_t i = 0; i < draws.size(); ++i)
+			Quad::setTexPosRect(&pieceQuads.vertices[i * 4], draws[i].tex, draws[i].pos);
+		pieceQuads.commit();
+		for (size_t i = 0; i < draws.size(); ++i)
+		{
+			bitmap->bindImagePiece(shader, draws[i].piece);
+			pieceQuads.draw(i, 1);
+		}
 	}
 
 	void prepare()
@@ -309,15 +366,23 @@ void Plane::draw()
 
 	glState.blendMode.pushSet(p->blendType);
 
-	p->bitmap->bindTex(*base);
+	const bool pieces = p->bitmap->imagePieceCount() > 0;
+	p->bitmap->bindTex(*base, true, pieces);
 
-	if (gl.npot_repeat)
-		TEX::setRepeat(true);
+	if (pieces)
+	{
+		p->drawPieces(*base);
+	}
+	else
+	{
+		if (gl.npot_repeat)
+			TEX::setRepeat(true);
 
-	p->qArray.draw();
+		p->qArray.draw();
 
-	if (gl.npot_repeat)
-		TEX::setRepeat(false);
+		if (gl.npot_repeat)
+			TEX::setRepeat(false);
+	}
 
 	glState.blendMode.pop();
 }

@@ -8,11 +8,18 @@
 # scripts say is kept; whether methods are still native is checked on every start.
 require 'zlib' unless defined?(Zlib)
 
+# Module#name itself, for game classes and modules: a game may define its own self.name, with
+# arguments or a different meaning (The Deed's Achievements.name(symbol)).
+module HardRPGModuleName
+  NAME = ::Module.instance_method(:name)
+  def self.of(mod) = NAME.bind_call(mod)
+end
+
 module HardRPGVXAceScanCache
-  # Change it whenever a check's result for the same scripts can change (13: HardRPGJetPath took Jet's
+  # Change it whenever a check's result for the same scripts can change (16: HardRPGNameLabels; 15: HardRPGOffscreenSprites::ADDONS; 14: HardRPGWeather; 13: HardRPGJetPath took Jet's
   # plain pathfinder; HardRPGOffscreenSprites supports CanariAlternate Multilayer, Star Aura, and MINTO
   # Light guards), or games keep the old answer.
-  VERSION = 13
+  VERSION = 16
   MAX_GAMES = 64
 
   @data = nil
@@ -24,6 +31,10 @@ module HardRPGVXAceScanCache
     end
 
     def key
+      if defined?(HardRPGScriptText) && HardRPGScriptText.respond_to?(:signature)
+        crc, bytes = HardRPGScriptText.signature
+        return "#{VERSION}:#{crc}:#{bytes}"
+      end
       @key = nil unless @key_for.equal?($RGSS_SCRIPTS)
       @key_for = $RGSS_SCRIPTS
       @key ||= begin
@@ -495,7 +506,7 @@ module HardRPGNoteEval
         elsif text.match?(IN_PLACE) || text.include?("\n")
           IN_PLACE_MARK
         else
-          name = :"hardrpg_note_formula_#{owner.name.downcase}_#{table.size}"
+          name = :"hardrpg_note_formula_#{HardRPGModuleName.of(owner).to_s.downcase}_#{table.size}"
           begin
             owner.class_eval("def #{name}\n#{text}\nend", '(note formula)', 0)
             name
@@ -965,7 +976,9 @@ module HardRPGOffscreenSprites
     # Hime's Character Sprite Zoom: original update_other, then zoom_x/zoom_y from the character.
     'update_other' => %w[2696220213:2716806441:118],
     # CanariAlternate Multilayer + Star Aura Effect (星潟)
-    'initialize' => %w[3927437112:2930589648:167 1005275208:1823157544:118],
+    # The last three: the add-ons of ADDONS below, which only set a variable of their own.
+    'initialize' => %w[3927437112:2930589648:167 1005275208:1823157544:118
+                       1175637315:805252166:118 158882326:615262690:112 3084016127:212282247:116],
     'update' => %w[2439566330:1723218754:151 3250733755:3727629176:71],
     'start_balloon' => %w[2596273265:319625372:63],
   }.freeze
@@ -976,6 +989,37 @@ module HardRPGOffscreenSprites
     'update' => '3098554649:2917607848:107',
     'start_balloon' => '3846192872:4009776665:239',
   }.freeze
+  # Add-ons many Japanese games share, each wrapped around the default update (and maybe
+  # setup_new_effect). name => { wrapped method => [its text, the name it gave the method under it] },
+  # helpers: the methods that run while the add-on shows nothing, readers: what it asks the
+  # character. The native skip (parkAddonsIdle) leaves a sprite parked only while every one of them
+  # shows nothing and has nothing to start; any other text keeps the skip off.
+  ADDONS = {
+    'icon_popup' => { # tomoaky, RGSS3_アイコンポップ
+      'update' => ['307374047:1394546116:55', 'tmicpop_sprite_character_update'],
+      'setup_new_effect' => ['2992707795:2744009094:179', 'tmicpop_sprite_character_setup_new_effect'],
+      helpers: { 'update_icpop' => '3890572224:3058747274:585' }, readers: %w[icpop_id]
+    },
+    'name_popup' => { # tomoaky, RGSS3_ネームポップ
+      'update' => ['2810556081:803746711:138', 'tmnpop_sprite_character_update'],
+      helpers: { 'update_namepop' => '1456001171:3251645132:122' }, readers: %w[namepop]
+    },
+    'auto_balloon' => { # Rokan, フキダシアイコン常時再生
+      'update' => ['2344236318:4264694792:51', '_auto_balloon_update'],
+      helpers: { 'update_auto_balloon' => '303264246:1395047216:524',
+                 'dispose_auto_balloon' => '2533800715:3622909081:147' }, readers: %w[auto_balloon]
+    },
+    'sprite_extension' => { # tomoaky, キャラクター表示拡張
+      'update' => ['898467380:3175272439:607', 'tmsprex_sprite_character_update'],
+      helpers: {}, readers: %w[zoom_x zoom_y angle zoom_anime swing_anime circle_anime ex_count_max]
+    },
+    'map_light' => { # tomoaky, 明かり
+      'update' => ['4217141361:1505105342:55', 'tmlight_sprite_character_update'],
+      'setup_new_effect' => ['4239590864:3734983667:226', 'tmlight_sprite_character_setup_new_effect'],
+      helpers: { 'update_light' => '2615389333:1337608432:207' }, readers: %w[light_data]
+    },
+  }.freeze
+  DEFAULT_UPDATE = '3098554649:2917607848:107'
   # Galv's Character Animations wraps every sprite's update: the default update (native), then a step
   # that only touches the party's look and the sprite's own idle count. The native skip would leave
   # that step out too, so with it the parking is done here: a parked sprite runs only that step.
@@ -1026,10 +1070,11 @@ module HardRPGOffscreenSprites
       false
     end
 
-    def check_scripts(defs)
+    # except: methods already checked another way (addon_chain).
+    def check_scripts(defs, except = [])
       defs.each do |key, list|
         cname, name = key.split('#', 2)
-        next unless cname == 'Sprite_Character' && !SAFE.include?(name)
+        next unless cname == 'Sprite_Character' && !SAFE.include?(name) && !except.include?(name)
         next if list.size <= 1
         known = KNOWN[name] || []
         next if HardRPGKnownMethods.digest(list[0][0]) == KNOWN_BASE[name] &&
@@ -1052,6 +1097,97 @@ module HardRPGOffscreenSprites
       end.map { |cname| Object.const_get(cname) }
     rescue StandardError
       []
+    end
+
+    # The script text a method in place came from, or nil.
+    def text_of(um, key)
+      index, src = HardRPGKnownMethods.section_of((um.source_location || [])[0])
+      return nil unless src
+      text, line = ((@addon_parsed ||= {})[index] ||= HardRPGNative::Norm.methods(src))[key]
+      text && line == um.source_location[1] ? text : nil
+    end
+
+    # um is the native method that replaced the default text of that name.
+    def native_default?(um, method)
+      um.source_location.nil? && um.original_name == method.to_sym
+    end
+
+    # Follows the methods in place from the outermost wrapper to the native default ones. Returns
+    # [add-on names, { [class name, method] => source location }], or nil when anything on the way,
+    # a helper or a reader is not exactly a known add-on's.
+    def addon_chain
+      names = []
+      locs = {}
+      %w[update setup_new_effect].each do |method|
+        at = method
+        loop do
+          um = Sprite_Character.instance_method(at)
+          return nil unless um.owner.equal?(Sprite_Character)
+          locs[['Sprite_Character', at]] = um.source_location
+          break if native_default?(um, method)
+          return nil if um.source_location.nil? || locs.size > 40
+          digest = (text = text_of(um, "Sprite_Character##{method}")) && HardRPGKnownMethods.digest(text)
+          name, addon = ADDONS.find { |_, a| a[method] && a[method][0] == digest }
+          return nil unless name && Sprite_Character.method_defined?(addon[method][1])
+          names << name
+          at = addon[method][1]
+        end
+      end
+      names.uniq!
+      names.each do |name|
+        ADDONS[name][:helpers].each do |helper, digest|
+          um = Sprite_Character.instance_method(helper)
+          text = text_of(um, "Sprite_Character##{helper}")
+          return nil unless um.owner.equal?(Sprite_Character) && text && HardRPGKnownMethods.digest(text) == digest
+          locs[['Sprite_Character', helper]] = um.source_location
+        end
+        character_classes.each do |klass|
+          ADDONS[name][:readers].each do |reader|
+            next unless klass.method_defined?(reader)
+            loc = klass.instance_method(reader).source_location
+            _, src = HardRPGKnownMethods.section_of((loc || [])[0])
+            return nil unless src && src.lines[loc[1] - 1].to_s =~ /\A\s*attr_(reader|accessor)\s.*:#{reader}\b/
+            locs[[klass.name, reader]] = loc
+          end
+        end
+      end
+      names.empty? ? nil : [names, locs]
+    rescue NameError
+      nil
+    end
+
+    def character_classes(klass = Game_CharacterBase)
+      [klass] + klass.subclasses.flat_map { |k| character_classes(k) }
+    end
+
+    # nil when the default update is not wrapped at all (the plain check decides).
+    def install_addons(swapped)
+      return nil if Sprite_Character.instance_method(:update).source_location.nil?
+      return nil unless HardRPGNative.respond_to?(:park_addons) && Class.method_defined?(:subclasses)
+      return nil unless swapped.include?('Spriteset_Map#update_characters') &&
+                        Spriteset_Map.instance_method(:update_characters).source_location.nil? &&
+                        HardRPGNative.swapped_digest('Sprite_Character#update') == DEFAULT_UPDATE
+      return nil if included_update? || Array($hardrpg_off).include?('addon-park')
+      names, locs = HardRPGVXAceScanCache.fetch(:offscreen_addons) do
+        chain = addon_chain
+        next nil unless chain
+        status = check_scripts(HardRPGRefreshFilter.definitions($RGSS_SCRIPTS || [], %w[Sprite_Character]),
+                               %w[update setup_new_effect])
+        status = check_unreadable($RGSS_SCRIPTS || []) if status == 'on'
+        status == 'on' ? chain : nil
+      end
+      return nil unless names
+      return nil unless locs.all? { |(cname, name), loc| Object.const_get(cname).instance_method(name).source_location == loc }
+      HardRPGNative.park_addons(names)
+      HardRPGNative.set_option('offscreen_skip', true)
+      # Not "on": what relies on every sprite update being the default one stays off.
+      "add-ons (#{names.join(', ')})"
+    end
+
+    # A module between Sprite_Character and Sprite_Base with an update of its own.
+    def included_update?
+      Sprite_Character.ancestors.take_while { |m| !m.equal?(Sprite_Base) }
+                      .any? { |m| !m.equal?(Sprite_Character) && m.instance_methods(false).include?(:update) }
     end
 
     # Galv's update over the native default update: parking in Ruby (GalvPark). Its status does not
@@ -1106,9 +1242,12 @@ module HardRPGOffscreenSprites
       return @status = 'off (disabled)' if $hardrpg_vxace_map_speedups == false
       return @status = 'off (not VX Ace)' unless Kernel.respond_to?(:rgss_main, true)
       return @status = 'off (no native events)' unless defined?(HardRPGNative) && HardRPGNative.respond_to?(:set_option)
+      HardRPGNative.set_option('tight_park', false) if Array($hardrpg_off).include?('tight-park')
       swapped = HardRPGNative.respond_to?(:swapped) ? HardRPGNative.swapped : []
       galv = install_galv(swapped)
       return @status = galv if galv
+      addons = install_addons(swapped)
+      return @status = addons if addons
       %w[Spriteset_Map#update_characters Sprite_Character#update].each do |key|
         cname, name = key.split('#', 2)
         um = (Object.const_get(cname).instance_method(name) rescue nil)
@@ -1125,10 +1264,11 @@ module HardRPGOffscreenSprites
           break if mod.equal?(sb)
           next if mod.equal?(sc)
           next unless mod.instance_methods(false).include?(:update)
-          if mod.name == 'Add_Light_Sprite' && swapped.include?('Add_Light_Sprite#update')
+          mod_name = HardRPGModuleName.of(mod)
+          if mod_name == 'Add_Light_Sprite' && swapped.include?('Add_Light_Sprite#update')
             minto_light = true
           else
-            return @status = "off (included #{mod.name}#update)"
+            return @status = "off (included #{mod_name}#update)"
           end
         end
       end
@@ -1372,13 +1512,14 @@ module HardRPGSteadySprites
       um = (klass.instance_method(name) rescue nil)
       return nil unless um # never called: it would raise
       owner = um.owner
-      key = "#{owner.name}##{name}"
+      owner_name = HardRPGModuleName.of(owner)
+      key = "#{owner_name}##{name}"
       loc = um.source_location
       unless loc
         # an alias keeps the name it was defined under (hudell_update_other: the native update_other)
         return nil if [Kernel, Object, BasicObject, Sprite].include?(owner) || swapped.include?(key) ||
-                      swapped.include?("#{owner.name}##{um.original_name}")
-        return nil if owner.name.to_s.start_with?('HardRPGNative::SpriteScripts::')
+                      swapped.include?("#{owner_name}##{um.original_name}")
+        return nil if owner_name.to_s.start_with?('HardRPGNative::SpriteScripts::')
         return "native #{key}"
       end
       index, src = HardRPGKnownMethods.section_of(loc[0])
@@ -1462,6 +1603,10 @@ end
 module HardRPGDatabaseLoad
   PAGE_BUDGET = 1536        # Ruby heap pages (16 KB each): 24 MB of new objects
   MALLOC_BUDGET = 24 << 20  # bytes malloc'd since the last collection (strings, arrays)
+  # Once a custom loader has already grown the Ruby heap past 16 MB, resume automatic GC so
+  # subsequent pure-Ruby analysis passes (note parsing, table building, event scans) without
+  # further file reads cannot accumulate millions of uncollected temporary objects into OOM.
+  MAX_PAUSED_PAGES = 1024   # 16 MB (BS2 ~5 MB, LISA ~4 MB, LonaRPG ~10 MB, Jimmy ~15 MB stay paused)
 
   # File reads and load_data are the checkpoints while a custom loader runs.
   module Checkpoint
@@ -1474,13 +1619,27 @@ module HardRPGDatabaseLoad
   module LoadDataCheckpoint
     private
 
-    def load_data(...) = (HardRPGDatabaseLoad.checkpoint; super)
+    def load_data(...)
+      HardRPGDatabaseLoad.checkpoint
+      res = super
+      HardRPGDatabaseLoad.checkpoint
+      res
+    end
   end
 
   class << self
     def checkpoint
       return unless @budgeted
-      return if GC.stat(:heap_allocated_pages) - @pages < PAGE_BUDGET &&
+      now_pages = GC.stat(:heap_allocated_pages)
+      if now_pages >= MAX_PAUSED_PAGES
+        @budgeted = false
+        @resumed = true
+        GC.enable
+        GC.start
+        report("database load: resumed GC at #{'%.1f' % (now_pages * 16.0 / 1024.0)} MB Ruby pages")
+        return
+      end
+      return if now_pages - @pages < PAGE_BUDGET &&
                 GC.stat(:malloc_increase_bytes) < MALLOC_BUDGET
       GC.enable
       GC.start
@@ -1491,11 +1650,17 @@ module HardRPGDatabaseLoad
 
     def paused(budgeted)
       was_off = GC.disable
+      @resumed = false
       # A game that already paused collection itself decides when it runs.
       if budgeted && !was_off
-        @budgeted = true
-        @pages = GC.stat(:heap_allocated_pages)
-        @collections = 0
+        if GC.stat(:heap_allocated_pages) >= MAX_PAUSED_PAGES
+          GC.enable
+          @resumed = true
+        else
+          @budgeted = true
+          @pages = GC.stat(:heap_allocated_pages)
+          @collections = 0
+        end
       end
       yield
     ensure
@@ -1503,7 +1668,8 @@ module HardRPGDatabaseLoad
         @budgeted = false
         report("database load: #{@collections} budget collection(s)") if @collections > 0
       end
-      GC.enable unless was_off
+      GC.enable unless was_off || @resumed
+      @resumed = false
     end
 
     def report(line)
@@ -1524,17 +1690,16 @@ module HardRPGDatabaseLoad
 
   def self.stock?
     return false unless defined?(DataManager) && defined?(HardRPGNative::Norm)
-    parsed = {}
+    sections = {}
     STOCK.all? do |name, digest|
       next false unless DataManager.respond_to?(name, true)
       method = DataManager.method(name)
       next false unless method.owner.equal?(DataManager.singleton_class)
       file, line = method.source_location
-      section = HardRPGKnownMethods.section_of(file)
-      next false unless section
-      index, src = section
-      text, source_line = (parsed[index] ||= HardRPGNative::Norm.methods(src))["DataManager.self##{name}"]
-      source_line == line && text && HardRPGKnownMethods.digest(text) == digest
+      src = sections.key?(file) ? sections[file] : (sections[file] = (HardRPGKnownMethods.section_of(file) || [])[1])
+      next false unless src
+      text = HardRPGNative::Norm.method_at(src, line)
+      text && HardRPGKnownMethods.digest(text) == digest
     end
   end
 
@@ -1555,62 +1720,67 @@ module HardRPGDatabaseLoad
   end
 end
 
-# Known method texts. A speedup that relies on a method being the default (or a known script's) text
-# checks that the method a class resolves now was defined by a section holding exactly that text.
-module HardRPGKnownMethods
+# Name labels over characters (tomoaky, RGSS3_ネームポップ). Its Sprite_Character#update makes a new
+# label when the character's text is no longer @namepop, the text it made the last one from. Some
+# translations replace words of @namepop itself inside start_namepop ("宝箱" -> "Chest "), so for those
+# labels the two never match again: each one gets a new sprite, a new bitmap and newly drawn text in
+# every frame (Capella's Promise: six such labels on one map). Here @namepop is the character's text
+# again once the label is made. The label looks the same: this is only on while start_namepop does
+# nothing but fixed word replacements, and no other method of Sprite_Character reads @namepop.
+# rgss-off.txt: name-labels
+module HardRPGNameLabels
+  UPDATE = '2810556081:803746711:138' # the script's update, as in HardRPGOffscreenSprites::ADDONS
+  LITERAL = /(?:"[^"\\#]*"|'[^'\\]*')/.freeze
+  REWRITE = /\A@namepop = @namepop\.(?:gsub|sub|tr|delete)\(#{LITERAL}(?:, ?#{LITERAL})?\)\z/.freeze
+  READS = [/\Areturn if @namepop == "none" \|\| @namepop == nil\z/,
+           /\A@namepop_sprite\.bitmap\.draw_text\([\w\s*+,-]*, @namepop, [012]\)\z/].freeze
+
+  module Label
+    def start_namepop
+      text = @namepop
+      result = super
+      @namepop = text
+      result
+    end
+  end
+
   class << self
-    def digest(text)
-      "#{Zlib.crc32(text)}:#{Zlib.adler32(text)}:#{text.bytesize}"
+    attr_reader :status
+
+    def install
+      return @status if @status
+      return @status = 'off (disabled)' if $hardrpg_vxace_map_speedups == false
+      return @status = 'off (switched off)' if Array($hardrpg_off).include?('name-labels')
+      return @status = 'off (no labels)' unless defined?(Sprite_Character) &&
+                                                Sprite_Character.method_defined?(:start_namepop)
+      @status = HardRPGVXAceScanCache.fetch(:name_labels) do
+        check(HardRPGRefreshFilter.definitions($RGSS_SCRIPTS || [], %w[Sprite_Character]))
+      end
+      Sprite_Character.prepend(Label) if @status == 'on'
+      @status
+    rescue StandardError => e
+      @status = "off (#{e.class})"
     end
 
-    def section_of(file)
-      index = file.to_s[/\A\{(\d+)\}\z/, 1] || file.to_s[/\A(\d+):/, 1]
-      section = index && ($RGSS_SCRIPTS || [])[index.to_i]
-      section.is_a?(Array) && section[3].is_a?(String) ? [index.to_i, section[3]] : nil
-    end
-
-    # {"Class#name" => [file, line]} when each method in want ({"Class#name" => digest or digests})
-    # is now that text, or nil. Digests come from HardRPGNative::Norm, as in native_events.rb.
-    def locate(want)
-      parsed = {}
-      out = {}
-      want.each do |key, digests|
-        cname, name = key.split('#', 2)
-        return nil unless Object.const_defined?(cname)
-        klass = Object.const_get(cname)
-        um = (klass.instance_method(name) rescue nil)
-        return nil unless um && um.owner.equal?(klass)
-        if native?(key, um)
-          # native_events.rb swapped this text for its native: the same method, in C.
-          return nil unless Array(digests).include?(HardRPGNative.swapped_digest(key))
-          out[key] = :native
-          next
+    def check(defs)
+      makes = defs.key?('Sprite_Character#start_namepop') ? defs['Sprite_Character#start_namepop'] : []
+      return 'off (several start_namepop)' unless makes.size == 1
+      defs.each do |key, list|
+        next if key == 'Sprite_Character#start_namepop'
+        list.each do |text, _|
+          next unless text =~ /@namepop\b/
+          return "off (#{key} reads the text)" unless key == 'Sprite_Character#update' &&
+                                                      HardRPGKnownMethods.digest(text) == UPDATE
         end
-        loc = um.source_location
-        return nil unless loc
-        index, src = section_of(loc[0])
-        return nil unless src
-        text, line = (parsed[index] ||= HardRPGNative::Norm.methods(src))[key]
-        return nil unless text && line == loc[1] && Array(digests).include?(digest(text))
-        out[key] = loc
       end
-      out
-    end
-
-    # The methods found by locate are still the ones in place.
-    def same?(locs)
-      locs.all? do |key, loc|
-        cname, name = key.split('#', 2)
-        um = (Object.const_get(cname).instance_method(name) rescue nil)
-        next false unless um
-        loc == :native ? native?(key, um) && um.owner.equal?(Object.const_get(cname)) : um.source_location == loc
-      end
-    end
-
-    # um is the native native_events.rb put in place of key's default text.
-    def native?(key, um)
-      um.source_location.nil? && defined?(HardRPGNative) && HardRPGNative.respond_to?(:swapped_digest) &&
-        !HardRPGNative.swapped_digest(key).nil?
+      return 'off (custom update)' unless defs['Sprite_Character#update'].any? { |t, _| HardRPGKnownMethods.digest(t) == UPDATE }
+      text = makes[0][0]
+      # Something that can change from frame to frame would be redrawn by the script.
+      return 'off (label reads other state)' if text =~ /\$|\#\{|\brand\b|\bTime\b|\bGraphics\b|@character\b/
+      lines = text.lines.map(&:strip).grep(/@namepop\b/)
+      rewrites, others = lines.partition { |l| l.match?(REWRITE) }
+      return 'off (nothing to fix)' if rewrites.empty? && others.none? { |l| l =~ /@namepop\s*(?:[^\s=]*=)(?!=)/ }
+      others.all? { |l| READS.any? { |r| l.match?(r) } } ? 'on' : 'off (custom start_namepop)'
     end
   end
 end
@@ -2066,6 +2236,115 @@ module HardRPGBattlerChecks
       super
       @hardrpg_state_ids = @enemy_sprites.map { |s| s.battler.hardrpg_state_ids.dup }
       @hardrpg_buffs = @enemy_sprites.map { |s| s.battler.hardrpg_buffs.dup }
+    end
+  end
+end
+
+# Weather particles. Rain, storm and snow are ten sprites per level of power, each moved every frame
+# through some thirty method calls: Capella's Promise starts on a map with 300 of them, 9,900 calls a
+# frame, and runs in slow motion (issue 104). While the methods are the default texts (or those of the
+# known weather scripts below, which wrap update_sprite), the particles move in one native call
+# (HardRPGNative.weather_fall). A faded particle is still placed by the game's own code, at its turn,
+# so random numbers are drawn in the same order. Any other weather type takes the game's own path.
+module HardRPGWeather
+  UPDATE = '654549877:3933608858:72'
+  STOCK = '459187900:281499601:239'
+  # Script texts of update_sprite that handle their own types and pass the rest on: digest => alias.
+  PRISM = '1341649594:863723961:2585' # Hoshigata's prism rain and paper blizzard 1.01
+  WRAPPERS = { PRISM => :update_sprite_cpr,
+               '3239205837:2514187719:326' => :soar_photon_update_sprite }.freeze # Rokan's soaring light 1.01
+  FALLS = { 'Spriteset_Weather#update_sprite_rain' => '2375396732:1742611814:108',
+            'Spriteset_Weather#update_sprite_storm' => '853075102:3552192126:110',
+            'Spriteset_Weather#update_sprite_snow' => '2030658895:2016552349:108' }.freeze
+  # type => [bitmap, dx, dy]; every one fades by 12 a frame.
+  STOCK_TYPES = { rain: [:@rain_bitmap, -1, 6], storm: [:@storm_bitmap, -3, 6], snow: [:@snow_bitmap, -1, 3] }.freeze
+  # type => [dx, dy, bitmap at random]; every one fades by 8 a frame.
+  PRISM_TYPES = { cpr1: [-1, 1, false], cpr2: [-1, 1, true], cpr3: [1, 1, false], cpr4: [1, 1, true],
+                  cpr5: [0, 1, false], cpr6: [0, 1, true] }.freeze
+  NATIVE = %i[bitmap bitmap= x x= y y= ox= oy= opacity opacity=].freeze
+
+  @status = nil
+  class << self
+    attr_reader :status
+
+    def text_digest(um)
+      loc = um.source_location
+      index, src = loc && HardRPGKnownMethods.section_of(loc[0])
+      return nil unless src
+      text, line = ((@parsed ||= {})[index] ||= HardRPGNative::Norm.methods(src))['Spriteset_Weather#update_sprite']
+      text && line == loc[1] ? HardRPGKnownMethods.digest(text) : nil
+    end
+
+    # The known scripts between the current update_sprite and the default one, or nil.
+    def chain
+      found = []
+      name = :update_sprite
+      loop do
+        um = Spriteset_Weather.instance_method(name)
+        return nil unless um.owner.equal?(Spriteset_Weather)
+        digest = text_digest(um)
+        return found if digest == STOCK
+        name = WRAPPERS[digest]
+        return nil if name.nil? || found.include?(digest)
+        found << digest
+      end
+    end
+
+    # A wrapper outside the prism script takes no cpr type, so the order of the scripts does not matter.
+    def check
+      return nil unless HardRPGKnownMethods.locate({ 'Spriteset_Weather#update' => UPDATE }.merge(FALLS))
+      scripts = chain
+      scripts && [scripts.include?(PRISM)]
+    end
+
+    def install
+      return @status if @status
+      return @status = 'off (disabled)' if $hardrpg_vxace_map_speedups == false || $hardrpg_weather == false
+      return @status = 'off (no natives)' unless defined?(Spriteset_Weather) && HardRPGNative.respond_to?(:weather_fall)
+      return @status = 'off (custom sprites)' unless NATIVE.all? { |n| Sprite.instance_method(n).source_location.nil? } &&
+                                                     Kernel.instance_method(:rand).source_location.nil?
+      found = HardRPGVXAceScanCache.fetch(:weather) { check }
+      return @status = 'off (custom weather)' unless found
+      Spriteset_Weather.prepend(Falls)
+      Spriteset_Weather.prepend(Prism) if found[0]
+      @status = found[0] ? 'on (prism)' : 'on'
+    rescue StandardError => e
+      @status = "off (#{e.class})"
+    ensure
+      @parsed = nil
+    end
+  end
+
+  module Falls
+    def update
+      bitmap, dx, dy = STOCK_TYPES[@type]
+      return super unless bitmap
+      update_screen
+      HardRPGNative.weather_fall(@sprites, instance_variable_get(bitmap), nil, dx, dy, 12, @ox, @oy) do |sprite|
+        create_new_particle(sprite)
+      end
+    end
+  end
+
+  module Prism
+    def update
+      dx, dy, random = PRISM_TYPES[@type]
+      return super unless dx
+      update_screen
+      @hardrpg_cpr ||= [@cpr_bitmap1, @cpr_bitmap2, @cpr_bitmap3, @cpr_bitmap4, @cpr_bitmap5]
+      pick = HardRPGNative.weather_fall(@sprites, @hardrpg_cpr, random ? nil : (@ex_w_count || 0), dx, dy, 8, @ox, @oy) do |sprite|
+        sprite.x = rand(800) - 100 + @ox
+        sprite.y = rand(600) - 200 + @oy
+        sprite.opacity = 255
+        data = rand(50) * 0.01
+        sprite.zoom_x = 0.5 + data
+        sprite.zoom_y = 0.5 + data
+      end
+      if random && !@sprites.empty? # the script counts in these types too
+        first = @ex_w_count.nil? || @ex_w_count > 4 ? 0 : @ex_w_count
+        pick = (first + @sprites.size - 1) % 5 + 1
+      end
+      @ex_w_count = pick unless @sprites.empty?
     end
   end
 end
@@ -4001,6 +4280,448 @@ module HardRPGLonaActorRefresh
   end
 end
 
+# LonaRPG builds every map character sheet (often 768x480) by loading 5-12 part PNGs into GPU
+# textures (@chs_materials) and blitting them into a 32-bit GPU FBO. Compose unmodified part
+# files directly on CPU from compact sparse spans via Bitmap.__hardrpg_compose_layers (zero GPU
+# textures for source parts) and share one sheet between characters with identical layers.
+# Disable with "lona-chs-compose" in rgss-off.txt.
+module HardRPGLonaChsCompose
+  CACHE_FILE = '4_Cache.rb'
+  PART_FILE = '11_CHS_Part.rb'
+  LONA_PART_FILE = '12_Lona_CHS_Part.rb'
+  CACHE_CHECKS = {
+    chs_character:               [10, 994215889],
+    clear_chs_character:         [7, 382311172],
+    create_chs_character_bitmap: [26, 2440325605],
+    apply_parts:                 [14, 2252756960]
+  }.freeze
+  PART_CHECKS = { get_bitmap: [9, 2281192486], update: [3, 1942821442] }.freeze
+  LONA_PART_CHECKS = { update: [4, 1558506982], get_bitmap: [9, 1788911482] }.freeze
+
+  module CacheFast
+    def chs_character(character, force_update = false)
+      @chs_chars ||= {}
+      key = character.chs_name
+      existing = @chs_chars[key]
+      return existing if existing && !existing.disposed? && !force_update
+      @chs_chars[key] = create_chs_character_bitmap(character)
+    end
+
+    def clear_chs_character(regenerate = false)
+      @__hrpg_chs_shared.clear if @__hrpg_chs_shared
+      super
+    end
+
+    def clear
+      @__hrpg_chs_shared.clear if @__hrpg_chs_shared
+      super
+    end
+
+    def create_chs_character_bitmap(character)
+      return super unless Bitmap.respond_to?(:__hardrpg_compose_layers)
+      info = HardRPGLonaChsCompose.resolve_parts(character, true)
+      return super unless info
+      w, h, layers, sig = info
+      @last_parts ||= {}
+      @chs_chars ||= {}
+      existing = @chs_chars[character.chs_name]
+      if sig == @last_parts[character] && existing && !existing.disposed?
+        return existing
+      end
+      @last_parts[character] = sig
+      @__hrpg_chs_shared ||= {}
+      shared = @__hrpg_chs_shared[sig]
+      return shared if shared && !shared.disposed?
+      bmp = Bitmap.__hardrpg_compose_layers(w, h, layers)
+      return super unless bmp
+      @__hrpg_chs_shared[sig] = bmp
+      bmp
+    end
+  end
+
+  @status = nil
+  class << self
+    attr_reader :status
+
+    def part_path(part, character, allow_update = true)
+      if part.instance_of?(Lona_CHS_Part)
+        part.updateDirt(character.actor) if allow_update && part.instance_variable_get(:@isDirt)
+        target = part.getPrtStat(character)
+        h_mode = character.actor.stat['sex_pos']
+        ptarget = h_mode >= 0 ? part.instance_variable_get(:@h_bitmaps)[0][target] : part.bitmaps[target]
+        return nil if ptarget.nil? || ptarget.eql?('NA') || ptarget.eql?('nil')
+        "#{part.root_folder}/#{h_mode >= 0 ? 'CHSF0/' : ''}#{ptarget}"
+      elsif part.instance_of?(CHS_Part)
+        target = part.getPrtStat(character)
+        h_mode = character.statMap['sex_pos']
+        pos = character.statMap['sex_position']
+        ptarget = h_mode >= 0 ? part.instance_variable_get(:@h_bitmaps)[pos][target] : part.bitmaps[target]
+        return nil if ptarget.nil? || ptarget.eql?('NA') || ptarget.eql?('nil')
+        "#{part.root_folder}/#{h_mode >= 0 ? "CHSF#{pos}/" : ''}#{ptarget}"
+      else
+        :fallback
+      end
+    end
+
+    def resolve_parts(character, allow_fallback_bmp = true)
+      chs_data = $chs_data[character.chs_type]
+      return nil unless chs_data
+      chs_parts = chs_data.parts[character.charset_index]
+      return nil unless chs_parts
+      sex = character.sex_mode?
+      w = sex ? chs_data.sex_cell_width * 3 : chs_data.cell_width * 12
+      h = sex ? chs_data.sex_cell_height * 8 : chs_data.cell_height * 8
+      blacklist = chs_data.part_key_blacklist
+      has_bc = defined?(BitmapChanger)
+      layers = []
+      sig = [sex, w, h]
+      chs_parts.each do |part|
+        next if part.nil?
+        begin
+          path = part_path(part, character, allow_fallback_bmp)
+        rescue StandardError
+          next
+        end
+        next if path.nil?
+        opa = part.opacity
+        opa = 255 if opa > 255
+        opa = 0 if blacklist && blacklist.include?(part.part_name)
+        next unless opa > 0
+        if path == :fallback
+          next unless allow_fallback_bmp
+          begin
+            part.update(character)
+          rescue StandardError
+            next
+          end
+          bmp = part.bitmap
+          next unless bmp
+          layers << [bmp, opa]
+          sig << [bmp.__id__, opa]
+        elsif has_bc && (flt = (BitmapChanger.find_filters(path) rescue nil)) && !flt.empty?
+          next unless allow_fallback_bmp
+          begin
+            bmp = Cache.chs_material(path)
+          rescue StandardError
+            next
+          end
+          next unless bmp
+          layers << [bmp, opa]
+          sig << [bmp.__id__, opa]
+        else
+          layers << [path, opa]
+          sig << [path, opa]
+        end
+      end
+      [w, h, layers, sig]
+    end
+
+    def install
+      return if @status
+      return unless defined?(SceneManager) && (SceneManager.scene rescue nil)
+      @status = 'off'
+      return @status = 'off (rgss-off)' if ($hardrpg_off || []).include?('lona-chs-compose')
+      return @status = 'off (no api)' unless Bitmap.respond_to?(:__hardrpg_compose_layers)
+      return unless defined?(Cache) && defined?(CHS_Part) && defined?(Lona_CHS_Part) && defined?(HardRPGLonaHotkeys)
+      bad = CACHE_CHECKS.find { |n, (c, crc)| !HardRPGLonaHotkeys.lines_ok?(Cache.singleton_class, n, CACHE_FILE, c, crc) } ||
+            PART_CHECKS.find { |n, (c, crc)| !HardRPGLonaHotkeys.lines_ok?(CHS_Part, n, PART_FILE, c, crc) } ||
+            LONA_PART_CHECKS.find { |n, (c, crc)| !HardRPGLonaHotkeys.lines_ok?(Lona_CHS_Part, n, LONA_PART_FILE, c, crc) }
+      return @status = "off (#{bad[0]})" if bad
+      Cache.singleton_class.send(:prepend, CacheFast)
+      @status = 'on'
+    rescue StandardError => e
+      @status = "off (#{e.class})"
+    end
+  end
+end
+
+# LonaRPG's Game_Map#setup clears Cache.@chs_chars without disposing the previous map's 50+
+# 1.47 MB character sheets, leaving ~50-75 MB of unreachable GPU FBOs in Ruby's heap until
+# low-memory GC fires mid-transfer. Retire cleared sheets and dispose + drain them once right
+# before Spriteset_Map#create_characters builds the new map's sheets.
+# Disable with "lona-chs-cleanup" in rgss-off.txt.
+module HardRPGLonaChsCleanup
+  CACHE_FILE = '4_Cache.rb'
+  SPRITESET_FILE = '49_Spriteset_Map.rb'
+  CACHE_CHECKS = { clear_chs_character: [7, 382311172] }.freeze
+  SPRITESET_CHECKS = {
+    create_characters:  [13, 295034750],
+    dispose_characters: [3, 3516306658],
+    refresh_characters: [4, 2932531115]
+  }.freeze
+
+  module CacheRetire
+    def clear_chs_character(regenerate = false)
+      HardRPGLonaChsCleanup.retire_from_cache
+      super
+    end
+  end
+
+  module SpritesetClean
+    def create_characters
+      HardRPGLonaChsCleanup.flush_retired
+      super
+    end
+  end
+
+  @status = nil
+  @retired = []
+  class << self
+    attr_reader :status
+
+    def retire_from_cache
+      return unless defined?(Cache)
+      chars = Cache.instance_variable_get(:@chs_chars)
+      shared = Cache.instance_variable_get(:@__hrpg_chs_shared)
+      seen = {}
+      if chars.is_a?(Hash)
+        chars.each_value do |b|
+          next unless b.is_a?(Bitmap) && !b.disposed?
+          id = b.__id__
+          next if seen[id]
+          seen[id] = true
+          @retired << b
+        end
+      end
+      if shared.is_a?(Hash)
+        shared.each_value do |b|
+          next unless b.is_a?(Bitmap) && !b.disposed?
+          id = b.__id__
+          next if seen[id]
+          seen[id] = true
+          @retired << b
+        end
+      end
+    end
+
+    def flush_retired
+      return if @retired.empty?
+      keep = {}
+      if defined?(Cache)
+        [Cache.instance_variable_get(:@chs_chars), Cache.instance_variable_get(:@__hrpg_chs_shared)].each do |h|
+          next unless h.is_a?(Hash)
+          h.each_value { |b| keep[b.__id__] = true if b.is_a?(Bitmap) }
+        end
+      end
+      disposed = 0
+      @retired.each do |b|
+        next if b.nil? || b.disposed? || keep[b.__id__]
+        b.dispose
+        disposed += 1
+      end
+      @retired.clear
+      if disposed > 0 && Bitmap.respond_to?(:__hardrpg_drain_freed_gpu)
+        Bitmap.__hardrpg_drain_freed_gpu
+      end
+    end
+
+    def orig_lines_ok?(klass, name, file, count, crc)
+      um = (klass.instance_method(name) rescue nil)
+      while um && um.owner.name.to_s.start_with?('HardRPGLonaChs')
+        um = um.super_method
+      end
+      return false unless um && um.owner.equal?(klass) && um.source_location &&
+                          um.source_location[0].to_s.end_with?(file)
+      src = HardRPGLonaEquips.source(um) or return false
+      lines = src.lines[um.source_location[1] - 1, count] or return false
+      Zlib.crc32(lines.map { |l| l.gsub(/\s+/, '') }.join("\n")) == crc
+    end
+
+    def install
+      return if @status
+      return unless defined?(SceneManager) && (SceneManager.scene rescue nil)
+      @status = 'off'
+      return @status = 'off (rgss-off)' if ($hardrpg_off || []).include?('lona-chs-cleanup')
+      return unless defined?(Cache) && defined?(Spriteset_Map) && defined?(HardRPGLonaHotkeys)
+      bad = CACHE_CHECKS.find { |n, (c, crc)| !orig_lines_ok?(Cache.singleton_class, n, CACHE_FILE, c, crc) } ||
+            SPRITESET_CHECKS.find { |n, (c, crc)| !orig_lines_ok?(Spriteset_Map, n, SPRITESET_FILE, c, crc) }
+      return @status = "off (#{bad[0]})" if bad
+      Cache.singleton_class.send(:prepend, CacheRetire)
+      Spriteset_Map.send(:prepend, SpritesetClean)
+      @status = 'on'
+    rescue StandardError => e
+      @status = "off (#{e.class})"
+    end
+  end
+end
+
+# As soon as Game_Map#setup populates the new map's events and their CHS configurations, queue
+# their unique part PNGs (nearest to the player first) on the background AssetPrefetch worker so
+# the spare Vita core decodes ahead while tilesets, overmap setup, and early sheets run.
+# Disable with "lona-chs-prefetch" in rgss-off.txt.
+module HardRPGLonaChsPrefetch
+  MAP_FILE = '31_Game_Map.rb'
+  MAP_CHECK = [65, 3015402994].freeze
+
+  module MapSetup
+    def setup(map_id)
+      r = super
+      HardRPGLonaChsPrefetch.queue_map(self)
+      r
+    end
+  end
+
+  @status = nil
+  class << self
+    attr_reader :status
+
+    def queue_map(map)
+      return unless Bitmap.respond_to?(:__hardrpg_prefetch_files)
+      return unless defined?(HardRPGLonaChsCompose) && defined?($chs_data) && $chs_data
+      evs = map.events
+      return unless evs.is_a?(Hash) && !evs.empty?
+      px = 0
+      py = 0
+      if defined?($game_player) && $game_player
+        px = $game_player.instance_variable_get(:@new_x) || $game_player.x rescue 0
+        py = $game_player.instance_variable_get(:@new_y) || $game_player.y rescue 0
+      end
+      chs_evs = []
+      evs.each_value do |ev|
+        next unless ev && (ev.use_chs? rescue false)
+        d = (ev.x - px).abs + (ev.y - py).abs
+        chs_evs << [d, ev]
+      end
+      return if chs_evs.empty?
+      chs_evs.sort_by! { |pair| pair[0] }
+      paths = []
+      seen = {}
+      chs_evs.each do |_, ev|
+        info = HardRPGLonaChsCompose.resolve_parts(ev, false)
+        next unless info
+        info[2].each do |item|
+          p = item[0]
+          next unless p.is_a?(String) && !seen[p]
+          seen[p] = true
+          paths << p
+          break if paths.size >= 64
+        end
+        break if paths.size >= 64
+      end
+      Bitmap.__hardrpg_prefetch_files(paths) unless paths.empty?
+    rescue StandardError
+    end
+
+    def install
+      return if @status
+      return unless defined?(SceneManager) && (SceneManager.scene rescue nil)
+      @status = 'off'
+      return @status = 'off (rgss-off)' if ($hardrpg_off || []).include?('lona-chs-prefetch')
+      return @status = 'off (no api)' unless Bitmap.respond_to?(:__hardrpg_prefetch_files)
+      return unless defined?(Game_Map) && defined?(HardRPGLonaChsCleanup)
+      return @status = 'off (setup)' unless HardRPGLonaChsCleanup.orig_lines_ok?(Game_Map, :setup, MAP_FILE, *MAP_CHECK)
+      Game_Map.send(:prepend, MapSetup)
+      @status = 'on'
+    rescue StandardError => e
+      @status = "off (#{e.class})"
+    end
+  end
+end
+
+# LonaRPG's Sprite_Character#need_update? returns true whenever graphic_changed? is true, so
+# Spriteset_Map#create_characters builds all 40-55 character sheets immediately even when most
+# characters are far off-screen. Defer off-screen CHS NPC sheets (keeping exact cell size,
+# origin, and char_block dimensions from $chs_data) and build each sheet on first approach.
+# Disable with "lona-chs-lazy" in rgss-off.txt.
+module HardRPGLonaChsLazy
+  FILE = '44_Sprite_Character.rb'
+  SET_CHECK = [36, 3286601091].freeze
+  UPD_CHECK = [13, 1268727003].freeze
+  MARGIN = 192
+
+  module SetBitmapLazy
+    def set_character_bitmap
+      ch = @character
+      if ch && (ch.use_chs? rescue false) &&
+         (!defined?($game_player) || ch != $game_player) &&
+         ch.balloon_id == 0 && ch.animation_id <= 0
+        sx = @sx || ch.screen_x
+        sy = @sy || ch.screen_y
+        gw = Graphics.width
+        gh = Graphics.height
+        if sx < -MARGIN || sx > gw + MARGIN || sy < -MARGIN || sy > gh + MARGIN
+          chs_data = defined?($chs_data) && $chs_data ? $chs_data[ch.chs_type] : nil
+          if chs_data
+            sex = ch.sex_mode?
+            bw = sex ? chs_data.sex_cell_width * 3 : chs_data.cell_width * 12
+            bh = sex ? chs_data.sex_cell_height * 8 : chs_data.cell_height * 8
+            sign = @character_name ? @character_name[/^[\!\$]./] : nil
+            if ch.manual_cw || ch.manual_ch
+              @cw = bw / ch.manual_cw
+              @ch = bh / ch.manual_ch
+            elsif sign && sign.include?('$')
+              @cw = bw / 3
+              @ch = bh / 4
+            elsif sex
+              @cw = bw / 3
+              @ch = bh / 8
+            else
+              @cw = bw / 12
+              @ch = bh / 8
+            end
+            self.bitmap = nil
+            self.ox = @cw / 2
+            self.oy = @ch
+            self.src_rect.set(0, 0, @cw, @ch)
+            ch.char_block_width = @cw
+            ch.char_block_height = @ch
+            @using_chs = true
+            self.visible = false
+            @__hrpg_chs_deferred = true
+            return
+          end
+        end
+      end
+      @__hrpg_chs_deferred = false
+      super
+    end
+  end
+
+  module UpdateBitmapFallback
+    def update_bitmap
+      if @__hrpg_chs_deferred
+        @__hrpg_chs_deferred = false
+        @tile_id = @character.tile_id
+        @character_name = @character.character_name
+        @character_index = @character.character_index
+        if @tile_id > 0
+          set_tile_bitmap
+        else
+          set_character_bitmap
+        end
+        @character.chs_need_update = false
+        return
+      end
+      super
+    end
+  end
+
+  @status = nil
+  class << self
+    attr_reader :status
+
+    def install
+      return if @status
+      @status = 'off'
+      return @status = 'off (rgss-off)' if ($hardrpg_off || []).include?('lona-chs-lazy')
+      return unless defined?(Sprite_Character) && defined?(HardRPGLonaChsCleanup)
+      unless HardRPGLonaChsCleanup.orig_lines_ok?(Sprite_Character, :set_character_bitmap, FILE, *SET_CHECK)
+        return @status = 'off (set_character_bitmap)'
+      end
+      um = (Sprite_Character.instance_method(:update_bitmap) rescue nil)
+      native_upd = um && um.source_location.nil?
+      unless native_upd || HardRPGLonaChsCleanup.orig_lines_ok?(Sprite_Character, :update_bitmap, FILE, *UPD_CHECK)
+        return @status = 'off (update_bitmap)'
+      end
+      Sprite_Character.send(:prepend, UpdateBitmapFallback) unless native_upd
+      Sprite_Character.send(:prepend, SetBitmapLazy)
+      @status = native_upd ? 'on (native)' : 'on (ruby)'
+    rescue StandardError => e
+      @status = "off (#{e.class})"
+    end
+  end
+end
+
 # rgss_main runs once every script section is defined, and loads the database first.
 # define_method, as in crash_rescue.rb: the engine runs postload scripts from inside rgss_main, and
 # a `def` inside `module Kernel` would give them Kernel as their namespace.
@@ -4028,6 +4749,9 @@ class << Graphics
     HardRPGLonaMenuTraits.install unless HardRPGLonaMenuTraits.status
     HardRPGLonaPortrait.install unless HardRPGLonaPortrait.status
     HardRPGLonaTextParse.install unless HardRPGLonaTextParse.status
+    HardRPGLonaChsCompose.install unless HardRPGLonaChsCompose.status
+    HardRPGLonaChsCleanup.install unless HardRPGLonaChsCleanup.status
+    HardRPGLonaChsPrefetch.install unless HardRPGLonaChsPrefetch.status
     if !HardRPGRefreshFilter.status && defined?(SceneManager) && defined?(Scene_Map) &&
        (SceneManager.scene.is_a?(Scene_Map) rescue false)
       HardRPGRefreshFilter.install
@@ -4036,6 +4760,8 @@ class << Graphics
       HardRPGOffscreenSprites.install
       HardRPGJetPath.install
       HardRPGPictureBlank.install
+      HardRPGNameLabels.install
+      HardRPGWeather.install
       HardRPGKhasShadows.install
       HardRPGSpriteScripts.install
       HardRPGSteadySprites.install
@@ -4044,6 +4770,7 @@ class << Graphics
       HardRPGLonaEquips.install
       HardRPGLonaHotkeys.install
       HardRPGLonaActorRefresh.install
+      HardRPGLonaChsLazy.install
       HardRPGBattlePrefetch.install
       HardRPGEnemyGauge.install
       HardRPGStatusRedraw.install

@@ -97,7 +97,19 @@ inline uint8_t classifyNeon(const uint8_t *rgba, size_t count) {
         uint8x16_t partial = vdupq_n_u8(0);
         const size_t stop = (count - i) / 16 > 64 ? i + 16 * 64 : count - (count - i) % 16;
         for (; i < stop; i += 16) {
-            const uint8x16_t a = vld4q_u8(rgba + i * 4).val[3];
+            const uint8_t *ptr = rgba + i * 4;
+            /* Fast path for transparent-zero blocks (most of sprite/part sheets):
+             * 4 contiguous loads skip 4-way vld4q deinterleaving. */
+            const uint32x4_t w0 = vld1q_u32(reinterpret_cast<const uint32_t *>(ptr));
+            const uint32x4_t w1 = vld1q_u32(reinterpret_cast<const uint32_t *>(ptr + 16));
+            const uint32x4_t w2 = vld1q_u32(reinterpret_cast<const uint32_t *>(ptr + 32));
+            const uint32x4_t w3 = vld1q_u32(reinterpret_cast<const uint32_t *>(ptr + 48));
+            const uint64x2_t z = vreinterpretq_u64_u32(vorrq_u32(vorrq_u32(w0, w1), vorrq_u32(w2, w3)));
+            if ((vgetq_lane_u64(z, 0) | vgetq_lane_u64(z, 1)) == 0) {
+                mn = vdupq_n_u8(0);
+                continue;
+            }
+            const uint8x16_t a = vld4q_u8(ptr).val[3];
             mn = vminq_u8(mn, a);
             // a - 1 wraps 0 -> 255 and 255 -> 254: below 254 means 1..254.
             partial = vorrq_u8(partial, vcltq_u8(vsubq_u8(a, vdupq_n_u8(1)), vdupq_n_u8(254)));
@@ -123,8 +135,20 @@ inline void packNeon(const uint8_t *src, uint8_t *dst, int width, int rows, int 
             (uint16_t)(16 * bay[0] + 8), (uint16_t)(16 * bay[1] + 8),
             (uint16_t)(16 * bay[2] + 8), (uint16_t)(16 * bay[3] + 8)};
         const uint16x8_t dith = vld1q_u16(d);
+        const uint8x16_t zero16 = vdupq_n_u8(0);
         int x = 0;
         for (; x + 8 <= width; x += 8) {
+            /* All-zero RGBA8 pixels pack to 0x0000 in all three formats
+             * (quant(0, L, t) == (16*t + 8) >> 8 == 0 for every t in 0..15). */
+            const uint32x4_t w0 = vld1q_u32(reinterpret_cast<const uint32_t *>(src));
+            const uint32x4_t w1 = vld1q_u32(reinterpret_cast<const uint32_t *>(src + 16));
+            const uint64x2_t z = vreinterpretq_u64_u32(vorrq_u32(w0, w1));
+            if ((vgetq_lane_u64(z, 0) | vgetq_lane_u64(z, 1)) == 0) {
+                vst1q_u8(dst, zero16);
+                src += 32;
+                dst += 16;
+                continue;
+            }
             const uint8x8x4_t p = vld4_u8(src);
             uint16x8_t v;
             if (fmt == k565) {
@@ -179,6 +203,9 @@ inline bool neonVerified() {
                     px[i * 4 + k] = (uint8_t)(((seed >> 24) * a) / 255);
                 }
             }
+            /* Also exercise the all-zero transparent fast path on row 1. */
+            if (fmt != k565)
+                std::memset(px + W * 4, 0, W * 4);
             uint8_t a[W * H * 2], b[W * H * 2];
             packScalar(px, a, W, H, 3, (uint8_t)fmt);
             packNeon(px, b, W, H, 3, (uint8_t)fmt);

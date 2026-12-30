@@ -25,9 +25,11 @@
 
 #include "filesystem.h"
 #include "sharedstate.h"
+#include "graphics.h"
 #include "src/util/util.h"
 #include "data-stream.h"
 #include "asset_prefetch.h"
+#include "big-marshal.h"
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -458,9 +460,12 @@ static VALUE fileIntEndBigLoad(VALUE arg) {
 }
 
 #ifdef __vita__
+extern "C" int vitaKernelMakeRoom(void);
 static SceUID fileIntReadBlock(DataStream *stream, Sint64 size, VALUE *data) {
     const SceSize whole = (SceSize(size) + 4095u) & ~4095u;
     SceUID block = sceKernelAllocMemBlock("hardrpg_load_data", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, whole, NULL);
+    if (block < 0 && vitaKernelMakeRoom())
+        block = sceKernelAllocMemBlock("hardrpg_load_data", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, whole, NULL);
     void *base = NULL;
     if (block < 0)
         return block;
@@ -496,7 +501,13 @@ static VALUE fileIntLoad(VALUE port) {
 #ifdef __vita__
     load.block = -1;
 #endif
-    if (size < kLoadDataCollectBytes) {
+    /* Pokemon Essentials sets Marshal.neverload to read a file's raw bytes through load_data
+     * (pbRgssOpen, pbGetFileChar): its Marshal.load hands the data back and makes no objects,
+     * so collecting first only costs a full collection (~0.7 s for Uranium's messages.dat). */
+    static ID idNeverload = rb_intern("neverload");
+    const VALUE marshal = rb_const_get(rb_cObject, rb_intern("Marshal"));
+    const bool rawBytes = rb_respond_to(marshal, idNeverload) && RTEST(rb_funcall(marshal, idNeverload, 0));
+    if (size < kLoadDataCollectBytes || rawBytes) {
         load.data = fileIntRead(0, nullptr, port);
         return fileIntMarshalLoad(reinterpret_cast<VALUE>(&load));
     }
@@ -512,6 +523,126 @@ static VALUE fileIntLoad(VALUE port) {
     VALUE result = rb_ensure(fileIntMarshalLoad, reinterpret_cast<VALUE>(&load),
                              fileIntEndBigLoad, reinterpret_cast<VALUE>(&load));
     RB_GC_GUARD(load.data);
+    return result;
+}
+
+/* The biggest data files are read by BigMarshal, which needs far less memory
+ * than Marshal and keeps the command lists of common events packed (issue
+ * 134, and issue 51's 27 MB CommonEvents). Whatever it does not know, it
+ * leaves to Marshal. */
+static const Sint64 kBigMarshalBytes = 8 * 1024 * 1024;
+/* Common events are worth it much sooner, for their packed lists: they take
+ * more than twice the file's size in memory otherwise. */
+static const Sint64 kPackedEventsBytes = 512 * 1024;
+static bool wantsBigMarshal(const char *filename, Sint64 size) {
+    if (size >= kBigMarshalBytes)
+        return true;
+    if (size < kPackedEventsBytes)
+        return false;
+    const char *name = filename;
+    for (const char *p = filename; *p; ++p)
+        if (*p == '/' || *p == '\\')
+            name = p + 1;
+    return !strncasecmp(name, "CommonEvents.", 13) ||
+           !strncasecmp(name, "PkmnAnimations.", 15) ||
+           !strncasecmp(name, "battleanims.", 12);
+}
+static VALUE engineMarshalLoad = Qnil; /* Method object of the Marshal.load installed below */
+
+struct BigMarshalLoad {
+    DataStream *stream;
+    BigMarshal::Reader reader;
+    LoadTextShare share;
+};
+static VALUE bigMarshalRead(VALUE arg) {
+    BigMarshalLoad *load = reinterpret_cast<BigMarshalLoad *>(arg);
+    VALUE marsh = rb_const_get(rb_cObject, rb_intern("Marshal"));
+    /* A game or its archive script may bring its own Marshal.load. */
+    if (NIL_P(engineMarshalLoad) || !RTEST(rb_equal(engineMarshalLoad, rb_obj_method(marsh, ID2SYM(rb_intern("load"))))))
+        return Qundef;
+    BigMarshal::repackEnabled = true;
+    bool packAnimsOn = true;
+    BigMarshal::frameNumber = [] { return long(shState->graphics().getFrameCount()); };
+    VALUE off = rb_gv_get("$hardrpg_off");
+    if (RB_TYPE_P(off, T_ARRAY)) {
+        for (long i = 0; i < RARRAY_LEN(off); ++i) {
+            VALUE s = rb_ary_entry(off, i);
+            if (!RB_TYPE_P(s, T_STRING))
+                continue;
+            if (RSTRING_LEN(s) == 12 && !memcmp(RSTRING_PTR(s), "event-repack", 12))
+                BigMarshal::repackEnabled = false;
+            else if (RSTRING_LEN(s) == 12 && !memcmp(RSTRING_PTR(s), "packed-anims", 12))
+                packAnimsOn = false;
+        }
+    }
+    load->reader.packLists = BigMarshal::prepareEventClass();
+    load->reader.packAnims = packAnimsOn && BigMarshal::prepareAnimClass();
+    return load->reader.read();
+}
+void bigMarshalReset(void) {
+    BigMarshal::clearLru();
+}
+#ifdef __vita__
+static void *bigMarshalPage(size_t bytes, intptr_t *handle) {
+    void *base = nullptr;
+    *handle = 0;
+    SceUID block = sceKernelAllocMemBlock("hardrpg_marshal_page", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                                          (SceSize(bytes) + 4095u) & ~4095u, NULL);
+    if (block >= 0 && sceKernelGetMemBlockBase(block, &base) >= 0 && base) {
+        *handle = block;
+        return base;
+    }
+    if (block >= 0)
+        sceKernelFreeMemBlock(block);
+    return malloc(bytes);
+}
+static void bigMarshalPageFree(void *page, intptr_t handle) {
+    if (handle > 0)
+        sceKernelFreeMemBlock(SceUID(handle));
+    else
+        free(page);
+}
+#endif
+/* Qundef: nothing loaded, use Marshal on a fresh stream. */
+static VALUE fileIntLoadBig(VALUE port) {
+    DataStream *stream = getPrivateData<DataStream>(port);
+    const Sint64 size = stream->remaining();
+    if (size >= kBigMarshalBytes)
+        rb_gc_start();
+    /* On the heap: a raise in read() must not skip its destructor. */
+    BigMarshalLoad *load = new BigMarshalLoad;
+    load->stream = stream;
+    load->reader.readArg = stream;
+    load->reader.readFunc = [](void *arg, void *to, size_t length) {
+        return static_cast<DataStream *>(arg)->read(to, length);
+    };
+#ifdef __vita__
+    load->reader.pageAlloc = bigMarshalPage;
+    load->reader.pageFree = bigMarshalPageFree;
+#endif
+    if (load->share.grow()) {
+        load->reader.textArg = &load->share;
+        load->reader.textFunc = [](void *arg, VALUE s) { static_cast<LoadTextShare *>(arg)->text(s); };
+    }
+    const uint64_t from = SDL_GetPerformanceCounter();
+    const bool pausedHere = !RTEST(rb_gc_disable());
+    int state = 0;
+    VALUE result = rb_protect(bigMarshalRead, reinterpret_cast<VALUE>(load), &state);
+    if (pausedHere)
+        rb_gc_enable();
+    if (state) {
+        rb_set_errinfo(Qnil);
+        result = Qundef;
+    }
+    const BigMarshal::Stats stats = load->reader.stats;
+    std::fprintf(stderr, "load_data: %lld bytes, %s, %u objects; %u event lists (%u objects) packed to %u KB; "
+                 "%u strings share %u KB; %u ms\n", (long long)size,
+                 result == Qundef ? "left to Marshal" : "read in pieces", stats.objects, stats.packedLists,
+                 stats.packedObjects, unsigned(stats.packedBytes >> 10), unsigned(load->share.shared),
+                 unsigned(load->share.sharedBytes >> 10),
+                 unsigned((SDL_GetPerformanceCounter() - from) * 1000 / SDL_GetPerformanceFrequency()));
+    load->share.mem.release();
+    delete load;
     return result;
 }
 static VALUE fileIntRaw(VALUE port) {
@@ -530,6 +661,13 @@ VALUE kernelLoadDataInt(const char *filename, bool rubyExc, bool raw) {
         return rb_ensure(fileIntRaw, port, fileIntEnsureClose, port);
     /* The prefetch worker starts nothing new while the game loads data (see holdWorker). */
     AssetPrefetch::holdWorker();
+    if (wantsBigMarshal(filename, getPrivateData<DataStream>(port)->remaining())) {
+        VALUE big = rb_ensure(fileIntLoadBig, port, fileIntEnsureCloseRelease, port);
+        if (big != Qundef)
+            return big;
+        port = fileIntForPath(filename, rubyExc);
+        AssetPrefetch::holdWorker();
+    }
     return rb_ensure(fileIntLoad, port, fileIntEnsureCloseRelease, port);
 }
 
@@ -597,6 +735,20 @@ static VALUE marshalUTF8Call(VALUE, VALUE arg)
 }
 #endif
 
+#if RAPI_FULL >= 270
+/* Inside Marshal.__hardrpg_without_utf8 { } loads skip the per-object callback: for code that
+ * only checks what a file holds (Pokemon Essentials' save integrity check loads the whole save
+ * twice to test each object's class), where string encodings do not matter. */
+static int marshalRawDepth = 0;
+static VALUE marshalRawYield(VALUE) { return rb_yield(Qnil); }
+static VALUE marshalRawLeave(VALUE) { --marshalRawDepth; return Qnil; }
+RB_METHOD(_marshalWithoutUTF8) {
+    RB_UNUSED_PARAM;
+    ++marshalRawDepth;
+    return rb_ensure(marshalRawYield, Qnil, marshalRawLeave, Qnil);
+}
+#endif
+
 RB_METHOD(_marshalLoad) {
     RB_UNUSED_PARAM;
 #if RAPI_FULL < 270
@@ -605,6 +757,10 @@ RB_METHOD(_marshalLoad) {
 #else
     VALUE port;
     rb_get_args(argc, argv, "o", &port RB_ARG_END);
+    if (marshalRawDepth > 0) {
+        VALUE marsh = rb_const_get(rb_cObject, rb_intern("Marshal"));
+        return rb_funcall2(marsh, rb_intern("_mkxp_load_alias"), 1, &port);
+    }
 #endif
     
     VALUE utf8Proc;
@@ -633,6 +789,64 @@ RB_METHOD(_marshalLoad) {
     
     VALUE v[] = {port, utf8Proc};
     return rb_funcall2(marsh, rb_intern("_mkxp_load_alias"), ARRAY_SIZE(v), v);
+}
+
+struct BigMarshalDumpArgs {
+    BigMarshal::Writer *writer;
+    VALUE obj;
+    VALUE port;
+    bool handled;
+};
+static VALUE bigMarshalDumpRun(VALUE arg) {
+    BigMarshalDumpArgs *a = reinterpret_cast<BigMarshalDumpArgs *>(arg);
+    a->handled = a->writer->dump(a->obj, a->port);
+    return a->port;
+}
+static bool marshalDumpOff() {
+    VALUE off = rb_gv_get("$hardrpg_off");
+    if (!RB_TYPE_P(off, T_ARRAY))
+        return false;
+    for (long i = 0; i < RARRAY_LEN(off); ++i) {
+        VALUE s = rb_ary_entry(off, i);
+        if (RB_TYPE_P(s, T_STRING) && RSTRING_LEN(s) == 12 && !memcmp(RSTRING_PTR(s), "marshal-dump", 12))
+            return true;
+    }
+    return false;
+}
+RB_METHOD(_marshalDump) {
+    RB_UNUSED_PARAM;
+    if (BigMarshal::dumpEnabled && !marshalDumpOff() && (argc == 2 || argc == 3)) {
+        VALUE obj = argv[0];
+        VALUE port = argv[1];
+        const bool limitOk = argc == 2 || NIL_P(argv[2]) || (FIXNUM_P(argv[2]) && FIX2LONG(argv[2]) < 0);
+        const bool container = !SPECIAL_CONST_P(obj) &&
+            (RB_TYPE_P(obj, T_ARRAY) || RB_TYPE_P(obj, T_HASH) || RB_TYPE_P(obj, T_OBJECT));
+        if (limitOk && container && !RB_INTEGER_TYPE_P(port) && rb_respond_to(port, rb_intern("write"))) {
+            const uint64_t from = SDL_GetPerformanceCounter();
+            BigMarshal::Writer *writer = new BigMarshal::Writer;
+#ifdef __vita__
+            writer->pageAlloc = bigMarshalPage;
+            writer->pageFree = bigMarshalPageFree;
+#endif
+            BigMarshalDumpArgs args{writer, obj, port, false};
+            int state = 0;
+            VALUE res = rb_protect(bigMarshalDumpRun, reinterpret_cast<VALUE>(&args), &state);
+            const size_t nObj = writer->totalLinkable;
+            const size_t nShared = writer->sharedCount;
+            const size_t nBytes = writer->bytesWritten;
+            delete writer;
+            if (state)
+                rb_jump_tag(state);
+            if (args.handled) {
+                std::fprintf(stderr, "marshal_dump: %u bytes streamed (%u objects, %u shared) in %u ms\n",
+                             unsigned(nBytes), unsigned(nObj), unsigned(nShared),
+                             unsigned((SDL_GetPerformanceCounter() - from) * 1000 / SDL_GetPerformanceFrequency()));
+                return res;
+            }
+        }
+    }
+    VALUE marsh = rb_const_get(rb_cObject, rb_intern("Marshal"));
+    return rb_funcallv(marsh, rb_intern("_mkxp_dump_alias"), argc, argv);
 }
 #endif
 
@@ -666,5 +880,12 @@ void fileIntBindingInit() {
     VALUE marsh = rb_const_get(rb_cObject, rb_intern("Marshal"));
     rb_define_alias(rb_singleton_class(marsh), "_mkxp_load_alias", "load");
     _rb_define_module_function(marsh, "load", _marshalLoad);
+    rb_define_alias(rb_singleton_class(marsh), "_mkxp_dump_alias", "dump");
+    _rb_define_module_function(marsh, "dump", _marshalDump);
+    engineMarshalLoad = rb_obj_method(marsh, ID2SYM(rb_intern("load")));
+    rb_gc_register_mark_object(engineMarshalLoad);
+#if RAPI_FULL >= 270
+    _rb_define_module_function(marsh, "__hardrpg_without_utf8", _marshalWithoutUTF8);
+#endif
 #endif
 }

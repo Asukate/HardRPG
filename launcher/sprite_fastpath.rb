@@ -11,6 +11,8 @@
 # - XP: when nothing that feeds a sprite changed since its last update (graphic, position, scroll,
 #   pattern, direction, opacity, blend, visibility, jump, priority, animation), the sprite already
 #   shows the right thing; only the base sprite update runs.
+# - VX: the sprite of an event outside the screen, with no animation, balloon, jump, flash or new
+#   graphic pending, is not updated until it comes near the screen (HardRPGVX.offscreen?).
 #
 # Set $hardrpg_sprite_fastpath = false in a per-game shim to keep the default update.
 module HardRPGSpriteFastPath
@@ -30,6 +32,28 @@ module HardRPGSpriteFastPath
   XP_CHARACTER = {
     screen_x: '081b0b95', screen_y: '8c3e76bd', screen_z: 'db1af308', bush_depth: 'b3e51d40', jumping?: '68c834ff',
   }.freeze
+  # VX: the default text of every method the skipped update runs, "crc32:adler32:bytes" as
+  # HardRPGKnownMethods has them. A second text is a known script's version that only places or
+  # animates the picture in another way.
+  VX = {
+    'Sprite_Character#update' => '2097934373:2028391274:561',
+    'Sprite_Character#update_bitmap' => ['3245152938:1212084375:739', '765873362:3633254948:831'], # Re:Kinder
+    'Sprite_Character#update_src_rect' => ['1645443067:3789378685:266', '4089906386:2132188422:528'], # 8 directions
+    'Sprite_Character#update_balloon' => ['948420542:4225858815:387', '540336433:1909161372:391'],
+    'Sprite_Base#update' => ['2829411631:4219744241:138', '1507547592:3321378261:158'], # STR11 speed
+    'Game_Character#screen_x' => '2900409545:2254837146:72',
+    'Game_Character#screen_y' => '2660053431:981879397:236',
+    'Game_Character#screen_z' => '2828859750:400704688:210',
+    'Game_Character#object?' => '1168551164:3634762885:65',
+    'Game_Map#adjust_x' => '2243131656:244657974:138',
+    'Game_Map#adjust_y' => '2342796583:3313708712:137',
+    'Game_Map#loop_horizontal?' => '3223128669:904796863:76',
+    'Game_Map#loop_vertical?' => '642748214:4046526926:74',
+  }.freeze
+  # Plain readers of Game_Character, and the engine's own sprite methods the update calls.
+  VX_READERS = %i[tile_id character_name character_index pattern direction opacity blend_type bush_depth
+                  transparent animation_id balloon_id].freeze
+  VX_ENGINE = %i[visible= x= y= z= opacity= blend_type= bush_depth= src_rect x y].freeze
 
   class << self
     attr_reader :status
@@ -67,7 +91,7 @@ module HardRPGSpriteFastPath
       if defined?(RPG::Sprite) && Sprite_Character.superclass == RPG::Sprite
         install_xp
       elsif defined?(Sprite_Base) && Sprite_Character.superclass == Sprite_Base
-        install_vxa
+        defined?(HardRPGVX) ? install_vx : install_vxa
       else
         @status = 'off (unknown Sprite_Character)'
       end
@@ -143,6 +167,49 @@ module HardRPGSpriteFastPath
     end
 
     def sprite_base_update; @sprite_base_update; end
+
+    def reader?(klass, name, sections = nil)
+      meth = klass.instance_method(name)
+      file, line = meth.source_location
+      src = if file
+              if sections
+                sections.key?(file) ? sections[file] : (sections[file] = (HardRPGKnownMethods.section_of(file, true) || [])[1])
+              else
+                (HardRPGKnownMethods.section_of(file, true) || [])[1]
+              end
+            end
+      meth.owner == Game_Character && src &&
+        HardRPGNative::Norm.line_at(src, line).to_s.match?(/\A\s*attr_(reader|accessor)\s.*:#{name}\b/) ? true : false
+    end
+
+    def install_vx
+      return @status = 'off (switched off)' if Array($hardrpg_off).include?('vx-offscreen')
+      return @status = 'off (no text check)' unless defined?(HardRPGKnownMethods) && defined?(Game_Event)
+      sections = {}
+      custom = HardRPGKnownMethods.locate(VX, true, sections) ? [] :
+                 VX.reject { |key, text| HardRPGKnownMethods.locate({ key => text }, true, sections) }.keys
+      custom += VX_READERS.reject { |n| reader?(Game_Event, n, sections) }
+      custom += VX_ENGINE.reject { |n| Sprite_Character.instance_method(n).owner == ::Sprite }
+      from_base = VX.keys.map { |k| k.split('#') }.select { |c, _| c == 'Game_Character' }.map { |_, n| n.to_sym }
+      custom += from_base.reject { |n| Game_Event.instance_method(n).owner == Game_Character }
+      custom << '@@animations' unless Sprite_Base.class_variable_defined?(:@@animations)
+      return @status = "off (custom #{custom.join(', ')})" unless custom.empty?
+      HardRPGVX.setup(Game_Event, Sprite_Character, Sprite_Base)
+      Sprite_Character.class_eval do
+        alias_method :hardrpg_default_update, :update
+        def update
+          return if HardRPGVX.offscreen?(self) && !$hardrpg_sprite_fastpath_off
+          hardrpg_default_update
+        end
+      end
+      names = VX.keys.map { |k| k.split('#') }.group_by(&:first).transform_values { |v| v.map { |_, n| n.to_sym } }
+      watch(Sprite_Character, names['Sprite_Character'] - [:update] + VX_ENGINE)
+      watch(Sprite_Base, names['Sprite_Base'])
+      watch(Game_Character, from_base + VX_READERS)
+      watch(Game_Event, from_base + VX_READERS)
+      watch(Game_Map, names['Game_Map'])
+      @status = 'on (VX)'
+    end
 
     # A character sprite at screen x, y (bottom centre, as XP places them) of size w x h, with a
     # 32-pixel margin, lies wholly outside the screen.

@@ -41,6 +41,60 @@ module HardRPGNative
       strip_comment(line).strip.gsub(/[ \t]+/, ' ')
     end
 
+    # Single 1-based line of src without splitting the whole section into an Array.
+    def line_at(src, target_line)
+      return nil unless src && target_line && target_line >= 1
+      b = src.b
+      pos = 0
+      (target_line - 1).times do
+        nl = b.index("\n", pos)
+        return nil unless nl
+        pos = nl + 1
+      end
+      return nil if pos >= b.bytesize
+      nl = b.index("\n", pos)
+      line = nl ? b.byteslice(pos, nl - pos) : b.byteslice(pos, b.bytesize - pos)
+      line.force_encoding(src.encoding)
+      line.chomp!
+      line
+    end
+
+    # Normalized text of the single def starting at 1-based target_line, matching Norm.methods.
+    def method_at(src, target_line)
+      return nil unless src && target_line && target_line >= 1
+      b = src.b
+      pos = 0
+      (target_line - 1).times do
+        nl = b.index("\n", pos)
+        return nil unless nl
+        pos = nl + 1
+      end
+      len = b.bytesize
+      return nil if pos >= len
+      nl = b.index("\n", pos)
+      first = nl ? b.byteslice(pos, nl - pos) : b.byteslice(pos, len - pos)
+      first.force_encoding(src.encoding)
+      first.chomp!
+      return nil unless first =~ /\A([ \t]*)def (?:self\.)?(?:[\w?!=]+|\[\]=?)/
+      ind = $1
+      body = [norm_line(first)]
+      return nil unless nl
+      pos = nl + 1
+      while pos < len
+        nl = b.index("\n", pos)
+        line = nl ? b.byteslice(pos, nl - pos) : b.byteslice(pos, len - pos)
+        line.force_encoding(src.encoding)
+        line.chomp!
+        if line.start_with?(ind) && line[ind.size..] =~ /\Aend\s*(#.*)?\z/
+          return body.reject(&:empty?).join("\n")
+        end
+        body << norm_line(line)
+        break unless nl
+        pos = nl + 1
+      end
+      nil
+    end
+
     # {"Class#meth" => [normalized text, def line]} for defs indented by one or two spaces (or a tab)
     # more than their class line; the def ends at an `end` with the same indent. Classes may be
     # indented (a whole script shifted right); the swap still needs the def to be the method in place.
@@ -463,6 +517,11 @@ module HardRPGNative
     "Game_Event#update_self_movement:2028593028:4135462313:95" => "yanfly",
     # the default without its near_the_screen? check (Ao Oni R)
     "Game_Event#update_self_movement:1974632479:4123803390:168" => "always",
+    # Yanfly's Event Chase Player: its wrapper, and the helpers that return at once for most events
+    "Game_Event#update_self_movement:3226319759:1246001451:324" => "chase",
+    "Game_Event#update_chase_distance:744486038:213483262:354" => "known",
+    "Game_Event#update_flee_distance:1234031666:1477934118:347" => "known",
+    "Game_Event#update_alert_balloon:3607638222:3194920254:461" => "known",
     # Popular scripts, each matched by its exact text.
     # symbol encounter (シンボルエンカウント補助)
     "Game_Character#update:3213147346:1473975782:55" => "symbol",
@@ -660,6 +719,7 @@ module HardRPGNative
     "Game_Character#update/symbol" => :_symbol_opacity_update,
     "Game_Event#update/symbol" => :_update_with_symbol,
     "Game_Event#update_self_movement/symbol" => :_update_self_movement_with_symbol,
+    "Game_Event#update_self_movement/chase" => :game_event_update_self_movement_ecp,
     "Game_CharacterBase#real_move_speed/8dir" => :real_move_speed_8direction,
     "Game_Event#update/mog" => :mog_anti_lag_update,
     "Game_Map#update_events/galv" => :galv_region_effects_gm_update_events,
@@ -705,8 +765,13 @@ module HardRPGNative
     MAX = 4000  # sections; the ones this start used are kept first
 
     class << self
+      OLD = 'ux0:/data/hardrpg/cache/native-events.dat'
+
+      # One file for each game folder. All games shared OLD before: every start read the methods of
+      # every game ever played (0.5 MB after ten games) and got slower with each new one.
       def path
-        $hardrpg_native_events_cache || 'ux0:/data/hardrpg/cache/native-events.dat'
+        $hardrpg_native_events_cache ||
+          (@path ||= format('ux0:/data/hardrpg/cache/native-events-v1/%08x.dat', Zlib.crc32(Dir.pwd.b)))
       end
 
       def sections
@@ -745,6 +810,7 @@ module HardRPGNative
         [File.dirname(dir), dir].each { |d| Dir.mkdir(d) unless File.directory?(d) }
         File.binwrite("#{path}.tmp", Marshal.dump({ version: VERSION, sections: s }))
         File.rename("#{path}.tmp", path)
+        File.delete(OLD) if !$hardrpg_native_events_cache && File.file?(OLD)
       rescue StandardError, NotImplementedError
         nil
       end
@@ -849,6 +915,76 @@ module HardRPGNative
   end
 end
 
+# Known method texts. A speedup that relies on a method being the default (or a known script's) text
+# checks that the method a class resolves now was defined by a section holding exactly that text.
+module HardRPGKnownMethods
+  class << self
+    def digest(text)
+      "#{Zlib.crc32(text)}:#{Zlib.adler32(text)}:#{text.bytesize}"
+    end
+
+    # XP and VX sections are named "Section012"; vx accepts those too, so that the VX Ace speedups
+    # in vxace_map_speedups.rb stay off in VX games. Reads only the needed section when ScriptText
+    # dropped the rest.
+    def section_of(file, vx = false)
+      index = file.to_s[/\A\{(\d+)\}\z/, 1] || file.to_s[/\A(\d+):/, 1] ||
+              (vx && file.to_s[/\ASection(\d+)\z/, 1])
+      return nil unless index
+      i = index.to_i
+      if defined?(HardRPGScriptText) && HardRPGScriptText.respond_to?(:section)
+        src = HardRPGScriptText.section(i)
+        return src.is_a?(String) ? [i, src] : nil
+      end
+      section = ($RGSS_SCRIPTS || [])[i]
+      section.is_a?(Array) && section[3].is_a?(String) ? [i, section[3]] : nil
+    end
+
+    # {"Class#name" => [file, line]} when each method in want ({"Class#name" => digest or digests})
+    # is now that text, or nil. Digests come from HardRPGNative::Norm, as in native_events.rb.
+    def locate(want, vx = false, sections = nil)
+      sections ||= {}
+      out = {}
+      want.each do |key, digests|
+        cname, name = key.split('#', 2)
+        return nil unless Object.const_defined?(cname)
+        klass = Object.const_get(cname)
+        um = (klass.instance_method(name) rescue nil)
+        return nil unless um && um.owner.equal?(klass)
+        if native?(key, um)
+          # native_events.rb swapped this text for its native: the same method, in C.
+          return nil unless Array(digests).include?(HardRPGNative.swapped_digest(key))
+          out[key] = :native
+          next
+        end
+        loc = um.source_location
+        return nil unless loc
+        src = sections.key?(loc[0]) ? sections[loc[0]] : (sections[loc[0]] = (section_of(loc[0], vx) || [])[1])
+        return nil unless src
+        text = HardRPGNative::Norm.method_at(src, loc[1])
+        return nil unless text && Array(digests).include?(digest(text))
+        out[key] = loc
+      end
+      out
+    end
+
+    # The methods found by locate are still the ones in place.
+    def same?(locs)
+      locs.all? do |key, loc|
+        cname, name = key.split('#', 2)
+        um = (Object.const_get(cname).instance_method(name) rescue nil)
+        next false unless um
+        loc == :native ? native?(key, um) && um.owner.equal?(Object.const_get(cname)) : um.source_location == loc
+      end
+    end
+
+    # um is the native native_events.rb put in place of key's default text.
+    def native?(key, um)
+      um.source_location.nil? && defined?(HardRPGNative) && HardRPGNative.respond_to?(:swapped_digest) &&
+        !HardRPGNative.swapped_digest(key).nil?
+    end
+  end
+end
+
 # The game's Main section calls rgss_main once its other sections have run: keep what was read then.
 if Kernel.respond_to?(:rgss_main, true)
   Kernel.send(:alias_method, :hardrpg_native_events_rgss_main, :rgss_main)
@@ -875,6 +1011,10 @@ module HardRPGNative
 
       def start
         return if $hardrpg_native_events == false || !defined?(TracePoint)
+        # HardRPGNative C replacements only register on VX Ace (rgssVer == 3).
+        # Skipping the global script_compiled TracePoint on XP/VX avoids scanning
+        # hundreds of loose .rb files during boot for zero effect.
+        return unless HardRPGNative.respond_to?(:replace)
         @tp = TracePoint.new(:script_compiled) do |tp|
           flush
           src = tp.eval_script
@@ -915,13 +1055,25 @@ module HardRPGNative
   end
 end
 HardRPGNative::EvalScripts.start
+# rgss-off.txt: characters updated step by step again
+HardRPGNative.set_option('joined_update', false) if Array($hardrpg_off).include?('idle-events') &&
+                                                       HardRPGNative.respond_to?(:set_option)
+HardRPGNative.set_option('tilemap_scroll_fast', false) if Array($hardrpg_off).include?('tilemap-scroll-fast') &&
+                                                          HardRPGNative.respond_to?(:set_option)
+HardRPGNative.set_option('sprite_fast_cull_shader', false) if Array($hardrpg_off).include?('sprite-fast-cull-shader') &&
+                                                              HardRPGNative.respond_to?(:set_option)
+HardRPGNative.set_option('batched_tilemap_fast', false) if Array($hardrpg_off).include?('batched-tilemap-fast') &&
+                                                           HardRPGNative.respond_to?(:set_option)
+HardRPGNative.set_option('blt_untainted_alpha_fast', false) if Array($hardrpg_off).include?('bush-bitmap-fast') &&
+                                                               HardRPGNative.respond_to?(:set_option)
 # Host tests load this file without the engine's Graphics module.
 if defined?(Graphics)
   class << Graphics
     alias_method :hardrpg_eval_scripts_update, :update
     def update(*args)
-      if HardRPGNative::EvalScripts.active? && defined?(SceneManager) && defined?(Scene_Map) &&
-         (SceneManager.scene.is_a?(Scene_Map) rescue false)
+      if HardRPGNative::EvalScripts.active? && defined?(Scene_Map) &&
+         ((defined?(SceneManager) && (SceneManager.scene.is_a?(Scene_Map) rescue false)) ||
+          (defined?($scene) && ($scene.is_a?(Scene_Map) rescue false)))
         HardRPGNative::EvalScripts.stop
       end
       hardrpg_eval_scripts_update(*args)

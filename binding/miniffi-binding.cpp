@@ -11,6 +11,7 @@
 #include "binding-util.h"
 #include "util/debugwriter.h"
 #if defined(__vita__) || defined(__psp2__)
+#include "vita-key-alias.h"
 #include "util/win32-text.h"
 #include "util/win32-appdata.h"
 #include "display/bitmap.h"
@@ -380,43 +381,32 @@ static int vitaVKScancode(unsigned int key) {
 bool vitaMappedKey(int scancode);
 
 /* Some games replace Input with their own Win32 keyboard reader and never
- * call the engine's Input.update (Finding Paradise's WASD module), so the
- * pad was never read and every key looked released. Once the game has not
- * updated the engine's input for a moment while it polls keys, update it
- * here once per frame and answer the keys RPG Maker's default keyboard
- * layout gives each button. Letters a game may also use to walk (WASD, Q)
- * are left out. */
-static int vitaVKButton(unsigned int key) {
-    switch (key) {
-        case 0x0d: case 0x20: case 'C': return Input::C;
-        case 0x1b: case 'X': case 0x60: return Input::B;
-        case 0x10: case 0xa0: case 0xa1: return Input::A;
-        // Match the engine's default keyboard bindings for each RGSS version.
-        case 'Z': return rgssVer == 1 ? Input::A : Input::C;
-        case 0x21: return Input::L;
-        case 0x22: return Input::R;
-        case 0x25: return Input::Left;
-        case 0x26: return Input::Up;
-        case 0x27: return Input::Right;
-        case 0x28: return Input::Down;
-        default: return 0;
-    }
-}
+ * call the engine's Input.update (Finding Paradise's WASD module, Pokemon
+ * Essentials), so the pad was never read and every key looked released. Once
+ * the game has not updated the engine's input for a moment while it polls
+ * keys, update it here once per frame and let the pad answer the keys RPG
+ * Maker's layout gives each button (vita-key-alias.h). */
+static hardrpg::VitaKeyAliases<Input> vitaKeyAliases;
 
-/* Buttons that were already down when the updates below took over (bit per
- * Input button). Such a press is not answered until it is let go: the Cross
- * that chose Continue on Mysta's Vore RPG's title, held a little long, was
- * otherwise read as the Enter that ends the save name screen, with no name. */
+/* Buttons that were already down when the updates below took over from engine
+ * Input.update (bit per Input button). Such a press is not answered until it
+ * is let go: the Cross that chose Continue on Mysta's Vore RPG's title, held
+ * a little long, was otherwise read as the Enter that ends the save name
+ * screen, with no name. Only arm on an actual takeover (first poll, or after
+ * engine Input.update ran in between), not on Graphics.transition/wait gaps
+ * inside a game that always reads the keyboard itself. */
 static uint32_t vitaHeldAtTakeover = 0;
 
 static bool vitaKeyboardOnlyGame() {
     if (SDL_GetTicks() - vitaGameInputTicks < 250)
         return false;
     static int lastFrame = INT_MIN;
+    static unsigned int lastGameTicks = 0;
     const int frame = shState->graphics().getFrameCount();
     if (frame != lastFrame) {
-        const bool takeover = lastFrame == INT_MIN || frame - lastFrame > 2;
+        const bool takeover = lastFrame == INT_MIN || lastGameTicks != vitaGameInputTicks;
         lastFrame = frame;
+        lastGameTicks = vitaGameInputTicks;
         static bool logged = false;
         if (!logged) {
             logged = true;
@@ -441,7 +431,8 @@ static bool vitaKeyboardOnlyGame() {
     return true;
 }
 
-static bool vitaVKPressed(unsigned int key) {
+/* whole: one key of a whole keyboard read, not a key the game asked for. */
+static bool vitaVKPressed(unsigned int key, bool whole = false) {
     int count = 0;
     const Uint8 *state = SDL_GetKeyboardState(&count);
     int scancode = vitaVKScancode(key);
@@ -452,7 +443,7 @@ static bool vitaVKPressed(unsigned int key) {
      * engine's last update had Enter up, and the next scene's first update
      * (Mysta's Vore RPG's Scene_Load) took the still-held Enter as a new
      * press and loaded the first save file. */
-    const int button = vitaVKButton(key);
+    const int button = vitaKeyAliases.button(key, rgssVer, whole);
     const bool keyboardOnly = button && vitaKeyboardOnlyGame();
     /* The generic Shift, Ctrl and Alt codes answer for either side. */
     if (vitaMappedKey(scancode) ||
@@ -855,7 +846,7 @@ static bool vitaUser32Call(const char *name, VALUE args, VALUE *result) {
             buffer = reinterpret_cast<unsigned char *>(address);
         }
         for (unsigned int key = 0; key < 256; ++key)
-            buffer[key] = vitaVKPressed(key) ? 0x80 : 0;
+            buffer[key] = vitaVKPressed(key, true) ? 0x80 : 0;
         *result = INT2NUM(1);
         return true;
     }
@@ -1325,7 +1316,7 @@ int hardrpgMiniFFIKeyKind(VALUE obj) {
         return 0;
     return f->fn == VF_KEY_STATE || f->fn == VF_ASYNC_KEY_STATE ? 1 : f->fn == VF_KEYBOARD ? 2 : 0;
 }
-bool hardrpgVitaKeyPressed(unsigned int key) { return vitaVKPressed(key); }
+bool hardrpgVitaKeyPressed(unsigned int key, bool whole) { return vitaVKPressed(key, whole); }
 unsigned char *hardrpgDLData(VALUE obj, size_t *size) {
     if (NIL_P(vitaDLPointerClass) || rb_class_of(obj) != vitaDLPointerClass)
         return nullptr;

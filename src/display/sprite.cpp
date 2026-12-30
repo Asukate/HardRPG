@@ -77,6 +77,18 @@ static float fwrap(float value, float range)
 
 struct SpritePrivate
 {
+    static bool &fastCullShader()
+    {
+        static bool enabled = true;
+        return enabled;
+    }
+
+    static uint64_t &culledCount()
+    {
+        static uint64_t count = 0;
+        return count;
+    }
+
     Bitmap *bitmap;
     
     sigslot::connection bitmapDispCon;
@@ -85,6 +97,8 @@ struct SpritePrivate
     /* A sprite owns only its selected GPU region; bitmap remains the original
      * CPU-backed sheet exposed to Ruby and shared by other sprites. */
     std::unique_ptr<Bitmap> megaBitmap;
+    Bitmap *megaSharedPage;
+    uint32_t megaSharedEpoch;
     IntRect megaRect;
     bool megaDirty;
     /* A src_rect larger than the texture limit (a credits roll drawn into one
@@ -152,6 +166,8 @@ struct SpritePrivate
     
     SpritePrivate()
     : bitmap(0),
+    megaSharedPage(0),
+    megaSharedEpoch(0),
     megaDirty(true),
     megaScale(1, 1),
     megaWindowed(false),
@@ -213,6 +229,8 @@ struct SpritePrivate
     {
         bitmapModCon.disconnect();
         megaBitmap.reset();
+        megaSharedPage = 0;
+        megaSharedEpoch = 0;
         megaRect = IntRect(0, 0, 0, 0);
         megaDirty = true;
         megaScale = Vec2(1, 1);
@@ -221,13 +239,20 @@ struct SpritePrivate
 
     void bitmapModified()
     {
+        megaSharedPage = 0;
+        megaSharedEpoch = 0;
         megaDirty = true;
+    }
+
+    Bitmap *activeMega() const
+    {
+        return megaSharedPage ? megaSharedPage : megaBitmap.get();
     }
 
     FloatRect textureRect() const
     {
         FloatRect rect = adjustedSrcRect;
-        if (megaBitmap)
+        if (activeMega())
         {
             rect.x = (rect.x - megaRect.x) * megaScale.x;
             rect.y = (rect.y - megaRect.y) * megaScale.y;
@@ -387,11 +412,41 @@ struct SpritePrivate
 
         const int limit = Bitmap::maxSize();
         if (selected.w > limit || selected.h > limit)
+        {
+            megaSharedPage = 0;
+            megaSharedEpoch = 0;
             return prepareMegaWindow(selected, limit);
+        }
 
         /* Back from an oversized selection: the whole crop is one quad. */
         if (megaWindowed)
             resetMegaBitmap();
+
+        /* Fast path: share a GPU page owned by the megaSurface Bitmap itself
+         * (zero per-sprite texture churn on tall tilesets and battler strips). */
+        IntRect pageRect;
+        if (Bitmap *shared = bitmap->getMegaPage(selected, pageRect))
+        {
+            const uint32_t epoch = bitmap->megaPageEpoch();
+            const bool same = (megaSharedPage == shared && !megaDirty &&
+                               megaSharedEpoch == epoch && pageRect == megaRect);
+            megaBitmap.reset();
+            megaSharedPage = shared;
+            megaSharedEpoch = epoch;
+            megaRect = pageRect;
+            megaScale = Vec2(1, 1);
+            megaWindowed = false;
+            megaDirty = false;
+            if (!same)
+            {
+                quad.setTexRect(textureRect());
+                if (wave.active)
+                    wave.dirty = true;
+            }
+            return true;
+        }
+        megaSharedPage = 0;
+        megaSharedEpoch = 0;
 
         /* Include neighboring pixels for smooth filters, within the texture
          * limit. Upload only at draw preparation, after scripts set src_rect. */
@@ -594,13 +649,39 @@ struct SpritePrivate
         }
         
         /* Compare sprite bounding box against the scene */
-        
-        /* If sprite is zoomed/rotated, just opt out for now
-         * for simplicity's sake */
         const Vec2 &scale = trans.getScale();
         if (scale.x != 1 || scale.y != 1 || trans.getRotation() != 0)
         {
-            isVisible = true;
+            if (!fastCullShader())
+            {
+                isVisible = true;
+                return;
+            }
+            const float w = adjustedSrcRect.w;
+            const float h = adjustedSrcRect.h;
+            if (w <= 0 || h <= 0)
+            {
+                ++culledCount();
+                return;
+            }
+            const float *m = trans.getMatrix();
+            const float x00 = m[12];
+            const float y00 = m[13];
+            const float x10 = m[0] * w + m[12];
+            const float y10 = m[1] * w + m[13];
+            const float x01 = m[4] * h + m[12];
+            const float y01 = m[5] * h + m[13];
+            const float x11 = m[0] * w + m[4] * h + m[12];
+            const float y11 = m[1] * w + m[5] * h + m[13];
+            const float minX = std::min(std::min(x00, x10), std::min(x01, x11));
+            const float maxX = std::max(std::max(x00, x10), std::max(x01, x11));
+            const float minY = std::min(std::min(y00, y10), std::min(y01, y11));
+            const float maxY = std::max(std::max(y00, y10), std::max(y01, y11));
+            const IntRect &r = sceneGeo.rect;
+            isVisible = !(maxX < (float)r.x - 1.0f || minX > (float)(r.x + r.w) + 1.0f ||
+                          maxY < (float)r.y - 1.0f || minY > (float)(r.y + r.h) + 1.0f);
+            if (!isVisible)
+                ++culledCount();
             return;
         }
         
@@ -608,6 +689,8 @@ struct SpritePrivate
         self.setPos(trans.getPositionI() + trans.getGlobalOffset() - trans.getAdjustedOriginI());
         
         isVisible = SDL_HasIntersection(&self, &sceneGeo.rect);
+        if (!isVisible)
+            ++culledCount();
     }
     
     void emitWaveChunk(SVertex *&vert, float phase, int width,
@@ -628,7 +711,7 @@ struct SpritePrivate
         
         FloatRect tex = textureRect();
         
-        const float scaleY = bitmap->hasHires() && !megaBitmap ?
+        const float scaleY = bitmap->hasHires() && !activeMega() ?
             (float)bitmap->getHires()->height() / bitmap->height() : 1.0f;
         tex.y += pos.y * scaleY;
         tex.h = pos.h * scaleY;
@@ -796,6 +879,25 @@ struct SpritePrivate
         }
     }
 };
+
+uint64_t g_spriteDraws = 0;
+uint64_t g_spriteToneFast = 0;
+uint64_t g_spriteFullShader = 0;
+
+void spriteSetFastCullShader(bool enabled)
+{
+    SpritePrivate::fastCullShader() = enabled;
+}
+
+uint64_t spriteGetCulledCount()
+{
+    return SpritePrivate::culledCount();
+}
+
+void spriteResetCulledCount()
+{
+    SpritePrivate::culledCount() = 0;
+}
 
 Sprite::Sprite(Viewport *viewport)
 : ViewportElement(viewport)
@@ -1107,6 +1209,8 @@ void Sprite::draw()
     
     if (emptyFlashFlag)
         return;
+
+    ++g_spriteDraws;
     
     profile.stage(FrameProfile::SpriteShaderState);
     ShaderBase *base;
@@ -1165,51 +1269,66 @@ void Sprite::draw()
             scalingMethod = NearestNeighbor;
         }
 
-        SpriteShader &shader = shState->shaders().sprite;
-        
-        shader.bind();
-        shader.applyViewportProj();
-        shader.setSpriteMat(p->trans.getMatrix());
-        Bitmap *source = p->bitmap->hasHires() && !p->megaBitmap ?
-            p->bitmap->getHires() : p->bitmap;
-        /* A downscaled window (megaScale < 1) keeps source-space effects
-         * (bush, pattern) aligned: texCoord/scale + offset = source pixel. */
-        const Vec2 &ms = p->megaBitmap ? p->megaScale : Vec2(1, 1);
-        shader.setSourceRegion(p->megaBitmap ? Vec2(p->megaRect.x * ms.x, p->megaRect.y * ms.y) : Vec2(0, 0),
-                               Vec2(source->width() * ms.x, source->height() * ms.y));
-
-        shader.setTone(p->tone->norm);
-        shader.setOpacity(p->opacity.norm);
-        shader.setBushDepth(p->bushY, p->bushUnder, p->bushSlope, p->bushIntercept);
-        shader.setBushOpacity(p->bushOpacity.norm);
-        
-        if (p->pattern && p->patternOpacity > 0) {
-            if (p->pattern->hasHires()) {
-                Debug() << "BUG: High-res Sprite pattern not implemented";
-            }
-
-            shader.setPattern(p->pattern->getGLTypesForSampling().tex, Vec2(p->pattern->width(), p->pattern->height()));
-            shader.setPatternBlendType(p->patternBlendType);
-            shader.setPatternTile(p->patternTile);
-            shader.setPatternZoom(p->patternZoom);
-            shader.setPatternOpacity(p->patternOpacity.norm);
-            shader.setPatternScroll(p->patternScroll);
-            shader.setShouldRenderPattern(true);
-        }
-        else {
-            shader.setShouldRenderPattern(false);
-        }
-        
-        shader.setInvert(p->invert);
-        
-        /* When both flashing and effective color are set,
-         * the one with higher alpha will be blended */
+        const bool hasPattern = p->pattern && !p->pattern->isDisposed() && p->patternOpacity > 0;
         const Vec4 *blend = (flashing && flashColor.w > p->color->norm.w) ?
         &flashColor : &p->color->norm;
-        
-        shader.setColor(*blend);
-        
-        base = &shader;
+
+        if (SpritePrivate::fastCullShader() && p->bushDepth == 0 && !p->invert && !hasPattern)
+        {
+            ToneSpriteShader &shader = shState->shaders().toneSprite;
+            shader.bind();
+            shader.applyViewportProj();
+            shader.setSpriteMat(p->trans.getMatrix());
+            shader.setTone(p->tone->norm);
+            shader.setOpacity(p->opacity.norm);
+            shader.setColor(*blend);
+            base = &shader;
+            ++g_spriteToneFast;
+        }
+        else
+        {
+            SpriteShader &shader = shState->shaders().sprite;
+            
+            shader.bind();
+            shader.applyViewportProj();
+            shader.setSpriteMat(p->trans.getMatrix());
+            Bitmap *mega = p->activeMega();
+            Bitmap *source = p->bitmap->hasHires() && !mega ?
+                p->bitmap->getHires() : p->bitmap;
+            /* A downscaled window (megaScale < 1) keeps source-space effects
+             * (bush, pattern) aligned: texCoord/scale + offset = source pixel. */
+            const Vec2 &ms = mega ? p->megaScale : Vec2(1, 1);
+            shader.setSourceRegion(mega ? Vec2(p->megaRect.x * ms.x, p->megaRect.y * ms.y) : Vec2(0, 0),
+                                   Vec2(source->width() * ms.x, source->height() * ms.y));
+
+            shader.setTone(p->tone->norm);
+            shader.setOpacity(p->opacity.norm);
+            shader.setBushDepth(p->bushY, p->bushUnder, p->bushSlope, p->bushIntercept);
+            shader.setBushOpacity(p->bushOpacity.norm);
+            
+            if (p->pattern && p->patternOpacity > 0) {
+                if (p->pattern->hasHires()) {
+                    Debug() << "BUG: High-res Sprite pattern not implemented";
+                }
+
+                shader.setPattern(p->pattern->getGLTypesForSampling().tex, Vec2(p->pattern->width(), p->pattern->height()));
+                shader.setPatternBlendType(p->patternBlendType);
+                shader.setPatternTile(p->patternTile);
+                shader.setPatternZoom(p->patternZoom);
+                shader.setPatternOpacity(p->patternOpacity.norm);
+                shader.setPatternScroll(p->patternScroll);
+                shader.setShouldRenderPattern(true);
+            }
+            else {
+                shader.setShouldRenderPattern(false);
+            }
+            
+            shader.setInvert(p->invert);
+            shader.setColor(*blend);
+            
+            base = &shader;
+            ++g_spriteFullShader;
+        }
     }
     else if (p->opacity != 255)
     {
@@ -1283,7 +1402,7 @@ void Sprite::draw()
     profile.stage(FrameProfile::DrawSprite);
     glState.blendMode.pushSet(p->blendType);
     
-    Bitmap *renderBitmap = p->megaBitmap ? p->megaBitmap.get() : p->bitmap;
+    Bitmap *renderBitmap = p->activeMega() ? p->activeMega() : p->bitmap;
     const bool cropDraw = scalingMethod == NearestNeighbor || scalingMethod == Bilinear;
     /* Bands draw only as plain quads; a wave makes the full texture first. */
     const bool bandDraw = cropDraw && !p->wave.active && renderBitmap->imageBandCount() > 0;

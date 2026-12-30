@@ -279,3 +279,78 @@ if HardRPGSaveBackup::DIR && defined?(HardRPGSafeSave)
     end
   end
 end
+
+# System.data_directory is where games made for mkxp-z (Pokemon Essentials v19+, Reborn, Rejuvenation,
+# Desolation) keep their saves: a folder of their own on a PC. Here it was ux0:/data for every game, so
+# two such games wrote the same Game.rxdata and each opened, or replaced, the other's save. It also had
+# no slash at its end, and Pokemon Nova joins file names straight onto it ("ux0:/dataGame.rxdata").
+# It is the game's own folder now, as MKXP.data_directory is.
+#
+# Saves already in the shared folder are copied (never moved) into the game's folder at the first
+# request. path.txt and current.json of the save backups say which game wrote a file: a file another
+# game wrote last stays where it is. One without any record goes to the first game that asks, written
+# down in OWNERS so that no second game takes it.
+module HardRPGSaveFolder
+  OWNERS = 'old-saves.txt'
+
+  class << self
+    def directory(own, shared, root, backup)
+      own = own.end_with?('/') ? own : own + '/'
+      bring(own, shared, root, backup) unless @brought
+      @brought = true
+      own
+    end
+
+    def bring(own, shared, root, backup)
+      return if File.expand_path(own) == File.expand_path(shared)
+      files = Dir.children(shared).grep(/\.rxdata\z/i).reject { |f| File.exist?(own + f) }
+      return if files.empty?
+      list = File.join(root, OWNERS)
+      taken = File.exist?(list) ? File.readlines(list, chomp: true).map { |l| l.split("\t", 2) }.to_h : {}
+      files.each do |name|
+        path = File.join(shared, name)
+        next unless File.file?(path) && (taken[name].nil? || taken[name] == own)
+        next unless ours?(path, root, backup)
+        copy(path, own + name)
+        File.open(list, 'ab') { |f| f.write("#{name}\t#{own}\n") } unless taken[name]
+      end
+    rescue SystemCallError, IOError
+      nil # the game starts without the old save, which is still in the shared folder
+    end
+
+    def ours?(path, root, backup)
+      stat = File.stat(path)
+      slots = Dir.glob(File.join(root, 'save-backups', '*', '*', 'path.txt')).select do |f|
+        File.binread(f).strip.tr('\\', '/').squeeze('/').casecmp?(path.squeeze('/'))
+      end
+      return true if slots.empty?
+      last = slots.select do |f|
+        now = File.join(File.dirname(f), 'current.json')
+        text = File.exist?(now) ? File.binread(now) : ''
+        text[/"size":(\d+)/, 1].to_i == stat.size && (text[/"saved":(\d+)/, 1].to_i - stat.mtime.to_i).abs <= 2
+      end
+      last = slots if last.empty?
+      # Two games claim it equally: neither may take the other's.
+      last.map { |f| File.basename(File.dirname(File.dirname(f))) }.uniq == [File.basename(backup.to_s)]
+    end
+
+    def copy(from, to)
+      part = to + '.part'
+      time = File.mtime(from)
+      File.binwrite(part, File.binread(from))
+      File.utime(time, time, part)
+      File.rename(part, to)
+    end
+  end
+end
+
+if defined?(System) && System.respond_to?(:vita_pad_script) && System.respond_to?(:data_directory) &&
+   defined?(MKXP) && MKXP.respond_to?(:data_directory)
+  class << System
+    alias_method :hardrpg_shared_data_directory, :data_directory
+    def data_directory
+      HardRPGSaveFolder.directory(MKXP.data_directory, hardrpg_shared_data_directory, 'ux0:/data/hardrpg',
+                                  HardRPGSaveBackup::DIR)
+    end
+  end
+end

@@ -1,3 +1,4 @@
+#include "small-overflow.h"
 #include "frame_profile.h"
 /*
  * vita_stubs.cpp - Stub implementations for missing Vita SDK symbols
@@ -106,6 +107,57 @@ extern "C" uint64_t vitaStartupTimerElapsedUs(void)
         ? now - vita_startup_zero_us : 0;
 }
 
+/* The steps of a start, kept in memory in every build (about 60 short marks):
+ * Graphics.startup_marks and one line in runtime.log at the first frame say
+ * where the time of a slow start went. */
+namespace {
+struct StartStep { char name[31]; bool ready; uint32_t us; };
+StartStep start_steps[128];
+volatile int start_step_count = 0;
+volatile bool start_steps_closed = false;
+
+void keepStartStep(const char *phase, uint64_t us)
+{
+    if (start_steps_closed || !phase)
+        return;
+    const int i = __sync_fetch_and_add(&start_step_count, 1);
+    if (i >= 128)
+        return;
+    std::strncpy(start_steps[i].name, phase, sizeof(start_steps[i].name) - 1);
+    start_steps[i].us = uint32_t(us);
+    __sync_synchronize();
+    start_steps[i].ready = true;
+}
+}
+
+extern "C" int vitaStartupTimerStep(int i, const char **name, uint32_t *us)
+{
+    if (i < 0 || i >= std::min(int(start_step_count), 128))
+        return -1;
+    if (!start_steps[i].ready)
+        return 0;
+    *name = start_steps[i].name;
+    *us = start_steps[i].us;
+    return 1;
+}
+
+/* At the first frame: the steps of 20 ms and more, each with the step it ends at. */
+extern "C" void vitaStartupTimerReport(void)
+{
+    char line[1024];
+    int at = 0;
+    uint32_t last = 0;
+    const char *name;
+    uint32_t us;
+    start_steps_closed = true;
+    for (int i = 0, got; at < int(sizeof(line)) - 48 && (got = vitaStartupTimerStep(i, &name, &us)) >= 0; ++i)
+        if (got && us >= last + 20000) {
+            at += std::snprintf(line + at, sizeof(line) - at, " %s %u", name, unsigned((us - last) / 1000));
+            last = us;
+        }
+    std::fprintf(stderr, "Start steps (ms):%s\n", at ? line : " none");
+}
+
 #ifdef HARDRPG_LAUNCHER_BENCH
 #include <psp2/kernel/processmgr.h>
 /* Launcher bench builds keep the marks in memory (process time) for its report. */
@@ -127,6 +179,7 @@ extern "C" int vitaStartupTimerBenchMarks(const char **phases, uint64_t *us, int
 
 extern "C" void vitaStartupTimerMark(const char *phase)
 {
+    keepStartStep(phase, vitaStartupTimerElapsedUs());
 #ifdef HARDRPG_LAUNCHER_BENCH
     {
         int i = __sync_fetch_and_add(&bench_mark_count, 1);
@@ -134,9 +187,7 @@ extern "C" void vitaStartupTimerMark(const char *phase)
             bench_marks[i] = BenchMark{phase, uint64_t(sceKernelGetProcessTimeWide())};
     }
 #endif
-#ifndef MKXPZ_VITA_DIAGNOSTICS
-    (void)phase;
-#else
+#ifdef MKXPZ_VITA_DIAGNOSTICS
     const uint64_t elapsed_us = vitaStartupTimerElapsedUs();
     vita_startup_lock_file();
     if (vita_startup_file)
@@ -815,12 +866,26 @@ static TTF_Font *vita_ttf_fallback_for(TTF_Font *font)
     return fb;
 }
 
+/* Symbol fonts (Wingdings and the like) have no Unicode table: their glyphs
+ * sit at U+F020-F0FF, and Windows looks plain characters up there. Without
+ * this a game with a symbol font drew boxes (issue 106). */
+static FT_UInt vita_ttf_char_index(FT_Face face, uint32_t codepoint)
+{
+    if (!face->charmap)
+        FT_Select_Charmap(face, FT_ENCODING_MS_SYMBOL);
+    const FT_UInt glyph = FT_Get_Char_Index(face, codepoint);
+    if (glyph || codepoint > 0xFF || !face->charmap ||
+        face->charmap->encoding != FT_ENCODING_MS_SYMBOL)
+        return glyph;
+    return FT_Get_Char_Index(face, 0xF000 | codepoint);
+}
+
 /* The face to draw `codepoint` with: the font's own, or the fallback when
  * the font has no glyph for it. */
 static TTF_Font *vita_ttf_glyph_source(TTF_Font *font, uint32_t codepoint,
                                        FT_UInt *glyph)
 {
-    *glyph = FT_Get_Char_Index(font->face, codepoint);
+    *glyph = vita_ttf_char_index(font->face, codepoint);
     if (*glyph || codepoint < 0x80)
         return font;
     TTF_Font *fb = vita_ttf_fallback_for(font);
@@ -1574,6 +1639,62 @@ static void vitaNoteFailedAlloc(const char *what, size_t size, void *caller)
              (unsigned)mi.ordblks, (unsigned)mi.keepcost, kr, kr == 0 ? info.size_user : 0);
     fputs(line, stderr);
 }
+/* vitaGL sets 56 MB of main memory aside for graphics that most games never touch:
+ * their textures fit in video memory and the pool's first 40 MB. Once a game has no
+ * other memory left, that part goes back to the kernel if it is empty, and the blocks
+ * below can use it. Later textures still find the other pools and, after those,
+ * kernel blocks of their own (mkxp_alloc_texture_pixels). Returns true if memory was freed. */
+extern "C" uint32_t vglReleaseRamPoolTail(void) __attribute__((weak));
+extern "C" int vitaKernelMakeRoom(void)
+{
+    SceKernelFreeMemorySizeInfo before, after;
+    before.size = after.size = sizeof(before);
+    before.size_user = after.size_user = 0;
+    sceKernelGetFreeMemorySize(&before);
+    const uint32_t bytes = vglReleaseRamPoolTail ? vglReleaseRamPoolTail() : 0;
+    if (bytes) {
+        sceKernelGetFreeMemorySize(&after);
+        fprintf(stderr, "Memory short: %u MB kept for graphics but unused given to the game (kernel free %d KB, was %d KB)\n",
+                (unsigned)(bytes >> 20), after.size_user >> 10, before.size_user >> 10);
+    }
+    return bytes != 0;
+}
+/* Whether the kernel has this much, after making room if it did not. */
+static bool kernelHas(size_t bytes)
+{
+    SceKernelFreeMemorySizeInfo info;
+    info.size = sizeof(info);
+    for (int pass = 0; pass < 2; ++pass) {
+        if (sceKernelGetFreeMemorySize(&info) != 0 || (size_t)info.size_user >= bytes)
+            return true; /* unknown: let the allocation itself decide */
+        if (pass || !vitaKernelMakeRoom())
+            break;
+    }
+    return false;
+}
+/* A 1 MB chunk for the pools below: ordinary memory while the kernel keeps `leave` bytes,
+ * then the physically contiguous area (12 MB outside vitaGL's pools, in cached pages like
+ * the rest). Only films use that area, and they take vitaGL's own share of it first; 4 MB
+ * stay for them. NULL when both are used up. */
+static const size_t kPhycontKeep = 4u << 20;
+static void *kernelChunk(const char *name, size_t leave)
+{
+    static const size_t chunk = 1u << 20;
+    SceKernelFreeMemorySizeInfo info;
+    info.size = sizeof(info);
+    const bool known = sceKernelGetFreeMemorySize(&info) == 0;
+    int uid = -1;
+    if (known && (size_t)info.size_user < chunk + leave && (size_t)info.size_phycont >= chunk + kPhycontKeep)
+        uid = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW, chunk, NULL);
+    if (uid < 0 && kernelHas(chunk + leave))
+        uid = sceKernelAllocMemBlock(name, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, chunk, NULL);
+    void *base = NULL;
+    if (uid >= 0 && (sceKernelGetMemBlockBase(uid, &base) < 0 || !base)) {
+        sceKernelFreeMemBlock(uid);
+        base = NULL;
+    }
+    return base;
+}
 /* Kernel blocks for allocations of 16 KB and up that the C heap cannot place.
  * The C heap is one fixed area; a long session leaves its free space in
  * thousands of small pieces (LonaRPG: 62 MB free in 5400 pieces, no 128 KB
@@ -1581,8 +1702,8 @@ static void vitaNoteFailedAlloc(const char *what, size_t size, void *caller)
  * block, given back on free. */
 extern "C" void __real_free(void *);
 extern "C" size_t __real_malloc_usable_size(void *);
-static const size_t kBigMin = 16384;
-static const int kBigMax = 512;
+static const size_t kBigMin = SmallOverflow::Largest + 1; /* no size may fall between the two */
+static const int kBigMax = 2048;
 static struct { uintptr_t lo; size_t size; int uid; } bigBlocks[kBigMax];
 static int bigCount = 0;
 static uintptr_t bigLo = UINTPTR_MAX, bigHi = 0;
@@ -1600,9 +1721,7 @@ static void *bigAlloc(size_t n)
     if (n < kBigMin || n > (64u << 20))
         return NULL;
     const size_t size = (n + 4095) & ~(size_t)4095;
-    SceKernelFreeMemorySizeInfo info;
-    info.size = sizeof(info);
-    if (sceKernelGetFreeMemorySize(&info) == 0 && (size_t)info.size_user < size + (4u << 20))
+    if (!kernelHas(size + (4u << 20)))
         return NULL;
     int uid = sceKernelAllocMemBlock("hardrpg_big", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
     if (uid < 0)
@@ -1640,7 +1759,7 @@ static void *bigAlloc(size_t n)
 static size_t bigSize(void *ptr)
 {
     const uintptr_t p = (uintptr_t)ptr;
-    if (!bigCount || p < bigLo || p >= bigHi)
+    if (!bigCount || (p & 4095) || p < bigLo || p >= bigHi) /* blocks start on a page: most pointers end here */
         return 0;
     size_t size = 0;
     bigEnter();
@@ -1655,7 +1774,7 @@ static size_t bigSize(void *ptr)
 static bool bigFree(void *ptr)
 {
     const uintptr_t p = (uintptr_t)ptr;
-    if (!bigCount || p < bigLo || p >= bigHi)
+    if (!bigCount || (p & 4095) || p < bigLo || p >= bigHi) /* blocks start on a page: most pointers end here */
         return false;
     int uid = -1;
     bigEnter();
@@ -1688,9 +1807,83 @@ static bool freeForRetry(size_t needBytes = 0)
     __sync_lock_release(&allocRetrying);
     return freed;
 }
+
+/* Small allocations once the C heap is full: see small-overflow.h. After the first
+ * failure the pool comes first until the C heap has room again (checked now and then,
+ * mallinfo walks every free chunk), so a full heap is not searched each time and the
+ * C library's own allocations, which cannot use the pool, find the reserve free. */
+static SmallOverflow smallPool;
+static volatile int smallLock = 0;
+static volatile bool smallFirst = false;
+static void *smallReserve = NULL;
+static const size_t kSmallReserve = 256 * 1024;
+static const size_t kSmallHeapRoom = 6u << 20;
+static const size_t kSmallKernelLeft = 6u << 20;
+static void smallEnter()
+{
+    int spins = 0;
+    while (__sync_lock_test_and_set(&smallLock, 1))
+        if (++spins >= 64) { sceKernelDelayThread(50); spins = 0; }
+}
+static void smallLeave() { __sync_lock_release(&smallLock); }
+static void *smallAlloc(size_t n)
+{
+    if (!n || n > SmallOverflow::Largest)
+        return NULL;
+    smallEnter();
+    void *p = smallPool.alloc(n);
+    if (!p) {
+        void *base = smallPool.chunkCount() < SmallOverflow::MaxChunks ? kernelChunk("hardrpg_small", kSmallKernelLeft) : NULL;
+        if (base && smallPool.add(base)) {
+            p = smallPool.alloc(n);
+            const unsigned chunks = (unsigned)smallPool.chunkCount();
+            if ((chunks & (chunks - 1)) == 0)
+                fprintf(stderr, "C heap full: small allocations use %u MB of kernel memory\n", chunks);
+        }
+    }
+    smallLeave();
+    return p;
+}
+static void smallHeapFull()
+{
+    if (smallFirst)
+        return;
+    smallFirst = true;
+    if (void *reserve = __sync_lock_test_and_set(&smallReserve, (void *)NULL))
+        __real_free(reserve);
+}
+/* NULL while the C heap has room. */
+static void *smallWhenFull(size_t n)
+{
+    static volatile unsigned calls = 0;
+    if (!smallFirst || !n || n > SmallOverflow::Largest)
+        return NULL;
+    if ((__sync_add_and_fetch(&calls, 1) & 4095) == 0 && (size_t)mallinfo().fordblks >= kSmallHeapRoom) {
+        smallFirst = false;
+        return NULL;
+    }
+    return smallAlloc(n);
+}
+static size_t smallSize(void *ptr)
+{
+    return smallPool.chunkCount() && smallPool.owns(ptr) ? SmallOverflow::size(ptr) : 0;
+}
+static bool smallFree(void *ptr)
+{
+    if (!smallPool.chunkCount() || !smallPool.owns(ptr))
+        return false;
+    smallEnter();
+    smallPool.release(ptr);
+    smallLeave();
+    return true;
+}
+__attribute__((constructor)) static void smallKeepReserve() { smallReserve = __real_malloc(kSmallReserve); }
+
 extern "C" {
 void *__wrap_malloc(size_t n)
 {
+    if (void *small = smallWhenFull(n))
+        return small;
     void *p = __real_malloc(n);
     if (!p && n && freeForRetry(n))
         p = __real_malloc(n);
@@ -1700,12 +1893,17 @@ void *__wrap_malloc(size_t n)
             p = __real_malloc(n);
             if (!p) p = bigAlloc(n);
         }
+        if (!p && (p = smallAlloc(n)))
+            smallHeapFull();
     }
     if (!p && n) vitaNoteFailedAlloc("malloc", n, __builtin_return_address(0));
     return p;
 }
 void *__wrap_calloc(size_t a, size_t b)
 {
+    if (b && a <= SmallOverflow::Largest / b)
+        if (void *small = smallWhenFull(a * b))
+            return memset(small, 0, a * b);
     void *p = __real_calloc(a, b);
     if (!p && a && b && freeForRetry(a * b))
         p = __real_calloc(a, b);
@@ -1713,10 +1911,23 @@ void *__wrap_calloc(size_t a, size_t b)
         p = bigAlloc(a * b);
         if (!p && freeForRetry(a * b))
             p = bigAlloc(a * b);
+        if (!p && (p = smallAlloc(a * b)))
+            smallHeapFull();
         if (p)
             memset(p, 0, a * b);
     }
     if (!p && a && b) vitaNoteFailedAlloc("calloc", a * b, __builtin_return_address(0));
+    return p;
+}
+/* The C library allocates for itself when it formats or reads a floating-point number, and
+ * aborts the game if it cannot ("Balloc succeeded"). It never frees those blocks. */
+struct _reent;
+void *__real__calloc_r(struct _reent *, size_t, size_t);
+void *__wrap__calloc_r(struct _reent *reent, size_t a, size_t b)
+{
+    void *p = __real__calloc_r(reent, a, b);
+    if (!p && a && b && a <= SmallOverflow::Largest / b && (p = smallAlloc(a * b)))
+        memset(p, 0, a * b);
     return p;
 }
 void *__wrap_realloc(void *o, size_t n)
@@ -1733,11 +1944,30 @@ void *__wrap_realloc(void *o, size_t n)
         bigFree(o);
         return q;
     }
+    if (const size_t old = o ? smallSize(o) : 0) {
+        if (!n) {
+            smallFree(o);
+            return NULL;
+        }
+        if (n <= old && n > old / 2)
+            return o;
+        void *q = __wrap_malloc(n);
+        if (!q)
+            return n <= old ? o : NULL;
+        memcpy(q, o, old < n ? old : n);
+        smallFree(o);
+        return q;
+    }
+    if (!o)
+        if (void *small = smallWhenFull(n))
+            return small;
     void *p = __real_realloc(o, n);
     if (!p && n && freeForRetry())
         p = __real_realloc(o, n);
     if (!p && n && o) {
         p = bigAlloc(n);
+        if (!p && (p = smallAlloc(n)))
+            smallHeapFull();
         if (p) {
             const size_t old = __real_malloc_usable_size(o);
             memcpy(p, o, old < n ? old : n);
@@ -1745,6 +1975,8 @@ void *__wrap_realloc(void *o, size_t n)
         }
     } else if (!p && n) {
         p = bigAlloc(n);
+        if (!p && (p = smallAlloc(n)))
+            smallHeapFull();
     }
     if (!p && n) vitaNoteFailedAlloc("realloc", n, __builtin_return_address(0));
     return p;
@@ -1772,18 +2004,13 @@ static void rubyPoolEnter()
         if (++spins >= 64) { sceKernelDelayThread(50); spins = 0; } /* no spin-forever (priorities) */
 }
 static void rubyPoolLeave() { __sync_lock_release(&rubyPoolLock); }
-static bool rubyPoolGrow()
+static bool rubyPoolGrow(size_t leave)
 {
     if (rubyPoolCount >= (int)(sizeof(rubyPoolChunks) / sizeof(rubyPoolChunks[0])))
         return false;
-    int uid = sceKernelAllocMemBlock("hardrpg_ruby_pages", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, kPoolChunk, NULL);
-    if (uid < 0)
+    void *base = kernelChunk("hardrpg_ruby_pages", leave);
+    if (!base)
         return false;
-    void *base = NULL;
-    if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
-        sceKernelFreeMemBlock(uid);
-        return false;
-    }
     const uintptr_t lo = (uintptr_t)base, hi = lo + kPoolChunk;
     rubyPoolChunks[rubyPoolCount].lo = lo;
     rubyPoolChunks[rubyPoolCount].hi = hi;
@@ -1810,11 +2037,15 @@ size_t __wrap_malloc_usable_size(void *ptr)
 {
     if (const size_t size = ptr ? bigSize(ptr) : 0)
         return size;
+    if (const size_t size = ptr ? smallSize(ptr) : 0)
+        return size;
     return __real_malloc_usable_size(ptr);
 }
 void __wrap_free(void *ptr)
 {
     if (ptr && bigFree(ptr))
+        return;
+    if (ptr && smallFree(ptr))
         return;
     if (ptr && rubyPoolOwns(ptr)) {
         rubyPoolEnter();
@@ -1832,6 +2063,18 @@ void __wrap_free(void *ptr)
  * heaps never reach the threshold, so their kernel memory stays with their pictures. */
 static const size_t kHeapBusyBytes = 72u * 1024 * 1024;
 static const size_t kKernelReserve = 24u * 1024 * 1024;
+static const size_t kRubyKernelLeft = 6u << 20; /* below the reserve only when the C heap has no hole left */
+static void *rubyPoolPage(size_t leave)
+{
+    rubyPoolEnter();
+    if (!rubyPoolFree)
+        rubyPoolGrow(leave);
+    void *page = rubyPoolFree;
+    if (page)
+        rubyPoolFree = *(void **)page;
+    rubyPoolLeave();
+    return page;
+}
 static bool rubyPoolOverflow()
 {
     if (rubyPoolFree)
@@ -1843,29 +2086,20 @@ static bool rubyPoolOverflow()
         untilCheck = 32;
         busy = (size_t)mallinfo().uordblks >= kHeapBusyBytes;
     }
-    if (!busy)
-        return false;
-    SceKernelFreeMemorySizeInfo info;
-    info.size = sizeof(info);
-    return sceKernelGetFreeMemorySize(&info) == 0 && (size_t)info.size_user >= kKernelReserve + kPoolChunk;
+    return busy;
 }
 extern "C" unsigned vitaRubyPoolChunks(void) { return (unsigned)rubyPoolCount; }
 void *__wrap_memalign(size_t a, size_t n)
 {
     if (a == kRubyPage && n == kRubyPage && (vitaEssentialsMemory || rubyPoolOverflow())) {
-        rubyPoolEnter();
-        if (!rubyPoolFree)
-            rubyPoolGrow();
-        void *page = rubyPoolFree;
-        if (page)
-            rubyPoolFree = *(void **)page;
-        rubyPoolLeave();
-        if (page)
+        if (void *page = rubyPoolPage(vitaEssentialsMemory ? 0 : kKernelReserve))
             return page;
     }
     void *p = __real_memalign(a, n);
     if (!p && n && a <= 4096)
         p = bigAlloc(n);
+    if (!p && a == kRubyPage && n == kRubyPage)
+        p = rubyPoolPage(kRubyKernelLeft);
     if (!p && n) vitaNoteFailedAlloc("memalign", n, __builtin_return_address(0));
     return p;
 }

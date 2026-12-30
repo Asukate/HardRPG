@@ -64,7 +64,25 @@
 #define CC_CTRL_EXPRESSION  11
 #define CC_CTRL_LOOP       111
 
+#define CC_CTRL_RESET_ALL  121
+
 #define CC_VAL_DEFAULT 127
+
+/* The bundled bank's Music Box holds its level (-6.6 dB) for as long as the
+ * key or the pedal is down; every other struck or plucked sound in it fades.
+ * Re:Kinder's garden.mid and silver3.mid press the pedal once and never let
+ * go, so each music box note rang on until all 64 voices were taken (issue
+ * 109). These offsets give it the envelope of the same sound in Windows'
+ * gm.dls: down to silence, in 3.3 s at middle C and faster above, with a 3 s
+ * release. Generator numbers are the SoundFont 2 ones. */
+#define PROG_MUSIC_BOX 10
+static const struct { int gen; float offset; } musicBoxFade[] =
+{
+	{ 36, -3208.f }, /* decayVolEnv, timecents: 21 s to 3.3 s */
+	{ 37, 1000.f },  /* sustainVolEnv, centibels: silence */
+	{ 38, -1228.f }, /* releaseVolEnv, timecents: 6.1 s to 3 s */
+	{ 40, 24.66f },  /* keynumToVolEnvDecay, timecents per key */
+};
 
 enum MidiEventType
 {
@@ -617,6 +635,11 @@ struct MidiSource : ALDataSource, MidiReadHandler
 
 	float genDeltasCarry;
 
+	/* Program of each channel, and whether it has the music box fade now */
+	uint8_t program[MAX_CHANNELS] = {};
+	bool fades[MAX_CHANNELS] = {};
+	bool bundledBank;
+
 	/* MidiReadHandler (track that's currently being read) */
 	int16_t curTrack;
 
@@ -650,6 +673,7 @@ struct MidiSource : ALDataSource, MidiReadHandler
 		readMidi(this, data);
 
 		synth = shState->midiState().allocateSynth();
+		bundledBank = shState->midiState().usesBundledBank();
 
 		uint64_t longest = 0;
 
@@ -711,6 +735,18 @@ struct MidiSource : ALDataSource, MidiReadHandler
 		playbackSpeed = TICK_FRAMES / (deltaLength * freq);
 	}
 
+	/* Set just before a note, because a controller reset drops the offsets */
+	void updateFade(uint8_t chan)
+	{
+		const bool wanted = bundledBank && chan != 9 && program[chan] == PROG_MUSIC_BOX;
+		if (fades[chan] == wanted)
+			return;
+
+		fades[chan] = wanted;
+		for (const auto &g : musicBoxFade)
+			fluid.synth_set_gen(synth, chan, g.gen, wanted ? g.offset : 0.f);
+	}
+
 	void activateEvent(const MidiEvent &e)
 	{
 		int16_t key = e.e.note.key;
@@ -728,6 +764,7 @@ struct MidiSource : ALDataSource, MidiReadHandler
 		switch (e.type)
 		{
 		case NoteOn:
+			updateFade(e.e.note.chan);
 			fluid.synth_noteon(synth, e.e.note.chan, key, e.e.note.vel);
 			break;
 		case NoteOff:
@@ -741,8 +778,11 @@ struct MidiSource : ALDataSource, MidiReadHandler
 			break;
 		case CC:
 			fluid.synth_cc(synth, e.e.cc.chan, e.e.cc.ctrl, e.e.cc.val);
+			if (e.e.cc.ctrl == CC_CTRL_RESET_ALL)
+				fades[e.e.cc.chan] = false;
 			break;
 		case PC:
+			program[e.e.pc.chan] = e.e.pc.prog;
 			fluid.synth_program_change(synth, e.e.pc.chan, e.e.pc.prog);
 			break;
 		case Tempo:
@@ -915,6 +955,8 @@ struct MidiSource : ALDataSource, MidiReadHandler
 	{
 		/* Reset synth */
 		fluid.synth_system_reset(synth);
+		std::fill_n(program, MAX_CHANNELS, 0);
+		std::fill_n(fades, MAX_CHANNELS, false);
 
 		/* Reset runtime variables */
 		genDeltasCarry = 0;

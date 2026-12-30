@@ -66,6 +66,10 @@ constexpr double keepMs = 8.0;
 constexpr Uint32 requestLifeMs = 20000;
 constexpr size_t requestQueueMax = 64;
 constexpr size_t historyMax = 400;
+// Planned files (last session's) the game has not taken by then are let go: a
+// game's intro or title pictures are not shown when a save is resumed, and
+// held decoded images crowd a game that is short of memory (Pokemon Uranium).
+constexpr Uint32 planLifeMs = 30000;
 // Longest wait for a file the worker is preparing (see waitWhileBusy). An urgent
 // one is needed now and the worker has started on it: what is left of its
 // decode is shorter than the game thread reading and decoding it again
@@ -112,7 +116,10 @@ struct State {
     SDL_Surface *surface;
     double ms;
     FileInfo file;
+    Uint32 at; // SDL_GetTicks when prepared
   };
+  // A planned file went unused for planLifeMs: the rest of the plan is dropped.
+  bool planStale = false;
   std::unordered_map<std::string, Prepared> images;
   std::unordered_map<std::string, Sound> sounds;
   size_t imageBytes = 0, soundBytes = 0;
@@ -432,12 +439,12 @@ void prepare(State &s, const Entry &e, const std::string &k, bool requested) {
   s.busyUrgent = false;
   // A planned file the game already loaded is not needed; a requested one is
   // (the game asked for it again).
-  if (ok && !s.stopping && !s.released && (requested || !s.seen.count(k))) {
+  if (ok && !s.stopping && (!s.released || (requested && e.ms < 0)) && (requested || !s.seen.count(k))) {
     size_t bytes;
     if (e.kind == 'I') {
       bytes = size_t(surface->w) * surface->h * 4;
       s.imageBytes += bytes;
-      s.images[k] = {surface, e.ms, file};
+      s.images[k] = {surface, e.ms, file, SDL_GetTicks()};
       surface = nullptr;
     } else {
       bytes = sound.pcm.size();
@@ -540,7 +547,20 @@ void serveRequests(State &s) {
         ++counts.expired;
         it = dropRequestedLocked(s, it);
       }
-      if (s.stopping || s.released || s.requests.empty())
+      // Planned images wait for their screen (a pause menu opened a minute in) unless the pixel
+      // blocks run high; then the ones unused for planLifeMs make room for the game's own images.
+      const bool expire = blockBudgetHigh();
+      for (auto it = s.images.begin(); it != s.images.end();) {
+        if (!expire || t - it->second.at < planLifeMs || s.requested.count("I" + it->first)) {
+          ++it;
+          continue;
+        }
+        s.imageBytes -= size_t(it->second.surface->w) * it->second.surface->h * 4;
+        SDL_FreeSurface(it->second.surface);
+        it = s.images.erase(it);
+        s.planStale = true;
+      }
+      if (s.stopping || s.requests.empty() || (s.released && s.requests.front().ms >= 0))
         return;
       e = s.requests.front();
       s.requests.pop_front();
@@ -596,7 +616,7 @@ int runPlan(State &s) {
     }
     {
       Lock hold(s.lock);
-      if (s.stopping || s.released)
+      if (s.stopping || s.released || s.planStale)
         break;
       if (s.seen.count(k) || s.images.count(k) || s.sounds.count(k))
         continue; // the game got there first
@@ -939,7 +959,9 @@ void request(char kind, const std::string &name, bool urgent) {
   std::string k = key(name);
   {
     Lock hold(state->lock);
-    if (state->released || state->stopping || readyLocked(*state, kind, k))
+    // After a release (memory ran short) only urgent requests are taken: a few files the game
+    // shows next (a film's frames), within requestBudget.
+    if ((state->released && !urgent) || state->stopping || readyLocked(*state, kind, k))
       return;
     for (auto it = state->requests.begin(); it != state->requests.end(); ++it)
       if (it->kind == kind && key(it->name) == k) {

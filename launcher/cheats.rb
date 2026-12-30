@@ -15,6 +15,8 @@
 # Engines: XP, VX, VX Ace, and Pokemon Essentials (v16 to v21) for gold,
 # items, party, movement, switches and variables.
 module HardRPGCheats
+  # Module#name itself: a game class may define its own self.name.
+  MODULE_NAME = ::Module.instance_method(:name)
   SPEEDS = [nil, 4, 5, 6].freeze # nil: the game's own speed
   MULTIPLIERS = [1, 2, 5, 10].freeze
   # Variables have no limit of their own; the number editor needs one.
@@ -110,7 +112,7 @@ module HardRPGCheats
       @reply[:subtitle] = subtitle
       encode(@reply)
     rescue StandardError => e
-      encode(m: 'That cheat does not work in this game ({}).', a: [e.class.name], page: @page.to_s,
+      encode(m: 'That cheat does not work in this game ({}).', a: [MODULE_NAME.bind_call(e.class)], page: @page.to_s,
              rows: safe_rows, focus: 0, title: 'Cheats', subtitle: '')
     end
 

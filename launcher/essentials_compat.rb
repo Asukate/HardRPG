@@ -14,6 +14,30 @@ module HardRPGEssentials
     Object.const_defined?(:PokemonSystem) && Object.const_defined?(:PokeBattle_Pokemon)
   end
 
+  # Wraps owner#name with the method body the block returns, which gets the
+  # original method's alias name. Done with alias_method, not prepend: a game
+  # (or mod) that later aliases the same method and calls the alias from its
+  # own definition would loop forever through a prepended module. Wraps again
+  # when a later section replaced the method.
+  def self.wrap(owner, name, tag)
+    @wrapped ||= {}
+    @wrap_gen ||= 0
+    current = owner.instance_method(name)
+    return false if @wrapped[[owner, name]] == current
+    @wrap_gen += 1
+    original = :"__hardrpg_#{tag}_#{@wrap_gen}"
+    visibility = if owner.private_method_defined?(name) then :private
+                 elsif owner.protected_method_defined?(name) then :protected
+                 else :public
+                 end
+    owner.send(:alias_method, original, name)
+    owner.send(:define_method, name, yield(original))
+    owner.send(visibility, name)
+    owner.send(:private, original)
+    @wrapped[[owner, name]] = owner.instance_method(name)
+    true
+  end
+
   # A method the game defined in Ruby (a script section), not the engine's.
   # Takes an object and method name, or an UnboundMethod and nil.
   def self.game_defined?(owner, name)
@@ -121,9 +145,47 @@ module HardRPGEssentials
     return false unless Object.const_defined?(:StringInput) &&
                         StringInput.method_defined?(:getc) &&
                         game_defined?(StringInput.instance_method(:getc), nil)
-    return false if StringInput.ancestors.include?(HardRPGStringInputBytes)
-    StringInput.prepend(HardRPGStringInputBytes)
-    true
+    changed = false
+    unless StringInput.ancestors.include?(HardRPGStringInputBytes)
+      StringInput.prepend(HardRPGStringInputBytes)
+      changed = true
+    end
+    changed = true if fix_string_input_marshal
+    changed
+  end
+
+  # Marshal reads a StringInput (pbRgssOpen in packed games) one Ruby getbyte
+  # call per byte: Uranium's messages.dat took 1.4 s at the first battle. For
+  # one Marshal.load the engine's C reader (HardRPGByteReader) reads the same
+  # string from the same place; the StringInput then moves to where Marshal
+  # stopped, as its own read would have left it (at the end: size + 1).
+  def self.fix_string_input_marshal
+    return false unless defined?(HardRPGByteReader) && Marshal.respond_to?(:_mkxp_load_alias)
+    wrap(Marshal.singleton_class, :_mkxp_load_alias, 'siload') do |original|
+      proc do |port, *rest, **kw|
+        reader = HardRPGEssentials.byte_reader_for(port)
+        next(kw.empty? ? send(original, port, *rest) : send(original, port, *rest, **kw)) unless reader
+        begin
+          kw.empty? ? send(original, reader, *rest) : send(original, reader, *rest, **kw)
+        ensure
+          string = port.instance_variable_get(:@string)
+          pos = reader.pos
+          port.instance_variable_set(:@pos, pos >= string.bytesize ? string.bytesize + 1 : pos)
+        end
+      end
+    end
+  end
+
+  # A reader for an open StringInput over a byte string (where its @pos is a
+  # byte position), or nil to read it the usual way.
+  def self.byte_reader_for(port)
+    return nil unless port.instance_of?(StringInput) && !port.instance_variable_get(:@closed)
+    string = port.instance_variable_get(:@string)
+    pos = port.instance_variable_get(:@pos)
+    return nil unless string.is_a?(String) && pos.is_a?(Integer) && pos >= 0
+    return nil unless string.encoding == Encoding::BINARY || string.ascii_only?
+    return nil if pos > string.bytesize
+    HardRPGByteReader.new(string, pos)
   end
 
   # RGSS1 always rendered 640x480. v16/v17 show a 512x384 game by shrinking
@@ -138,6 +200,49 @@ module HardRPGEssentials
     return false if width == NATIVE_WIDTH.call && height == NATIVE_HEIGHT.call
     NATIVE_RESIZE.call(width, height)
     true
+  end
+
+  # GifBitmap (v16/v17) checks whether a 32x32 image, or a missing one, is
+  # really an animated GIF by reading the file's first byte up to five times
+  # (file, .gif, .png, .jpg, .bmp). In a packed game each try is a failing
+  # load_data. Ruby 1.8 skipped folder names ("Graphics/Characters/", every
+  # event without a graphic) with file[-1] != 0x2F; in Ruby 3 that byte test is
+  # always true, so all of them pay too: ~0.9 s loading Snowbank Gym, 1.2 s in
+  # a battle. The answer only matters when gif.dll can turn the GIF into
+  # frames; without it (always on the Vita) the GIF test is also a string ==
+  # number test that is never true, so the reads change nothing and are skipped.
+  def self.fix_gif_probe
+    return false unless Object.const_defined?(:GifBitmap) && Object.const_defined?(:GifLibrary) &&
+                        GifLibrary.const_defined?(:PngDll, false) && GifLibrary::PngDll.nil?
+    return false unless Object.private_method_defined?(:pbGetFileChar) || Object.method_defined?(:pbGetFileChar)
+    return false unless game_defined?(GifBitmap.instance_method(:initialize), nil)
+    a = wrap(Object, :pbGetFileChar, 'filechar') do |original|
+      proc { |file| HardRPGGifNoProbe.depth > 0 ? nil : send(original, file) }
+    end
+    b = wrap(GifBitmap, :initialize, 'gifinit') do |original|
+      proc do |*args, &block|
+        HardRPGGifNoProbe.depth += 1
+        begin
+          send(original, *args, &block)
+        ensure
+          HardRPGGifNoProbe.depth -= 1
+        end
+      end
+    end
+    a || b
+  end
+
+  # Uranium's SaveSystem.integrityCheck loads the whole save back (twice per
+  # save) only to test each object's class. Every Marshal load here converts
+  # strings to UTF-8 through a per-object callback; the check does not need
+  # that, so it loads without it (37% of the save time on the Vita).
+  def self.fix_integrity_check
+    return false unless Object.const_defined?(:SaveSystem) && SaveSystem.respond_to?(:integrityCheck)
+    return false unless Marshal.respond_to?(:__hardrpg_without_utf8)
+    return false unless game_defined?(SaveSystem, :integrityCheck)
+    wrap(SaveSystem.singleton_class, :integrityCheck, 'integrity') do |original|
+      proc { |*args, &block| Marshal.__hardrpg_without_utf8 { send(original, *args, &block) } }
+    end
   end
 
   # v16/v17 take screenshots (save previews, battle transitions, menus over
@@ -302,6 +407,14 @@ module HardRPGStringInputBytes
   end
 end
 
+# While a GifBitmap is made, pbGetFileChar answers "no file" (see fix_gif_probe).
+module HardRPGGifNoProbe
+  @depth = 0
+  class << self
+    attr_accessor :depth
+  end
+end
+
 # Prepended, so it stays in front when a later section redefines the method.
 module HardRPGEssentialsSnap
   def snap_to_bitmap(*)
@@ -309,23 +422,17 @@ module HardRPGEssentialsSnap
   end
 end
 
-# Reborn's desktop build loads RubyGems, sockets and Discord while loading
-# scripts. Only the bundled Gem::Version is needed for offline play.
+# Reborn, Rejuvenation and Desolation share one script loader, which reads the
+# scripts from the Scripts folder. Their desktop builds load Discord, look for
+# updates and use keys the pad does not have. The libraries they ask for are
+# answered by HardRPGLibraries (rgss_extensions.rb).
 module HardRPGReborn
-  VERSION_FILE = 'stdlib/rubygems/version.rb'
-
   def self.install
     return unless defined?(System) && System.respond_to?(:vita_pad_script)
-    return unless File.file?(VERSION_FILE) && File.file?('Scripts/Reborn/Bootstrap.rb') &&
-                  File.file?('Scripts/Reborn/RebornScripts.rb') && File.file?('Scripts/ScriptLoader.rb')
+    return unless File.file?('Scripts/ScriptLoader.rb') && File.file?('stdlib/rubygems/version.rb')
     @script_root = File.join(Dir.pwd, 'Scripts/')
     File.singleton_class.prepend(ScriptReads)
     true
-  end
-
-  def self.load_version
-    Object.const_set(:Gem, Module.new) unless defined?(::Gem)
-    require File.expand_path(VERSION_FILE) unless defined?(::Gem::Version)
   end
 
   def self.rewrite(path, source)
@@ -334,16 +441,12 @@ module HardRPGReborn
     return source unless absolute.start_with?(@script_root)
 
     case absolute.delete_prefix(@script_root)
-    when 'Reborn/Bootstrap.rb'
+    when 'ScriptLoader.rb'
+      source.sub(/File\.exist\?\(['"]gems\/discord\.so['"]\)/, 'false')
+    when %r{\A[^/]+/Bootstrap\.rb\z}
       source.sub(/^[ \t]*[^\r\n]*\? ['"]Online\/DiscordRichPresence['"] : nil,/, '  nil,')
-    when 'Reborn/RebornScripts.rb'
-      source.sub(/^gem ['"]rubygems['"][ \t]*\r?$/, 'HardRPGReborn.load_version')
-    when 'Online/Network.rb'
-      source.sub(/\Arequire ['"]socket['"]/, '# Socket is unavailable on Vita')
-            .sub(/@socket = TCPSocket\.new\(NETWORK_HOST, NETWORK_PORT\)/,
-                 'raise IOError, "Online play is unavailable on Vita"')
     when 'Updater.rb'
-      source.sub(/return GAMEVERSION != ['"]dev['"]/, 'return false')
+      source.sub(/return GAME_?VERSION != ['"]dev['"]/, 'return false')
     when 'System.rb'
       source.sub('trigger?(Input::E)', 'triggerex?(:T)')
             .sub('trigger?(Input::F)', 'triggerex?(:M)')
@@ -361,15 +464,22 @@ module HardRPGReborn
     end
 
     def open(path, *args, **options, &block)
-      result = super
-      mode = args.fetch(0, 'r')
-      block && options.empty? && %w[r rb].include?(mode) ? HardRPGReborn.rewrite(path, result) : result
+      return super unless block && options.empty? && ['r', 'rb'].include?(args.fetch(0, 'r')) &&
+                          path.is_a?(String) && path.end_with?('.rb')
+      # Rejuvenation evaluates f.read inside the block, Reborn returns it.
+      super(path, *args) do |file|
+        file.define_singleton_method(:read) do |*limits|
+          source = super(*limits)
+          limits.empty? ? HardRPGReborn.rewrite(path, source) : source
+        end
+        block.call(file)
+      end
     end
   end
 end
 
 if defined?(HardRPGCompat)
-  HardRPGCompat.add('Reborn offline startup', at_start: true) { HardRPGReborn.install }
+  HardRPGCompat.add('Essentials script folder offline startup', at_start: true) { HardRPGReborn.install }
   HardRPGCompat.add('Essentials screenshots') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_snap_to_bitmap }
   HardRPGCompat.add('Essentials screen size') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_screen_size }
   HardRPGCompat.add('Essentials binary reads') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_string_input }
@@ -377,5 +487,7 @@ if defined?(HardRPGCompat)
   HardRPGCompat.add('Essentials text entry') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_text_entry }
   HardRPGCompat.add('Essentials image lookup cache') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_resolve_cache }
   HardRPGCompat.add('Essentials window check') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_same_thread }
+  HardRPGCompat.add('Essentials save check') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_integrity_check }
+  HardRPGCompat.add('Essentials GIF probes') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_gif_probe }
   HardRPGCompat.add('Essentials font installer') { HardRPGEssentials.essentials? && HardRPGEssentials.fix_font_installer }
 end

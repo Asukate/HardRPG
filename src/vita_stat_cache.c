@@ -16,6 +16,8 @@
  * - Anything that changes a folder (open for writing, close, rename, mkdir,
  *   unlink, rmdir, utimes) drops what is held for it. While a file in a
  *   folder is open for writing, stats there go to the card.
+ * - A name the card did not find is kept as missing under the same rules, and
+ *   no answer is kept when anything changed while the card was asked.
  * - Results are converted exactly as newlib's _stat_r does.
  *
  * ux0:/data/hardrpg/statcache_off.flag turns it off (checked once). */
@@ -48,6 +50,8 @@ extern int __real_utimes(const char *, const struct timeval *);
 extern DIR *__real_opendir(const char *);
 extern struct dirent *__real_readdir(DIR *);
 extern int __real_closedir(DIR *);
+
+#include "vita_packed_files.h"
 
 void vitaFileNoteWrite(const char *path);
 int vitaEngineOwnPath(const char *path);
@@ -85,6 +89,7 @@ typedef struct
     SceMode mode;
     uint32_t size;      /* newlib's st_size is 32-bit */
     time_t ctime, atime, mtime;
+    uint8_t missing;     /* 1 = cached ENOENT for this exact name */
 } Entry;
 
 /* Names live in a few blocks per folder rather than one allocation each:
@@ -108,6 +113,7 @@ typedef struct Dir
     uint32_t epoch;      /* bumped whenever the folder may have changed */
     int complete;        /* entries hold every name in the folder */
     int writers;         /* files open for writing in it */
+    int listing;         /* another thread is currently reading this folder */
     uint32_t queries;
     uint64_t realUs;     /* time spent on real stats since the last change */
     uint64_t worstMissUs;
@@ -118,6 +124,8 @@ typedef struct Dir
 #define DIR_BUCKETS 1024
 static Dir *dirTable[DIR_BUCKETS];
 static uint32_t totalEntries;
+/* Counts every change to any folder: an answer the card gave before a change is not kept after it. */
+static uint32_t changes;
 static uint64_t useClock;
 static int state; /* 0 = unchecked, 1 = on, -1 = off */
 
@@ -191,7 +199,8 @@ static void clearEntries(Dir *d)
         free(d->names);
         d->names = next;
     }
-    totalEntries -= d->count;
+    if (d->key)
+        totalEntries -= d->count;
     d->slots = NULL;
     d->cap = d->count = 0;
     d->complete = 0;
@@ -246,11 +255,11 @@ static void fillEntry(Entry *e, const SceIoStat *st)
     sceRtcGetTime_t(&st->st_ctime, &e->ctime);
 }
 
-static void insert(Dir *d, const char *name, const SceIoStat *st)
+static Entry *insertSlot(Dir *d, const char *name)
 {
     size_t n = strlen(name);
     if (!n || n > 255)
-        return;
+        return NULL;
     char lname[256];
     for (size_t i = 0; i < n; ++i)
         lname[i] = lowerAscii(name[i]);
@@ -261,7 +270,7 @@ static void insert(Dir *d, const char *name, const SceIoStat *st)
         uint32_t ncap = d->cap ? d->cap * 2 : 16;
         Entry *ns = calloc(ncap, sizeof(Entry));
         if (!ns)
-            return;
+            return NULL;
         for (uint32_t i = 0; i < d->cap; ++i)
         {
             Entry *e = &d->slots[i];
@@ -285,13 +294,35 @@ static void insert(Dir *d, const char *name, const SceIoStat *st)
         e = &d->slots[j];
         e->name = nameAlloc(d, n + 1);
         if (!e->name)
-            return;
+            return NULL;
         memcpy(e->name, lname, n + 1);
         e->hash = h;
         d->count++;
-        totalEntries++;
+        if (d->key) /* a listing still being read counts once it is kept */
+            totalEntries++;
     }
+    return e;
+}
+
+static int insert(Dir *d, const char *name, const SceIoStat *st)
+{
+    Entry *e = insertSlot(d, name);
+    if (!e)
+        return 0;
+    e->missing = 0;
     fillEntry(e, st);
+    return 1;
+}
+
+static void insertMissing(Dir *d, const char *name)
+{
+    Entry *e = insertSlot(d, name);
+    if (!e)
+        return;
+    e->missing = 1;
+    e->mode = 0;
+    e->size = 0;
+    e->atime = e->mtime = e->ctime = 0;
 }
 
 /* What newlib's scestat_to_stat does. */
@@ -306,6 +337,13 @@ static void toStat(const Entry *e, struct stat *out)
     out->st_atime = e->atime;
     out->st_mtime = e->mtime;
     out->st_ctime = e->ctime;
+}
+
+void vitaStatCacheToStat(const SceIoStat *in, struct stat *out)
+{
+    Entry e;
+    fillEntry(&e, in);
+    toStat(&e, out);
 }
 
 static void invalidateDir(Dir *d)
@@ -338,6 +376,7 @@ static int splitPath(const char *p, size_t *dirLen, const char **name)
  * was renamed or removed, everything under it). Call with the lock held. */
 static void changedLocked(const char *abs, int subtree)
 {
+    changes++;
     size_t n = strlen(abs);
     while (n > 1 && abs[n - 1] == '/')
         n--;
@@ -390,6 +429,7 @@ static void changed(const char *path, int subtree)
         changedLocked(abs, subtree);
     else
     {
+        changes++;
         for (unsigned b = 0; b < DIR_BUCKETS; ++b)
             for (Dir *d = dirTable[b]; d; d = d->next)
                 invalidateDir(d);
@@ -400,47 +440,68 @@ static void changed(const char *path, int subtree)
 
 /* ----------------------------------------------------- folder reading -- */
 
-/* Reads the whole folder. Lock held. */
+/* Reads the whole folder. Called with the lock held, which is let go while the
+ * card works: thousands of reads in a background thread must not stop every
+ * other thread's file checks. Names go into a list of their own and replace
+ * the folder's only if nothing changed in it meanwhile. Folder records are
+ * never freed, so d stays valid. */
 static void listDir(Dir *d)
 {
+    if (d->listing || d->writers)
+        return;
+    const uint32_t epoch = d->epoch;
+    Dir list = {0};
+    d->listing = 1;
+    unlock();
+
     uint64_t t0 = nowUs();
-    clearEntries(d);
     SceUID fd = sceIoDopen(d->key);
-    if (fd < 0)
+    /* No such folder (or a file): nothing can be found inside it until
+     * a mkdir or rename there drops this. */
+    const int missing = fd == (SceUID)0x80010002 || fd == (SceUID)0x80010014;
+    int ok = fd >= 0 || missing;
+    if (fd >= 0)
     {
-        /* No such folder (or a file): nothing can be found inside it until
-         * a mkdir or rename there drops this. */
-        if (fd == (SceUID)0x80010002 || fd == (SceUID)0x80010014)
+        SceIoDirent ent;
+        for (;;)
         {
-            d->complete = 1;
-            stats.missingDirs++;
+            memset(&ent, 0, sizeof(ent));
+            int r = sceIoDread(fd, &ent);
+            if (r == 0)
+                break;
+            /* Without memory for a name the list would call it missing. */
+            if (r < 0 || !insert(&list, ent.d_name, &ent.d_stat))
+            {
+                ok = 0;
+                break;
+            }
         }
-        return;
+        sceIoDclose(fd);
     }
-    SceIoDirent ent;
-    int ok = 1;
-    for (;;)
-    {
-        memset(&ent, 0, sizeof(ent));
-        int r = sceIoDread(fd, &ent);
-        if (r == 0)
-            break;
-        if (r < 0)
-        {
-            ok = 0;
-            break;
-        }
-        insert(d, ent.d_name, &ent.d_stat);
-    }
-    sceIoDclose(fd);
     uint64_t dt = nowUs() - t0;
+
+    lock();
     stats.listUs += dt;
-    if (!ok)
+    d->listing = 0;
+    if (!ok || d->epoch != epoch || d->writers)
     {
-        clearEntries(d);
+        clearEntries(&list);
+        d->realUs = 0; /* not again until it would pay once more */
+        d->queries = 0;
         return;
     }
+    clearEntries(d);
+    d->slots = list.slots;
+    d->names = list.names;
+    d->cap = list.cap;
+    d->count = list.count;
+    totalEntries += list.count;
     d->complete = 1;
+    if (missing)
+    {
+        stats.missingDirs++;
+        return;
+    }
     stats.listed++;
     stats.listedEntries += d->count;
     if (d->count >= 32)
@@ -511,12 +572,13 @@ static int knownMissing(const char *key, size_t n)
         if (!splitPath(buf, &dl, &name))
             return 0;
         Dir *p = findDir(buf, dl, hashBytes(buf, dl));
-        if (p && p->complete && !p->writers && isAscii(name))
+        if (p && !p->writers && isAscii(name))
         {
             Entry *e = lookup(p, name, hashBytes(name, strlen(name)));
-            if (!e)
+            if (e)
+                return e->missing || (e->mode & 0xf000) != SCE_S_IFDIR;
+            if (p->complete)
                 return 1;
-            return (e->mode & 0xf000) != SCE_S_IFDIR;
         }
         buf[dl] = 0;
     }
@@ -524,7 +586,8 @@ static int knownMissing(const char *key, size_t n)
 
 /* ------------------------------------------------------------------ stat -- */
 
-int __wrap__stat_r(struct _reent *r, const char *path, struct stat *out)
+/* What the card says, with the size a file has now. */
+int vitaStatCacheCardStat(struct _reent *r, const char *path, struct stat *out)
 {
     if (!enabled() || !path)
         return __real__stat_r(r, path, out);
@@ -562,6 +625,14 @@ int __wrap__stat_r(struct _reent *r, const char *path, struct stat *out)
         Entry *e = lookup(d, lname, nh);
         if (e)
         {
+            if (e->missing)
+            {
+                stats.negHits++;
+                unlock();
+                free(abs);
+                r->_errno = ENOENT;
+                return -1;
+            }
             toStat(e, out);
             stats.hits++;
             unlock();
@@ -586,6 +657,7 @@ int __wrap__stat_r(struct _reent *r, const char *path, struct stat *out)
         r->_errno = ENOENT;
         return -1;
     }
+    const uint32_t changesBefore = changes;
     int64_t est = -1;
     int needEstimate = !d || d->estEntries == -1;
     if (needEstimate)
@@ -600,7 +672,7 @@ int __wrap__stat_r(struct _reent *r, const char *path, struct stat *out)
         {
             Dir *p = findDir(pkey, pl, hashBytes(pkey, pl));
             Entry *pe = p ? lookup(p, pname, hashBytes(pname, strlen(pname))) : NULL;
-            if (pe)
+            if (pe && !pe->missing)
             {
                 est = pe->size > 0 ? (int64_t)(pe->size / 96) : -2;
                 needEstimate = 0;
@@ -637,9 +709,19 @@ int __wrap__stat_r(struct _reent *r, const char *path, struct stat *out)
         d->realUs += dt;
         if (ret < 0 && dt > d->worstMissUs)
             d->worstMissUs = dt;
-        if (ret >= 0 && ascii)
+        if (changes != changesBefore)
+            ; /* a file may have been made or removed after the card answered */
+        else if (ret >= 0 && ascii)
+        {
             insert(d, name, &sst);
-        if (!d->complete && worthListing(d))
+            evictIfNeeded();
+        }
+        else if (ret == (int)0x80010002 && ascii)
+        {
+            insertMissing(d, name);
+            evictIfNeeded();
+        }
+        if (!d->complete && !d->listing && worthListing(d))
             listDir(d);
     }
     unlock();
@@ -657,6 +739,24 @@ int __wrap__stat_r(struct _reent *r, const char *path, struct stat *out)
     return 0;
 }
 
+int __wrap__stat_r(struct _reent *r, const char *path, struct stat *out)
+{
+    SceIoStat packed;
+    int error = 0;
+    const int inGame = vitaPackedStat(path, &packed, &error);
+    if (inGame <= 0)
+    {
+        if (!inGame)
+            vitaStatCacheToStat(&packed, out);
+        r->_errno = error;
+        return inGame;
+    }
+    const int result = vitaStatCacheCardStat(r, path, out);
+    if (result == 0 && (out->st_mode & S_IFMT) == S_IFREG)
+        out->st_size = vitaPackedLooseSize(path, (uint32_t)out->st_size);
+    return result;
+}
+
 /* -------------------------------------------------------- write tracking -- */
 
 #define MAX_WRITERS 64
@@ -665,6 +765,12 @@ static struct
     int fd;
     Dir *dir;
 } writers[MAX_WRITERS];
+
+static void noteChange(const Dir *d)
+{
+    if (!vitaEngineOwnPath(d->key)) /* logs are opened all the time, and never looked up here */
+        changes++;
+}
 
 /* Called by the _open_r wrapper before a write open. Returns the folder to
  * hand to vitaStatCacheOpened. */
@@ -692,6 +798,7 @@ void *vitaStatCacheBeginWrite(const char *path)
         Dir *d = getDir(key, dl, hashBytes(key, dl));
         if (d)
         {
+            noteChange(d);
             invalidateDir(d);
             d->writers++;
             res = d;
@@ -728,6 +835,7 @@ void vitaStatCacheOpened(void *dir, int fd)
      * counted as written for good: never cached again, which is safe. */
     if (!kept && fd < 0 && d->writers > 0)
         d->writers--;
+    noteChange(d);
     invalidateDir(d);
     unlock();
 }
@@ -736,6 +844,7 @@ void vitaBootPackClosed(int fd);
 
 int __wrap__close_r(struct _reent *r, int fd)
 {
+    vitaPackedClosing(fd);
     int res = __real__close_r(r, fd);
     vitaBootPackClosed(fd);
     lock();
@@ -746,6 +855,7 @@ int __wrap__close_r(struct _reent *r, int fd)
             writers[i].dir = NULL;
             if (d->writers > 0)
                 d->writers--;
+            noteChange(d);
             invalidateDir(d);
             break;
         }
@@ -760,7 +870,12 @@ void vitaStatCacheChanged(const char *path, int subtree)
 
 int __wrap__unlink_r(struct _reent *r, const char *path)
 {
+    const int go = vitaPackedBeforeUnlink(r, path);
+    if (go <= 0)
+        return go;
     int res = __real__unlink_r(r, path);
+    if (res == 0)
+        vitaPackedUnlinked(path);
     changed(path, 0);
     vitaFileNoteWrite(path);
     return res;
@@ -768,7 +883,12 @@ int __wrap__unlink_r(struct _reent *r, const char *path)
 
 int __wrap_rmdir(const char *path)
 {
+    const int go = vitaPackedBeforeRmdir(path);
+    if (go <= 0)
+        return go;
     int res = __real_rmdir(path);
+    if (res == 0)
+        vitaPackedRmdirDone(path);
     changed(path, 1);
     vitaFileNoteWrite(path);
     return res;
@@ -776,6 +896,10 @@ int __wrap_rmdir(const char *path)
 
 int __wrap_utimes(const char *path, const struct timeval *tv)
 {
+    SceIoStat packed;
+    int error = 0;
+    if (vitaPackedStat(path, &packed, &error) == 0)
+        return 0; /* inside the container: its times are the container's */
     int res = __real_utimes(path, tv);
     changed(path, 0);
     return res;
@@ -792,7 +916,8 @@ static struct
     int failed;
 } enums[MAX_ENUMS];
 
-DIR *__wrap_opendir(const char *path)
+/* vita_packed_files.cpp has the wrappers proper: a packed game's folders are in its container. */
+DIR *vitaStatCacheOpendir(const char *path)
 {
     DIR *dp = __real_opendir(path);
     if (!dp || !enabled())
@@ -829,7 +954,7 @@ DIR *__wrap_opendir(const char *path)
     return dp;
 }
 
-struct dirent *__wrap_readdir(DIR *dp)
+struct dirent *vitaStatCacheReaddir(DIR *dp)
 {
     int saved = errno;
     errno = 0;
@@ -865,7 +990,7 @@ struct dirent *__wrap_readdir(DIR *dp)
     return e;
 }
 
-int __wrap_closedir(DIR *dp)
+int vitaStatCacheClosedir(DIR *dp)
 {
     lock();
     for (int i = 0; i < MAX_ENUMS; ++i)

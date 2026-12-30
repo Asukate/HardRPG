@@ -23,9 +23,12 @@
  */
 
 #include "binding-util.h"
+#include "binding-types.h"
 
+#include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <initializer_list>
 #include "sprite.h"
 #include "viewport.h"
 #include "etc.h"
@@ -201,6 +204,7 @@ enum SlotId {
     S_GE_update_anti_lag, S_GE_anti_lag_on_screen, S_GE_can_update, S_GV_aref, S_GSW_aref, S_SW_stop_npc, S_GS_anti_lag,
     S_GM_display_x, S_GM_display_y, S_SC_check_can_update_sprite, S_SPR_visible,
     S_H_GE_update_symbol, S_H_GE_update_mog, S_H_GC_update_symbol, S_H_GE_usm_symbol,
+    S_H_GE_usm_chase, S_GE_update_chase_distance, S_GE_update_flee_distance, S_GE_update_alert_balloon,
     S_H_GCB_rms_8dir, S_H_SC_update_mog,
     /* CanariAlternate Multilayer, star aura effect, MOG Damage Popup, Random Add Animation, MINTO Light */
     S_SC_update_junction_sprite, S_SC_reset_sprite_origin, S_SC_dispose_junction_sprites,
@@ -1104,7 +1108,11 @@ static VALUE gcb_update_stop(VALUE self, int, const VALUE *, bool) {
     SETIV(self, stop_count, v);
     return v;
 }
+static VALUE gcb_update_joined(VALUE self);
+static bool g_joinedUpdate = true; /* rgss-off.txt: idle-events */
 static VALUE gcb_update(VALUE self, int, const VALUE *, bool) {
+    if (g_joinedUpdate)
+        return gcb_update_joined(self);
     call0(self, S_GCB_update_animation);
     if (RTEST(call0(self, S_GCB_jumping)))
         return call0(self, S_GCB_update_jump);
@@ -1188,6 +1196,139 @@ static VALUE ge_check_event_trigger_auto(VALUE self, int, const VALUE *, bool) {
     if (nEq(IV(self, trigger), INT2FIX(3)))
         return call0(self, S_GE_start);
     return Qnil;
+}
+
+/* One frame of a character in one pass. gcb_update above runs about ten small default methods for
+ * each event, and each of them is looked up and checked first; most events only stand still. Here
+ * the steps that are the default ones for the character's class run in place, in the same order.
+ * A step that a script replaced or wrapped is called where it was. */
+enum { J_ANIM = 1, J_MOVING = 2, J_JUMPING = 4, J_SPEED = 8, J_STOP_BASE = 16, J_STOP_CHAR = 32, J_STOP_EVENT = 64,
+       J_STAND = 128 };
+struct JoinedSteps {
+    uint32_t epoch;
+    unsigned steps;
+};
+static std::unordered_map<VALUE, JoinedSteps> g_joinedSteps;
+static bool slotIs(int id, VALUE klass, NativeFn fn) {
+    Slot &s = g_slots[id];
+    return s.kind == SK_NATIVE && s.native == fn && slotOk(s, klass);
+}
+/* The same for a native that calls `super`: slot `to` must be what its super reaches. */
+static bool superIs(int id, VALUE klass, NativeFn fn, int to, NativeFn toFn) {
+    int which = -1;
+    return slotIs(id, klass, fn) && superOkFor(g_slots[id], id, klass, which) && which == to &&
+           g_slots[to].kind == SK_NATIVE && g_slots[to].native == toFn;
+}
+static unsigned joinedSteps(VALUE klass) {
+    static VALUE lastClass = Qnil;
+    static JoinedSteps last = {0, 0};
+    if (lastClass == klass && last.epoch == g_epoch)
+        return last.steps;
+    JoinedSteps &j = g_joinedSteps[klass];
+    if (j.epoch != g_epoch) {
+        unsigned n = 0;
+        if (slotIs(S_GCB_update_animation, klass, gcb_update_animation) &&
+            slotIs(S_GCB_update_anime_count, klass, gcb_update_anime_count) &&
+            slotIs(S_GCB_update_anime_pattern, klass, gcb_update_anime_pattern))
+            n |= J_ANIM;
+        if (slotIs(S_GCB_moving, klass, gcb_moving))
+            n |= J_MOVING;
+        if (slotIs(S_GCB_jumping, klass, gcb_jumping))
+            n |= J_JUMPING;
+        if (slotIs(S_GCB_real_move_speed, klass, gcb_real_move_speed) && slotIs(S_GCB_dash, klass, gcb_dash))
+            n |= J_SPEED;
+        const Slot &gc = g_slots[S_GC_update_stop];
+        int which = -1;
+        if (slotIs(S_GCB_update_stop, klass, gcb_update_stop))
+            n |= J_STOP_BASE;
+        else if (superIs(S_GC_update_stop, klass, gc_update_stop, S_GCB_update_stop, gcb_update_stop))
+            n |= J_STOP_CHAR;
+        else if (superIs(S_GE_update_stop, klass, ge_update_stop, S_GC_update_stop, gc_update_stop) &&
+                 gc.native == gc_update_stop && superOkFor(g_slots[S_GC_update_stop], S_GC_update_stop, klass, which) &&
+                 which == S_GCB_update_stop && g_slots[S_GCB_update_stop].native == gcb_update_stop)
+            n |= J_STOP_EVENT;
+        /* as in ge_update_self_movement: an event that never moves by itself has nothing to do there */
+        if (slotIs(S_GE_update_self_movement, klass, ge_update_self_movement) &&
+            slotOk(g_slots[S_GE_near_the_screen], klass) && g_slots[S_GE_near_the_screen].kind == SK_NATIVE &&
+            slotOk(g_slots[S_GE_stop_count_threshold], klass) && g_slots[S_GE_stop_count_threshold].kind == SK_NATIVE)
+            n |= J_STAND;
+        j = JoinedSteps{g_epoch, n};
+    }
+    lastClass = klass;
+    last = j;
+    return last.steps;
+}
+static VALUE gcb_update_joined(VALUE self) {
+    VALUE klass = rb_class_of(self);
+    unsigned j = joinedSteps(klass);
+    int moving = -1; /* not known (again) */
+    if ((j & (J_ANIM | J_MOVING)) == (J_ANIM | J_MOVING)) {
+        /* update_animation, update_anime_count */
+        moving = nNe(IV(self, real_x), IV(self, x)) || nNe(IV(self, real_y), IV(self, y));
+        VALUE count = Qundef;
+        if (moving && RTEST(IV(self, walk_anime)))
+            SETIV(self, anime_count, (count = nAdd(IV(self, anime_count), DBL2NUM(1.5))));
+        else if (RTEST(IV(self, step_anime)) || nNe(IV(self, pattern), IV(self, original_pattern)))
+            SETIV(self, anime_count, (count = nAdd(IV(self, anime_count), INT2FIX(1))));
+        VALUE speed;
+        if (j & J_SPEED) {
+            speed = nAdd(IV(self, move_speed), INT2FIX(0));
+        } else {
+            speed = call0(self, S_GCB_real_move_speed);
+            count = Qundef;
+            moving = -1;
+            j = joinedSteps(rb_class_of(self));
+        }
+        if (count == Qundef)
+            count = IV(self, anime_count);
+        if (nGt(count, nSub(INT2FIX(18), nMul(speed, INT2FIX(2))))) {
+            if (j & J_ANIM)
+                gcb_update_anime_pattern(self, 0, nullptr, false);
+            else
+                call0(self, S_GCB_update_anime_pattern);
+            SETIV(self, anime_count, INT2FIX(0));
+        }
+    } else {
+        call0(self, S_GCB_update_animation);
+        j = joinedSteps(rb_class_of(self));
+    }
+    if (j & J_JUMPING) {
+        if (nGt(IV(self, jump_count), INT2FIX(0)))
+            return call0(self, S_GCB_update_jump);
+    } else {
+        if (RTEST(call0(self, S_GCB_jumping)))
+            return call0(self, S_GCB_update_jump);
+        moving = -1;
+        j = joinedSteps(rb_class_of(self));
+    }
+    if (moving < 0) {
+        moving = RTEST(call0(self, S_GCB_moving));
+        j = joinedSteps(rb_class_of(self));
+    }
+    if (moving)
+        return call0(self, S_GCB_update_move);
+    if (!(j & (J_STOP_BASE | J_STOP_CHAR | J_STOP_EVENT)))
+        return call0(self, S_GCB_update_stop);
+    VALUE ret = Qnil;
+    if (!RTEST(IV(self, locked))) {
+        ret = nAdd(IV(self, stop_count), INT2FIX(1));
+        SETIV(self, stop_count, ret);
+    }
+    if (j & J_STOP_BASE)
+        return ret;
+    ret = Qnil;
+    if (RTEST(IV(self, move_route_forcing))) {
+        ret = call0(self, S_GC_update_routine_move);
+        if ((j & J_STOP_CHAR) || RTEST(IV(self, move_route_forcing)))
+            return (j & J_STOP_CHAR) ? ret : Qnil;
+    } else if (j & J_STOP_CHAR) {
+        return Qnil;
+    } else if (j & J_STAND) {
+        VALUE type = IV(self, move_type);
+        if (FIXNUM_P(type) && (FIX2LONG(type) < 1 || FIX2LONG(type) > 3) && FIXNUM_P(IV(self, stop_count)))
+            return Qnil;
+    }
+    return call0(self, S_GE_update_self_movement);
 }
 static VALUE ge_update(VALUE self, int, const VALUE *, bool fromRuby) {
     callSuper(self, S_GE_update, 0, nullptr, fromRuby);
@@ -1970,7 +2111,7 @@ static VALUE sc_graphic_changed_vic(VALUE self, int, const VALUE *, bool) {
 /* Keyboard scripts on Input (Vita: user32 key calls read SDL state)   */
 
 int hardrpgMiniFFIKeyKind(VALUE obj);
-bool hardrpgVitaKeyPressed(unsigned int key);
+bool hardrpgVitaKeyPressed(unsigned int key, bool whole);
 unsigned char *hardrpgDLData(VALUE obj, size_t *size);
 
 static bool ffiKey(VALUE obj, int kind) {
@@ -2008,7 +2149,7 @@ static VALUE in_update_hime(VALUE self, int, const VALUE *, bool) {
         return callOrig(self, S_IN_update_hime, 0, nullptr);
     rb_funcall(self, id_th_update, 0);
     for (unsigned int k = 0; k < 256; ++k)
-        data[k] = hardrpgVitaKeyPressed(k) ? 0x80 : 0;
+        data[k] = hardrpgVitaKeyPressed(k, true) ? 0x80 : 0;
     long m = FIX2LONG(mask);
     bool any = false;
     for (long i = 0; i < RARRAY_LEN(keys); ++i)
@@ -2055,7 +2196,7 @@ static VALUE in_update_lona(VALUE self, int, const VALUE *, bool) {
     const long m = FIX2LONG(mask);
     unsigned char down[256];
     for (unsigned int k = 0; k < 256; ++k) {
-        down[k] = hardrpgVitaKeyPressed(k) ? 0x80 : 0;
+        down[k] = hardrpgVitaKeyPressed(k, true) ? 0x80 : 0;
         /* A held key adds to its @repeated count: only an Integer below 2**30 is done here. */
         if ((((long)down[k]) & m) == m) {
             VALUE r = rb_ary_entry(rep, k);
@@ -2840,7 +2981,7 @@ static int zaleKey(VALUE, VALUE key, VALUE arg) {
     if (eqImm(rb_hash_aref(z.t, key), Qnil)) rb_hash_aset(z.t, key, Qfalse);
     if (eqImm(rb_hash_aref(z.r, key), Qnil)) rb_hash_aset(z.r, key, Qfalse);
     if (eqImm(rb_hash_aref(z.m, key), Qnil)) rb_hash_aset(z.m, key, INT2FIX(30));
-    bool down = hardrpgVitaKeyPressed((unsigned int)FIX2LONG(key));
+    bool down = hardrpgVitaKeyPressed((unsigned int)FIX2LONG(key), false);
     bool wasUp = eqImm(rb_hash_aref(z.p, key), Qfalse);
     rb_hash_aset(z.t, key, (wasUp && down) ? Qtrue : Qfalse);
     rb_hash_aset(z.p, key, down ? Qtrue : Qfalse);
@@ -3088,7 +3229,8 @@ static VALUE sb_update_lona(VALUE self, int, const VALUE *, bool) {
  *   if graphic_changed? (the default body) end
  *   @character.chs_need_update=false */
 static VALUE sc_update_bitmap_lona(VALUE self, int, const VALUE *, bool) {
-    if (RTEST(call0(self, S_SC_graphic_changed))) {
+    if (RTEST(call0(self, S_SC_graphic_changed)) || RTEST(LIV(self, "@__hrpg_chs_deferred"))) {
+        SETLIV(self, "@__hrpg_chs_deferred", Qfalse);
         VALUE c = IV(self, character);
         SETIV(self, tile_id, call0(c, S_GCB_tile_id));
         SETIV(self, character_name, call0(c, S_GCB_character_name));
@@ -3205,12 +3347,16 @@ static VALUE sc_update_lona(VALUE self, int, const VALUE *, bool fromRuby) {
 }
 /* Off-screen character sprites (option offscreen_skip, set by vxace_map_speedups.rb when the game
  * uses the default Sprite_Character#update). A sprite is left as it is while both where it was last
- * drawn and where its character is now lie more than a whole screen beyond the screen's edges, and it
- * has no animation or balloon running or waiting: it draws nothing there. Big maps keep most of their
- * events far away (A New Game's field: 116 sprites, 8 on screen). */
+ * drawn and where its character is now keep its whole picture off the screen (see spriteParkBox), and
+ * it has no animation or balloon running or waiting: it draws nothing there. Big maps keep most of
+ * their events far away (A New Game's field: 116 sprites, 8 on screen), and on mid-size maps many sit
+ * just past the edges (The Last Sovereign's map 6, 41x40: 254 sprites, 58 on screen). */
 static bool g_offscreenSkip = false;
+static bool g_tightPark = true; /* rgss-off.txt: tight-park */
+static VALUE sc_update_mog(VALUE self, int, const VALUE *, bool);
 static bool g_parkGuardAura = false;
 static bool g_parkGuardMintoLight = false;
+static unsigned g_parkAddons = 0; /* ADDON_... below */
 static VALUE g_spriteCharacterClass = Qnil;
 static VALUE g_gamePlayerClass = Qnil;
 static inline bool emptyAryFast(VALUE v) {
@@ -3239,11 +3385,20 @@ static inline bool hashHasExactPair(VALUE h, VALUE key, VALUE val) {
     }
     return rb_hash_aref(h, key) == val;
 }
-static bool farOut(VALUE vx, VALUE vy, double w, double h) {
+/* A sprite placed at x, y outside [x0, x1] x [y0, y1] draws nothing on the screen. */
+struct ParkBox {
+    double x0, x1, y0, y1;
+    bool outX(double x) const { return x < x0 || x > x1; }
+    bool out(double x, double y) const { return outX(x) || y < y0 || y > y1; }
+};
+static bool farOut(VALUE vx, VALUE vy, const ParkBox &b) {
     if (!(FIXNUM_P(vx) || RB_FLOAT_TYPE_P(vx)) || !(FIXNUM_P(vy) || RB_FLOAT_TYPE_P(vy)))
         return false;
-    double x = NUM2DBL(vx), y = NUM2DBL(vy);
-    return x < -w || x > 2 * w || y < -h || y > 2 * h;
+    return b.out(NUM2DBL(vx), NUM2DBL(vy));
+}
+/* More than a whole screen beyond the edges (sprites whose own size does not say where they reach). */
+static bool farOut(VALUE vx, VALUE vy, double w, double h) {
+    return farOut(vx, vy, ParkBox{-w, 2 * w, -h, 2 * h});
 }
 /* Hudell's Character Effects (option park_guard_hudell): its update_other moves the character
  * when the character's origin changed and plays then clears a flash. A sprite is parked only while
@@ -3296,28 +3451,134 @@ static bool screenYPure(VALUE c) {
            !RB_SPECIAL_CONST_P(map) && slotOk(g_slots[S_MAP_scroll_type], rb_class_of(map)) &&
            slotOk(g_slots[S_MAP_height], rb_class_of(map)) && slotOk(g_slots[S_GFX_height], rb_class_of(g_graphics));
 }
-/* The anchor test below (x, y more than a screen out) only proves a sprite draws nothing there when
- * its picture reaches at most one screen from that anchor point. Whole-map images shown as event
- * graphics (A New Game's "@am08" overlay at tile 0,0: 2560x1920) have their anchor far out while
- * they cover the screen; parking froze them in place on screen, so they moved with the camera. */
-static bool drawnWithinScreen(VALUE spr, double w, double h) {
+/* Where a sprite can stand without its picture touching the screen: src_rect times zoom, placed by
+ * ox/oy, in its viewport, plus a pad of two tiles (screen shakes move the viewport after the sprites
+ * were updated; a character moves less than a tile a frame). Never narrower than the picture: a
+ * whole-map image shown as an event graphic (A New Game's "@am08" overlay at tile 0,0: 2560x1920) has
+ * its anchor far out while it covers the screen. False when it can't be told: rotated or waving
+ * sprites. A Sprite_Character's picture keeps its size while its character's graphic is unchanged
+ * (sameGraphic; pattern and direction only move src_rect), so the box also holds for where the
+ * character stands now. */
+static bool spriteParkBox(VALUE spr, double w, double h, ParkBox &b) {
     Sprite *sp = getPrivateDataNoRaise<Sprite>(spr);
     if (!sp || sp->isDisposed() || sp->getWaveAmp() != 0 || std::fmod(sp->getAngle(), 360.0f) != 0)
         return false;
     const Rect &r = sp->getSrcRect();
-    double zx = std::fabs(sp->getZoomX()), zy = std::fabs(sp->getZoomY());
-    double ox = sp->getOX(), oy = sp->getOY();
     double sw = r.width, sh = r.height;
     if (sw < 0 || sh < 0)
         return false;
-    return ox * zx <= w && (sw - ox) * zx <= w && -ox * zx <= w &&
-           oy * zy <= h && (sh - oy) * zy <= h && -oy * zy <= h;
+    double zx = sp->getZoomX(), zy = sp->getZoomY(), ox = sp->getOX(), oy = sp->getOY();
+    if (!std::isfinite(zx) || !std::isfinite(zy))
+        return false;
+    /* the picture covers x + [left, right], y + [top, bottom] in viewport coordinates */
+    double left = std::min(-ox * zx, (sw - ox) * zx), right = std::max(-ox * zx, (sw - ox) * zx);
+    double top = std::min(-oy * zy, (sh - oy) * zy), bottom = std::max(-oy * zy, (sh - oy) * zy);
+    /* the screen in viewport coordinates: screen = rect.x + x - ox */
+    double vx = 0, vy = 0;
+    if (Viewport *vp = sp->getViewport()) {
+        if (vp->isDisposed())
+            return false;
+        const Rect &vr = vp->getRect();
+        vx = vp->getOX() - vr.x;
+        vy = vp->getOY() - vr.y;
+    }
+    const double pad = 64;
+    b = ParkBox{vx - right - pad, vx + w - left + pad, vy - bottom - pad, vy + h - top + pad};
+    return true;
 }
+/* The sprite's own reach decides only while every step that sizes and places it is the default one
+ * (the option's check lets a script change those methods: a pose sheet of another size, a zoom that
+ * follows the character). With other steps the box also spans a whole screen beyond the edges. */
+static bool defaultPlacing() {
+    static uint32_t epoch = 0;
+    static bool ok = false;
+    if (epoch != g_epoch) {
+        auto is = [](int id, std::initializer_list<NativeFn> fns) {
+            const Slot &s = g_slots[id];
+            return slotOk(g_slots[id], g_spriteCharacterClass) && s.kind == SK_NATIVE &&
+                   std::find(fns.begin(), fns.end(), s.native) != fns.end();
+        };
+        ok = (g_parkAddons || is(S_SC_update, {sc_update, sc_update_mog})) && is(S_SC_graphic_changed, {sc_graphic_changed}) &&
+             is(S_SC_update_bitmap, {sc_update_bitmap}) && is(S_SC_update_src_rect, {sc_update_src_rect}) &&
+             is(S_SC_update_position, {sc_update_position_jp, sc_update_position_en, sc_update_position_sp1}) &&
+             is(S_SC_update_other, {sc_update_other});
+        epoch = g_epoch;
+    }
+    return ok;
+}
+static uint32_t g_parkChecks = 0, g_parkNear = 0, g_parkWhole = 0;
 static inline bool sameGraphic(VALUE spr, VALUE c) {
     VALUE sn = IV(spr, character_name), cn = IV(c, character_name);
     if (!RB_TYPE_P(sn, T_STRING) || !RB_TYPE_P(cn, T_STRING) || !rb_str_equal(sn, cn))
         return false;
     return IV(spr, tile_id) == IV(c, tile_id) && IV(spr, character_index) == IV(c, character_index);
+}
+/* Add-ons around the default update (HardRPGOffscreenSprites::ADDONS checked their exact texts and
+ * that the default one is under them). Each is idle when its part of the update would change nothing
+ * but its own frame counter. */
+enum { ADDON_ICON_POPUP = 1, ADDON_NAME_POPUP = 2, ADDON_AUTO_BALLOON = 4, ADDON_SPRITE_EXTENSION = 8, ADDON_MAP_LIGHT = 16 };
+static bool parkAddonsIdle(VALUE spr, VALUE c) {
+    if (g_parkAddons & ADDON_ICON_POPUP) {
+        VALUE id = LIV(c, "@icpop_id");
+        if (LIV(spr, "@icpop_duration") != INT2FIX(0) || RTEST(LIV(spr, "@icpop_sprite")) || !FIXNUM_P(id) || FIX2LONG(id) > 0)
+            return false;
+    }
+    if (g_parkAddons & ADDON_NAME_POPUP) {
+        VALUE a = LIV(c, "@namepop"), b = LIV(spr, "@namepop");
+        if (RTEST(LIV(spr, "@namepop_sprite")) ||
+            !(a == b || (RB_TYPE_P(a, T_STRING) && RB_TYPE_P(b, T_STRING) && rb_str_equal(a, b) == Qtrue)))
+            return false;
+    }
+    if (g_parkAddons & ADDON_AUTO_BALLOON) {
+        /* only events have one; without a balloon each update resets the same four variables */
+        VALUE ab = LIV(c, "@auto_balloon");
+        if (RTEST(LIV(spr, "@auto_balloon_sprite")))
+            return false;
+        if (!NIL_P(ab) && (ab != INT2FIX(0) || LIV(spr, "@bw") != INT2FIX(10) || LIV(spr, "@bx") != INT2FIX(-1) ||
+                           LIV(spr, "@auto_balloon_id") != INT2FIX(0)))
+            return false;
+    }
+    if (g_parkAddons & ADDON_SPRITE_EXTENSION) {
+        VALUE zx = LIV(c, "@zoom_x"), zy = LIV(c, "@zoom_y"), an = LIV(c, "@angle"), n = LIV(spr, "@ex_count"), m = LIV(c, "@ex_count_max");
+        auto number = [](VALUE v) { return FIXNUM_P(v) || RB_FLOAT_TYPE_P(v); };
+        if (RTEST(LIV(c, "@zoom_anime")) || RTEST(LIV(c, "@swing_anime")) || RTEST(LIV(c, "@circle_anime")) ||
+            !number(zx) || !number(zy) || !number(an) || !FIXNUM_P(n) || !FIXNUM_P(m) || FIX2LONG(n) < 0 || FIX2LONG(m) <= 0)
+            return false;
+        Sprite *sp = getPrivateDataNoRaise<Sprite>(spr);
+        if (!sp || sp->isDisposed() || sp->getZoomX() != (float)NUM2DBL(zx) || sp->getZoomY() != (float)NUM2DBL(zy) ||
+            sp->getAngle() != (float)NUM2DBL(an))
+            return false;
+    }
+    if (g_parkAddons & ADDON_MAP_LIGHT) {
+        if (RTEST(LIV(spr, "@light_sprite")) || !NIL_P(LIV(spr, "@light_data")) || !NIL_P(LIV(c, "@light_data")))
+            return false;
+    }
+    return true;
+}
+/* The one thing an idle add-on update still does: the display extension counts frames. */
+static void parkAddonsTick(VALUE spr, VALUE c) {
+    if (g_parkAddons & ADDON_SPRITE_EXTENSION)
+        SETLIV(spr, "@ex_count", LONG2FIX((FIX2LONG(LIV(spr, "@ex_count")) + 1) % FIX2LONG(LIV(c, "@ex_count_max"))));
+}
+/* HardRPGNative.park_addons(names) */
+static VALUE nev_park_addons(VALUE, VALUE names) {
+    static const char *const known[] = {"icon_popup", "name_popup", "auto_balloon", "sprite_extension", "map_light"};
+    unsigned set = 0;
+    Check_Type(names, T_ARRAY);
+    for (long i = 0; i < RARRAY_LEN(names); ++i) {
+        VALUE v = rb_ary_entry(names, i);
+        std::string n = StringValueCStr(v);
+        unsigned bit = 0;
+        for (unsigned k = 0; k < 5; ++k)
+            if (n == known[k])
+                bit = 1u << k;
+        if (!bit)
+            rb_raise(rb_eArgError, "unknown add-on %s", n.c_str());
+        set |= bit;
+    }
+    g_parkAddons = set;
+    g_epoch++;
+    return Qnil;
 }
 static bool parkedOffscreen(VALUE spr, double w, double h) {
     if (rb_obj_class(spr) != g_spriteCharacterClass)
@@ -3327,11 +3588,16 @@ static bool parkedOffscreen(VALUE spr, double w, double h) {
         positive(IV(spr, balloon_duration)))
         return false;
     /* A new graphic may be larger: update once, then the size check sees it. */
-    if (!sameGraphic(spr, c) || !drawnWithinScreen(spr, w, h))
+    ParkBox box;
+    g_parkChecks++;
+    if (!sameGraphic(spr, c) || !spriteParkBox(spr, w, h, box))
         return false;
+    bool near = g_tightPark && defaultPlacing();
+    if (!near)
+        box = ParkBox{std::min(box.x0, -w), std::max(box.x1, 2 * w), std::min(box.y0, -h), std::max(box.y1, 2 * h)};
     if (positive(call0(c, S_GCB_animation_id)) || positive(call0(c, S_GCB_balloon_id)))
         return false;
-    if (!farOut(call0(spr, S_SPR_x), call0(spr, S_SPR_y), w, h))
+    if (!farOut(call0(spr, S_SPR_x), call0(spr, S_SPR_y), box))
         return false;
     /* Far out sideways already decides it; screen_y need not run when it only reads state.
      * Use screenCall so Float coordinates on the Vita never allocate Ruby Float objects. */
@@ -3340,12 +3606,12 @@ static bool parkedOffscreen(VALUE spr, double w, double h) {
     if (!screenCall(c, true, sxN, sxB))
         return false;
     double cx = dv(sxN);
-    bool sideways = screenYPure(c) && (cx < -w || cx > 2 * w);
+    bool sideways = screenYPure(c) && box.outX(cx);
     if (!sideways) {
         if (!screenCall(c, false, syN, syB))
             return false;
         double cy = dv(syN);
-        if (!(cx < -w || cx > 2 * w || cy < -h || cy > 2 * h))
+        if (!box.out(cx, cy))
             return false;
     }
     /* Multilayer junction sprites, Random Add Animation, MOG Damage Popup: never park while active. */
@@ -3381,7 +3647,28 @@ static bool parkedOffscreen(VALUE spr, double w, double h) {
         if (!hashHasExactPair(lpl, c, IV(c, page)))
             return false;
     }
-    return !g_parkGuardHudell || hudellParkable(spr, c);
+    if (g_parkGuardHudell && !hudellParkable(spr, c))
+        return false;
+    if (g_parkAddons) {
+        if (!parkAddonsIdle(spr, c))
+            return false;
+        parkAddonsTick(spr, c);
+    }
+    (near ? g_parkNear : g_parkWhole)++;
+    return true;
+}
+/* HardRPGNative.parked?(sprite): would its next update be left out (picture checks in probes)? */
+static VALUE nev_parked_p(VALUE, VALUE spr) {
+    return g_offscreenSkip && !NIL_P(g_spriteCharacterClass) &&
+                   parkedOffscreen(spr, FIX2INT(call0(g_graphics, S_GFX_width)), FIX2INT(call0(g_graphics, S_GFX_height)))
+               ? Qtrue : Qfalse;
+}
+/* HardRPGNative.park_stats: [sprites asked about, parked by their own reach, parked a whole screen
+ * away] since the last call (measuring probes). */
+static VALUE nev_park_stats(VALUE) {
+    VALUE a = rb_ary_new_from_args(3, UINT2NUM(g_parkChecks), UINT2NUM(g_parkNear), UINT2NUM(g_parkWhole));
+    g_parkChecks = g_parkNear = g_parkWhole = 0;
+    return a;
 }
 /* Unchanged character sprites (option steady_skip, set by vxace_map_speedups.rb HardRPGSteadySprites
  * when every method a Sprite_Character update runs is the default or a known script's). Such an
@@ -3871,6 +4158,60 @@ static VALUE ge_update_self_movement_yanfly(VALUE self, int, const VALUE *, bool
     if (RTEST(call0(sw, S_SW_stop_npc)))
         return Qnil;
     return rb_funcall(self, id_usm_sam, 0);
+}
+/* Yanfly's Event Chase Player:
+ *   alias game_event_update_self_movement_ecp update_self_movement
+ *   def update_self_movement
+ *     return if $imported["YEA-StopAllMovement"] && Switch.stop_npc_movement
+ *     update_chase_distance
+ *     update_flee_distance
+ *     if @stop_count > 0 && @chase_player; move_type_toward_player
+ *     elsif @stop_count > 0 && @flee_player; move_type_away_player
+ *     else game_event_update_self_movement_ecp end
+ *     update_alert_balloon
+ *   end
+ * Its three helpers return at once for an event that neither chases nor flees (@chase_range and
+ * @flee_range nil, no @alert_balloon); then only the alert counters move. While the helpers are the
+ * script's own text that is done here, and any other event runs them. */
+static ID iv_chase_range, iv_flee_range, iv_chase_player, iv_flee_player, iv_alert_timer, iv_alert_lock,
+    iv_alert_balloon, id_move_away, gv_imported;
+static VALUE g_stopAllKey = Qnil;
+static VALUE ge_update_self_movement_chase(VALUE self, int, const VALUE *, bool) {
+    if (!g_joinedUpdate)
+        return callOrig(self, S_H_GE_usm_chase, 0, nullptr); /* the script's own body */
+    VALUE klass = rb_class_of(self);
+    VALUE imported = rb_gvar_get(gv_imported);
+    VALUE stopAll = plainHash(imported) && builtinOk(S_HSH_aref, imported)
+                        ? rb_hash_aref(imported, g_stopAllKey)
+                        : rb_funcall(imported, id_aref, 1, g_stopAllKey);
+    if (RTEST(stopAll) &&
+        RTEST(call0(rb_const_get(g_slots[S_GE_update_self_movement].owner, id_Switch), S_SW_stop_npc)))
+        return Qnil;
+    if (!builtinOkK(S_GE_update_chase_distance, klass) || (!RTEST(IV(self, erased)) && !NIL_P(IV(self, chase_range))))
+        call0(self, S_GE_update_chase_distance);
+    if (!builtinOkK(S_GE_update_flee_distance, klass) || (!RTEST(IV(self, erased)) && !NIL_P(IV(self, flee_range))))
+        call0(self, S_GE_update_flee_distance);
+    if (nGt(IV(self, stop_count), INT2FIX(0)) && RTEST(IV(self, chase_player)))
+        call0(self, S_GE_move_type_toward_player);
+    else if (nGt(IV(self, stop_count), INT2FIX(0)) && RTEST(IV(self, flee_player)))
+        rb_funcall(self, id_move_away, 0);
+    else
+        call0(self, S_H_GE_usm_chase);
+    if (!builtinOkK(S_GE_update_alert_balloon, rb_class_of(self)))
+        return call0(self, S_GE_update_alert_balloon);
+    if (RTEST(IV(self, erased)))
+        return Qnil;
+    VALUE balloon = IV(self, alert_balloon);
+    if (!NIL_P(balloon) && balloon != INT2FIX(0))
+        return call0(self, S_GE_update_alert_balloon);
+    if (NIL_P(IV(self, alert_timer)))
+        SETIV(self, alert_timer, INT2FIX(0));
+    VALUE lock = IV(self, alert_lock);
+    if (NIL_P(lock))
+        SETIV(self, alert_lock, (lock = INT2FIX(0)));
+    if (nGe(lock, INT2FIX(0)))
+        SETIV(self, alert_lock, nSub(lock, INT2FIX(1)));
+    return Qnil;
 }
 /* Game_CharacterBase: alias real_move_speed_8direction real_move_speed
  *   def real_move_speed
@@ -5313,6 +5654,9 @@ static const NativeDef g_natives[] = {
     NDW(S_GE_update, "symbol", ge_update_symbol, S_H_GE_update_symbol, S_GE_update),
     NDW(S_GE_update_self_movement, "symbol", ge_update_self_movement_symbol, S_H_GE_usm_symbol,
         S_GE_update_self_movement),
+    /* Yanfly's Event Chase Player */
+    NDW(S_GE_update_self_movement, "chase", ge_update_self_movement_chase, S_H_GE_usm_chase,
+        S_GE_update_self_movement),
     /* CACAO */
     ND(S_GE_update_self_movement, "cacao", ge_update_self_movement_cacao, -1),
     ND(S_GE_self_movable, "cacao", ge_self_movable_cacao, -1),
@@ -5523,11 +5867,37 @@ static VALUE nev_known(VALUE, VALUE klass, VALUE name) {
     g_epoch++;
     return Qtrue;
 }
+extern bool g_tilemapScrollFast;
+extern uint64_t g_tmQuadRebuilds;
+extern uint64_t g_tmVboUploads;
+extern void spriteSetFastCullShader(bool enabled);
+extern uint64_t spriteGetCulledCount();
+extern void spriteResetCulledCount();
+extern uint64_t g_spriteDraws;
+extern uint64_t g_spriteToneFast;
+extern uint64_t g_spriteFullShader;
+extern bool g_batchedTilemapFast;
+extern uint64_t g_btmRebuilds;
+extern uint64_t g_btmVboUploads;
+extern uint64_t g_btmDraws;
+extern uint64_t g_btmMergedLayers;
+extern uint64_t g_essSpriteScrollSkips;
+extern bool g_bltUntaintedAlphaFast;
+extern uint64_t g_bltUntaintedAlphaHits;
+
 /* Timing tests only: HardRPGNative.set_option("viewport_same_skip", bool). */
 static VALUE nev_set_option(VALUE, VALUE name, VALUE val) {
     std::string n = StringValueCStr(name);
     if (n == "viewport_same_skip")
         g_viewportSameSkip = RTEST(val);
+    else if (n == "tilemap_scroll_fast")
+        g_tilemapScrollFast = RTEST(val);
+    else if (n == "sprite_fast_cull_shader")
+        spriteSetFastCullShader(RTEST(val));
+    else if (n == "batched_tilemap_fast")
+        g_batchedTilemapFast = RTEST(val);
+    else if (n == "blt_untainted_alpha_fast")
+        g_bltUntaintedAlphaFast = RTEST(val);
     else if (n == "offscreen_skip") {
         g_offscreenSkip = RTEST(val);
         if (g_offscreenSkip && NIL_P(g_spriteCharacterClass)) {
@@ -5535,6 +5905,10 @@ static VALUE nev_set_option(VALUE, VALUE name, VALUE val) {
             rb_gc_register_address(&g_spriteCharacterClass);
         }
     }
+    else if (n == "joined_update")
+        g_joinedUpdate = RTEST(val);
+    else if (n == "tight_park")
+        g_tightPark = RTEST(val);
     else if (n == "steady_skip") {
         g_steadySkip = RTEST(val) && !NIL_P(g_steadyCharClasses);
         g_steady.clear();
@@ -5703,7 +6077,146 @@ static void attrSlotFrom(int id, VALUE klass) {
 
 static VALUE initRuby(VALUE);
 
+/* weather_fall(sprites, bitmaps, pick, dx, dy, fade, ox, oy) {|sprite| new particle} -> pick
+ * One frame of falling weather particles (launcher/vxace_map_speedups.rb, HardRPGWeather): the
+ * same writes the script makes through some thirty method calls per particle. bitmaps is one Bitmap,
+ * or an array taken in turn from pick (an Integer) or at random (pick nil, the same draw as
+ * Kernel#rand). Particles that have faded below 64 go to the block in their place in the order, so
+ * the game's own code places them again and random numbers are drawn in the script's order. */
+static VALUE nev_weather_fall(VALUE, VALUE sprites, VALUE bitmaps, VALUE pick, VALUE vdx, VALUE vdy,
+                              VALUE vfade, VALUE vox, VALUE voy)
+{
+    Check_Type(sprites, T_ARRAY);
+    const int dx = NUM2INT(vdx), dy = NUM2INT(vdy), fade = NUM2INT(vfade), ox = NUM2INT(vox), oy = NUM2INT(voy);
+    static ID ivBitmap = 0;
+    if (!ivBitmap) ivBitmap = rb_intern("bitmap");
+    const bool many = RB_TYPE_P(bitmaps, T_ARRAY);
+    const long kinds = many ? RARRAY_LEN(bitmaps) : 1;
+    long next = NIL_P(pick) ? 0 : NUM2LONG(pick);
+    for (long i = 0; i < RARRAY_LEN(sprites); ++i) {
+        VALUE spr = rb_ary_entry(sprites, i), bmp = bitmaps;
+        if (many) {
+            if (next >= kinds) next = 0;
+            bmp = rb_ary_entry(bitmaps, NIL_P(pick) ? (long)rb_genrand_ulong_limited(kinds - 1) : next);
+            ++next;
+        }
+        Sprite *s = getPrivateDataCheck<Sprite>(spr, SpriteType);
+        if (!s) s = getPrivateData<Sprite>(spr); /* raises: disposed */
+        Bitmap *b = getPrivateDataCheck<Bitmap>(bmp, BitmapType);
+        bool faded = false;
+        Exception *exc = 0;
+        try {
+            if (rb_attr_get(spr, ivBitmap) != bmp) {
+                s->setBitmap(b);
+                rb_ivar_set(spr, ivBitmap, bmp);
+            }
+            if (dx) s->setX(s->getX() + dx);
+            s->setY(s->getY() + dy);
+            s->setOX(ox);
+            s->setOY(oy);
+            const int opacity = s->getOpacity() - fade;
+            s->setOpacity(opacity);
+            faded = opacity < 64;
+        } catch (const Exception &e) {
+            exc = new Exception(e);
+        } catch (const std::bad_alloc &) {
+            exc = new Exception(Exception::MKXPError, MKXPZ_NATIVE_OOM_MESSAGE);
+        }
+        if (exc) raiseRbExc(exc);
+        if (faded) rb_yield(spr);
+    }
+    return LONG2NUM(next);
+}
+
+/* RPG Maker VX: HardRPGVX.offscreen?(sprite). True when Sprite_Character#update would change nothing
+ * that can be seen: the sprite stands outside the screen, its event does too, and no graphic change,
+ * animation, balloon, jump or flash is pending. launcher/sprite_fastpath.rb has checked that the
+ * update and all it reads are the default texts, so the variables can be read directly here. */
+static VALUE g_vxEventClass = Qnil, g_vxSpriteClass = Qnil, g_vxSpriteBase = Qnil;
+static uint32_t g_vxChecked = 0, g_vxSkipped = 0;
+static inline long floorDiv8(long v) { return v >= 0 ? v / 8 : -((7 - v) / 8); }
+static bool vxOffscreen(VALUE spr) {
+    if (rb_class_of(spr) != g_vxSpriteClass)
+        return false;
+    VALUE c = LIV(spr, "@character");
+    if (RB_SPECIAL_CONST_P(c) || rb_class_of(c) != g_vxEventClass)
+        return false;
+    const VALUE zero = INT2FIX(0);
+    if (LIV(c, "@animation_id") != zero || LIV(c, "@balloon_id") != zero || LIV(c, "@jump_count") != zero ||
+        LIV(spr, "@balloon_duration") != zero || !NIL_P(LIV(spr, "@animation")))
+        return false;
+    /* sx = (real_x - display_x + 8007) / 8 - 1000 + 16; a looping map also wraps it, so that is left alone */
+    VALUE gm = gameMap();
+    VALUE map = RB_SPECIAL_CONST_P(gm) ? Qnil : LIV(gm, "@map");
+    if (RB_SPECIAL_CONST_P(map) || LIV(map, "@scroll_type") != zero)
+        return false;
+    VALUE rx = LIV(c, "@real_x"), ry = LIV(c, "@real_y"), dx = LIV(gm, "@display_x"), dy = LIV(gm, "@display_y");
+    if (!FIXNUM_P(rx) || !FIXNUM_P(ry) || !FIXNUM_P(dx) || !FIXNUM_P(dy))
+        return false;
+    const double x = floorDiv8(FIX2LONG(rx) - FIX2LONG(dx) + 8007) - 1000 + 16;
+    const double y = floorDiv8(FIX2LONG(ry) - FIX2LONG(dy) + 8007) - 1000 + 32;
+    ParkBox box;
+    if (!spriteParkBox(spr, shState->graphics().width(), shState->graphics().height(), box))
+        return false;
+    /* screen_y is 4 less for a character that is no object; the box keeps two tiles of distance */
+    Sprite *sp = getPrivateDataNoRaise<Sprite>(spr);
+    if (!box.out(x, y) || !box.out(x, y - 4) || !box.out(sp->getX(), sp->getY()) || sp->isFlashing())
+        return false;
+    /* The graphic it has is the one it should have: its size then holds for the new place too. */
+    if (LIV(spr, "@tile_id") != LIV(c, "@tile_id") || LIV(spr, "@character_index") != LIV(c, "@character_index"))
+        return false;
+    VALUE sn = LIV(spr, "@character_name"), cn = LIV(c, "@character_name");
+    if (!RB_TYPE_P(sn, T_STRING) || !RB_TYPE_P(cn, T_STRING) || rb_str_equal(sn, cn) != Qtrue)
+        return false;
+    /* Each update also empties @@animations; one that is empty already stays as it is. */
+    VALUE anims = rb_cvar_get(g_vxSpriteBase, LID("@@animations"));
+    return RB_TYPE_P(anims, T_ARRAY) && RARRAY_LEN(anims) == 0;
+}
+static VALUE vx_offscreen_p(VALUE, VALUE spr) {
+    g_vxChecked++;
+    if (!vxOffscreen(spr))
+        return Qfalse;
+    g_vxSkipped++;
+    return Qtrue;
+}
+/* HardRPGVX.setup(Game_Event, Sprite_Character, Sprite_Base) */
+static VALUE vx_setup(VALUE, VALUE event, VALUE sprite, VALUE base) {
+    g_vxEventClass = event;
+    g_vxSpriteClass = sprite;
+    g_vxSpriteBase = base;
+    return Qnil;
+}
+/* [updates asked about, updates left out] since the last call */
+static VALUE vx_stats(VALUE) {
+    VALUE a = rb_ary_new_from_args(2, UINT2NUM(g_vxChecked), UINT2NUM(g_vxSkipped));
+    g_vxChecked = g_vxSkipped = 0;
+    return a;
+}
+static void vxInit() {
+    g_vxEventClass = g_vxSpriteClass = g_vxSpriteBase = Qnil;
+    rb_gc_register_address(&g_vxEventClass);
+    rb_gc_register_address(&g_vxSpriteClass);
+    rb_gc_register_address(&g_vxSpriteBase);
+    gv_game_map = rb_intern("$game_map");
+    VALUE m = rb_define_module("HardRPGVX");
+    rb_define_singleton_method(m, "offscreen?", RUBY_METHOD_FUNC(vx_offscreen_p), 1);
+    rb_define_singleton_method(m, "setup", RUBY_METHOD_FUNC(vx_setup), 3);
+    rb_define_singleton_method(m, "stats", RUBY_METHOD_FUNC(vx_stats), 0);
+}
+
+static VALUE nev_render_stats(VALUE);
+static VALUE nev_reset_render_stats(VALUE);
+static bool g_nativeEventsVxAce = false;
+
 void nativeEventsInit(int rgssVersion) {
+    g_nativeEventsVxAce = (rgssVersion == 3);
+    g_module = rb_define_module("HardRPGNative");
+    rb_define_singleton_method(g_module, "set_option", RUBY_METHOD_FUNC(nev_set_option), 2);
+    rb_define_singleton_method(g_module, "render_stats", RUBY_METHOD_FUNC(nev_render_stats), 0);
+    rb_define_singleton_method(g_module, "reset_render_stats", RUBY_METHOD_FUNC(nev_reset_render_stats), 0);
+    rb_define_singleton_method(g_module, "norm_line", RUBY_METHOD_FUNC(nev_norm_line), 1);
+    if (rgssVersion == 2)
+        vxInit();
     if (rgssVersion != 3)
         return;
 
@@ -5916,6 +6429,11 @@ void nativeEventsInit(int rgssVersion) {
     id_YEA = rb_intern("YEA"); id_UTILITY = rb_intern("UTILITY");
     id_STOP_NPC = rb_intern("STOP_NPC_MOVEMENT_SWITCH"); id_Switch = rb_intern("Switch");
     id_usm_sam = rb_intern("game_event_update_self_movement_sam");
+    iv_chase_range = rb_intern("@chase_range"); iv_flee_range = rb_intern("@flee_range"); iv_chase_player = rb_intern("@chase_player");
+    iv_flee_player = rb_intern("@flee_player"); iv_alert_timer = rb_intern("@alert_timer"); iv_alert_lock = rb_intern("@alert_lock");
+    iv_alert_balloon = rb_intern("@alert_balloon"); gv_imported = rb_intern("$imported"); id_move_away = rb_intern("move_type_away_player");
+    g_stopAllKey = rb_obj_freeze(rb_str_new_cstr("YEA-StopAllMovement"));
+    rb_gc_register_mark_object(g_stopAllKey);
     slotDef(S_GS_anti_lag, "Game_System", "anti_lag");
     slotDef(S_GM_display_x, "Game_Map", "display_x");
     slotDef(S_GM_setup_autorun_common_event, "Game_Map", "setup_autorun_common_event");
@@ -6065,6 +6583,10 @@ void nativeEventsInit(int rgssVersion) {
     slotDef(S_H_GE_update_mog, "alias", "mog_anti_lag_update");
     slotDef(S_H_GC_update_symbol, "alias", "_symbol_opacity_update");
     slotDef(S_H_GE_usm_symbol, "alias", "_update_self_movement_with_symbol");
+    slotDef(S_H_GE_usm_chase, "alias", "game_event_update_self_movement_ecp");
+    slotDef(S_GE_update_chase_distance, "Game_Event", "update_chase_distance");
+    slotDef(S_GE_update_flee_distance, "Game_Event", "update_flee_distance");
+    slotDef(S_GE_update_alert_balloon, "Game_Event", "update_alert_balloon");
     slotDef(S_H_GCB_rms_8dir, "alias", "real_move_speed_8direction");
     slotDef(S_H_SC_update_mog, "alias", "mog_anti_lag_update");
     slotDef(S_ARY_aref, "Array", "[]");
@@ -6290,6 +6812,39 @@ static VALUE nev_lona_equips_install(VALUE, VALUE actor, VALUE baseItem, VALUE k
     rb_define_method(actor, "equips", RUBY_METHOD_FUNC(lona_equips), 0);
     return Qtrue;
 }
+static VALUE nev_render_stats(VALUE) {
+    VALUE h = rb_hash_new();
+    rb_hash_aset(h, ID2SYM(rb_intern("tm_rebuilds")), ULL2NUM(g_tmQuadRebuilds));
+    rb_hash_aset(h, ID2SYM(rb_intern("tm_vbo_uploads")), ULL2NUM(g_tmVboUploads));
+    rb_hash_aset(h, ID2SYM(rb_intern("sprite_draws")), ULL2NUM(g_spriteDraws));
+    rb_hash_aset(h, ID2SYM(rb_intern("sprite_culled")), ULL2NUM(spriteGetCulledCount()));
+    rb_hash_aset(h, ID2SYM(rb_intern("sprite_tone_fast")), ULL2NUM(g_spriteToneFast));
+    rb_hash_aset(h, ID2SYM(rb_intern("sprite_full_shader")), ULL2NUM(g_spriteFullShader));
+    rb_hash_aset(h, ID2SYM(rb_intern("btm_rebuilds")), ULL2NUM(g_btmRebuilds));
+    rb_hash_aset(h, ID2SYM(rb_intern("btm_vbo_uploads")), ULL2NUM(g_btmVboUploads));
+    rb_hash_aset(h, ID2SYM(rb_intern("btm_draws")), ULL2NUM(g_btmDraws));
+    rb_hash_aset(h, ID2SYM(rb_intern("btm_merged_layers")), ULL2NUM(g_btmMergedLayers));
+    rb_hash_aset(h, ID2SYM(rb_intern("ess_sprite_scroll_skips")), ULL2NUM(g_essSpriteScrollSkips));
+    rb_hash_aset(h, ID2SYM(rb_intern("blt_untainted_alpha_hits")), ULL2NUM(g_bltUntaintedAlphaHits));
+    return h;
+}
+
+static VALUE nev_reset_render_stats(VALUE) {
+    g_tmQuadRebuilds = 0;
+    g_tmVboUploads = 0;
+    g_spriteDraws = 0;
+    spriteResetCulledCount();
+    g_spriteToneFast = 0;
+    g_spriteFullShader = 0;
+    g_btmRebuilds = 0;
+    g_btmVboUploads = 0;
+    g_btmDraws = 0;
+    g_btmMergedLayers = 0;
+    g_essSpriteScrollSkips = 0;
+    g_bltUntaintedAlphaHits = 0;
+    return Qnil;
+}
+
 static VALUE nev_lona_equips_stats(VALUE) {
     VALUE h = rb_hash_new();
     rb_hash_aset(h, ID2SYM(rb_intern("calls")), ULONG2NUM(g_le_calls));
@@ -6302,6 +6857,7 @@ static VALUE initRuby(VALUE) {
     /* The module and `bump` exist before the change hooks are installed: the hooks call bump. */
     g_module = rb_define_module("HardRPGNative");
     rb_define_singleton_method(g_module, "bump", RUBY_METHOD_FUNC(nev_bump), 0);
+    rb_define_singleton_method(g_module, "weather_fall", RUBY_METHOD_FUNC(nev_weather_fall), 8);
     rb_eval_string(kHelpers);
     rb_define_singleton_method(g_module, "replace", RUBY_METHOD_FUNC(nev_replace), -1);
     rb_define_singleton_method(g_module, "attr", RUBY_METHOD_FUNC(nev_attr), 2);
@@ -6312,6 +6868,9 @@ static VALUE initRuby(VALUE) {
     rb_define_singleton_method(g_module, "set_option", RUBY_METHOD_FUNC(nev_set_option), 2);
     rb_define_singleton_method(g_module, "steady_setup", RUBY_METHOD_FUNC(nev_steady_setup), 2);
     rb_define_singleton_method(g_module, "steady_stats", RUBY_METHOD_FUNC(nev_steady_stats), 0);
+    rb_define_singleton_method(g_module, "park_addons", RUBY_METHOD_FUNC(nev_park_addons), 1);
+    rb_define_singleton_method(g_module, "parked?", RUBY_METHOD_FUNC(nev_parked_p), 1);
+    rb_define_singleton_method(g_module, "park_stats", RUBY_METHOD_FUNC(nev_park_stats), 0);
     rb_define_singleton_method(g_module, "event_index", RUBY_METHOD_FUNC(nev_event_index), 1);
     rb_define_singleton_method(g_module, "steady_sprites", RUBY_METHOD_FUNC(nev_steady_sprites), 0);
     rb_gc_register_address(&g_steadyCharClasses);
@@ -6326,7 +6885,6 @@ static VALUE initRuby(VALUE) {
     rb_define_singleton_method(g_module, "known", RUBY_METHOD_FUNC(nev_known), 2);
     rb_define_singleton_method(g_module, "epoch", RUBY_METHOD_FUNC(nev_epoch), 0);
     rb_define_singleton_method(g_module, "checks", RUBY_METHOD_FUNC(nev_checks), 0);
-    rb_define_singleton_method(g_module, "norm_line", RUBY_METHOD_FUNC(nev_norm_line), 1);
     rb_define_singleton_method(g_module, "cbench", RUBY_METHOD_FUNC(nev_cbench), 3);
     rb_gc_register_address(&g_le_baseItem);
     for (int k = 0; k < 4; ++k)
@@ -6341,6 +6899,8 @@ static VALUE initRuby(VALUE) {
     g_le_id_object = rb_intern("object");
     rb_define_singleton_method(g_module, "lona_equips_install", RUBY_METHOD_FUNC(nev_lona_equips_install), 4);
     rb_define_singleton_method(g_module, "lona_equips_stats", RUBY_METHOD_FUNC(nev_lona_equips_stats), 0);
+    rb_define_singleton_method(g_module, "render_stats", RUBY_METHOD_FUNC(nev_render_stats), 0);
+    rb_define_singleton_method(g_module, "reset_render_stats", RUBY_METHOD_FUNC(nev_reset_render_stats), 0);
 
     /* Engine methods the native code calls. */
     VALUE sprite = rb_path2class("Sprite");
@@ -6427,7 +6987,7 @@ static VALUE sectionHook(VALUE arg) {
 }
 
 void nativeEventsSectionLoaded(VALUE fname, VALUE source) {
-    if (NIL_P(g_module) || !rb_respond_to(g_module, rb_intern("section_loaded")))
+    if (!g_nativeEventsVxAce || NIL_P(g_module) || !rb_respond_to(g_module, rb_intern("section_loaded")))
         return;
     if (g_spriteBase == Qnil && rb_const_defined(rb_cObject, rb_intern("Sprite_Base")))
         g_spriteBase = rb_const_get(rb_cObject, rb_intern("Sprite_Base"));

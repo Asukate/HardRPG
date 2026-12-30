@@ -8,9 +8,9 @@ module HardRPGTapWalk
   TAP_RADIUS = 2
 
   class MapAdapter
-    attr_reader :raw, :units
-    def initialize(raw, units)
-      @raw, @units = raw, units
+    attr_reader :raw, :units, :essentials
+    def initialize(raw, units, essentials = false)
+      @raw, @units, @essentials = raw, units, essentials
     end
     def map_id; raw.map_id; end
     def width; raw.width; end
@@ -18,6 +18,18 @@ module HardRPGTapWalk
     def display_x; raw.display_x / units.to_f; end
     def display_y; raw.display_y / units.to_f; end
     def valid?(x,y); raw.valid?(x,y); end
+    def edge_passable?(x, y)
+      return false unless essentials && defined?($MapFactory) && $MapFactory
+      return false if raw.valid?(x, y)
+      return false unless x >= -1 && x <= width && y >= -1 && y <= height
+      $MapFactory.respond_to?(:isPassableFromEdge?) && $MapFactory.isPassableFromEdge?(x, y)
+    end
+    def clamp_target(tile)
+      return tile unless essentials && defined?($MapFactory) && $MapFactory
+      return tile if raw.valid?(tile[0], tile[1])
+      return tile unless $MapFactory.respond_to?(:getNewMap) && $MapFactory.getNewMap(tile[0], tile[1])
+      [[[-1, tile[0]].max, width].min, [[-1, tile[1]].max, height].min]
+    end
     def loop_horizontal?; raw.respond_to?(:loop_horizontal?) && raw.loop_horizontal?; end
     def loop_vertical?; raw.respond_to?(:loop_vertical?) && raw.loop_vertical?; end
     def round_x_with_direction(x,d)
@@ -45,7 +57,7 @@ module HardRPGTapWalk
     def y; raw.y; end
     def moving?; raw.moving?; end
     def movable?
-      engine.kind == :xp ? !engine.blocked?(raw) && !raw.moving? : raw.movable?
+      (engine.kind == :xp || engine.kind == :essentials) ? !engine.blocked?(raw) && !raw.moving? : raw.movable?
     end
     def passable?(x,y,d)
       if engine.kind == :vx
@@ -67,12 +79,16 @@ module HardRPGTapWalk
   class EngineAdapter
     attr_reader :kind
     def initialize(kind)
-      raise 'Unknown tap-to-walk engine' unless [:xp,:vx,:ace].include?(kind)
+      raise 'Unknown tap-to-walk engine' unless [:xp,:vx,:ace,:essentials].include?(kind)
       @kind = kind
     end
     def map_for(raw)
-      units = {:xp=>128,:vx=>256,:ace=>1}.fetch(kind)
-      @map = MapAdapter.new(raw,units) unless @map && @map.raw.equal?(raw)
+      units = if kind == :essentials
+                (defined?(Game_Map) && Game_Map.respond_to?(:realResX) ? Game_Map.realResX : 128)
+              else
+                {:xp=>128,:vx=>256,:ace=>1}.fetch(kind)
+              end
+      @map = MapAdapter.new(raw, units, kind == :essentials) unless @map && @map.raw.equal?(raw)
       @map
     end
     def player_for(raw)
@@ -83,6 +99,18 @@ module HardRPGTapWalk
       scene = kind == :ace ? SceneManager.scene : $scene
       return true unless scene.is_a?(Scene_Map)
       return true if player.move_route_forcing
+      if kind == :essentials
+        return true if player.respond_to?(:jumping?) && player.jumping?
+        return true if $game_system.map_interpreter.running? ||
+                       $game_temp.message_window_showing || $game_temp.player_transferring
+        return true if $game_temp.respond_to?(:menu_calling) && $game_temp.menu_calling
+        return true if defined?($PokemonTemp) && $PokemonTemp &&
+                       $PokemonTemp.respond_to?(:miniupdate) && $PokemonTemp.miniupdate
+        return true if defined?($PokemonGlobal) && $PokemonGlobal &&
+                       (($PokemonGlobal.respond_to?(:sliding) && $PokemonGlobal.sliding) ||
+                        ($PokemonGlobal.respond_to?(:fishing) && $PokemonGlobal.fishing))
+        return false
+      end
       if kind == :xp
         return $game_system.map_interpreter.running? ||
                $game_temp.message_window_showing || $game_temp.player_transferring
@@ -134,11 +162,12 @@ module HardRPGTapWalk
         end
         @expanded += 1
         @closed[here] = true
+        next unless @map.valid?(*here)
         DIRECTIONS.each do |direction|
           next unless @player.passable?(here[0], here[1], direction)
           there = [@map.round_x_with_direction(here[0], direction),
                    @map.round_y_with_direction(here[1], direction)]
-          next unless @map.valid?(*there)
+          next unless @map.valid?(*there) || (@map.respond_to?(:edge_passable?) && @map.edge_passable?(*there))
           next if @closed[there]
           next if @costs.has_key?(there) && @costs[there] <= cost + 1
           @costs[there] = cost + 1
@@ -208,9 +237,11 @@ module HardRPGTapWalk
     end
     def request(map, player, tile, radius = 0)
       cancel(:new_destination)
+      tile = map.clamp_target(tile) if map.respond_to?(:clamp_target)
+      edge_ok = map.respond_to?(:edge_passable?) && map.edge_passable?(tile[0], tile[1])
       dx = tile[0] < 0 ? -tile[0] : [tile[0] - map.width + 1, 0].max
       dy = tile[1] < 0 ? -tile[1] : [tile[1] - map.height + 1, 0].max
-      return @reason = :outside if dx * dx + dy * dy > radius * radius
+      return @reason = :outside if !edge_ok && dx * dx + dy * dy > radius * radius
       @target, @requested, @radius = tile, tile, radius
       @context = [map.object_id, map.map_id, player.object_id]
       @expected = [player.x, player.y]
@@ -239,7 +270,7 @@ module HardRPGTapWalk
     end
     def tick(map, player, options = {})
       now = options.fetch(:now) { Time.now.to_f }
-      gap = @last_tick && (now < @last_tick || now - @last_tick > 0.25)
+      gap = @last_tick && (now < @last_tick || now - @last_tick > 0.6)
       @last_tick = now
       if options[:physical] || options[:cancel] || options[:blocked] || gap
         cancel(options[:physical] ? :physical : gap ? :time_gap : :blocked)
@@ -342,26 +373,42 @@ module HardRPGTapWalk
     def driver
       @driver ||= Driver.new
     end
+    def tap_input
+      return Input.vita_tap_input if Input.respond_to?(:vita_tap_input)
+      [Input.trigger?(:MOUSELEFT), Input.trigger?(:MOUSERIGHT), Input.trigger?(:B),
+       Input.mouse_in_window?, Input.mouse_x, Input.mouse_y]
+    end
     def handle(player)
       return false unless enabled
       map = engine.map_for($game_map)
       blocked = engine.blocked?(player)
       physical = Input.dir4 != 0
-      cancel = Input.trigger?(:B) || Input.trigger?(:MOUSERIGHT)
-      if !physical && !cancel && !blocked && Input.trigger?(:MOUSELEFT) &&
-         Input.mouse_in_window?
-        driver.request_pixel(map, engine.player_for(player), Input.mouse_x, Input.mouse_y,
+      tap_trigger, right_trigger, b_trigger, in_window, mx, my = tap_input
+      cancel = b_trigger || right_trigger
+      if !physical && !cancel && !blocked && tap_trigger && in_window
+        driver.request_pixel(map, engine.player_for(player), mx, my,
                              Graphics.width, Graphics.height)
       end
       driver.tick(map, engine.player_for(player), :physical => physical, :cancel => cancel,
                   :blocked => blocked)
     end
+    def essentials_game?
+      Object.const_defined?(:PokemonMapFactory) && Object.const_defined?(:PokemonTemp) &&
+        defined?(Game_Player) && Game_Player.method_defined?(:pbHasDependentEvents?)
+    end
     def install!(kind = nil)
       unless defined?(Game_Player)
         raise 'Tap-to-walk requires game classes to be loaded first'
       end
-      kind ||= Game_Player.method_defined?(:normal_walk?) ? :ace :
-               Game_Player.method_defined?(:move_by_input) ? :vx : :xp
+      kind ||= if essentials_game?
+                 :essentials
+               elsif Game_Player.method_defined?(:normal_walk?)
+                 :ace
+               elsif Game_Player.method_defined?(:move_by_input)
+                 :vx
+               else
+                 :xp
+               end
       @engine = EngineAdapter.new(kind)
       required = [:passable?, :moving?, :move_route_forcing]
       required += kind == :ace ? [:move_by_input,:move_straight,:movable?,:transfer?,:normal_walk?] :
@@ -371,7 +418,7 @@ module HardRPGTapWalk
              required.all? { |name| Game_Player.method_defined?(name) }
         raise 'Tap-to-walk requires stock tile movement methods for the selected engine'
       end
-      input = kind == :xp ? LegacyPlayerInput : PlayerInput
+      input = (kind == :xp || kind == :essentials) ? LegacyPlayerInput : PlayerInput
       Game_Player.prepend(input) unless Game_Player.ancestors.include?(input)
       lifecycle = Scene_Map.method_defined?(:terminate) ? MapLifecycle : LegacyMapLifecycle
       Scene_Map.prepend(lifecycle) unless Scene_Map.ancestors.include?(lifecycle)
@@ -407,13 +454,14 @@ module HardRPGTapWalk
     end
   end
   module MapSprites
-    def initialize
+    def initialize(*args, &block)
       super
       @hardrpg_destination_marker = DestinationMarker.new(@viewport1)
     end
     def update
       super
-      if @hardrpg_destination_marker
+      if @hardrpg_destination_marker &&
+         (!instance_variable_defined?(:@map) || @map.nil? || @map.equal?($game_map))
         map = HardRPGTapWalk.engine ? HardRPGTapWalk.engine.map_for($game_map) : $game_map
         @hardrpg_destination_marker.update(map, HardRPGTapWalk.driver)
       end

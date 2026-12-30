@@ -87,6 +87,7 @@ int truncate(const char *path, off_t length) { (void)path; (void)length; errno =
 
 #ifdef __vita__
 extern "C" unsigned vitaFileWriteGeneration(void);
+extern "C" int vitaFolderWrittenSince(const char *dir, unsigned since);
 static unsigned fileWriteGeneration() { return vitaFileWriteGeneration(); }
 #else
 static unsigned fileWriteGeneration() { return 0; }
@@ -173,11 +174,16 @@ static PHYSFS_sint64 SDLRWIoRead(struct PHYSFS_Io *io, void *buf,
   auto *ctx = static_cast<SDLRWIoContext *>(io->opaque);
   if (len > SIZE_MAX || !ctx->prepare()) return -1;
   size_t count = SDL_RWread(ctx->ops, buf, 1, static_cast<size_t>(len));
-  /* SDL fread reports zero both for EOF and an invalid remounted handle.
-   * Retry only when the archive's known length says data remains. */
-  if (!count && len && ctx->position < ctx->length && ctx->reopen())
-    count = SDL_RWread(ctx->ops, buf, 1, static_cast<size_t>(len));
   ctx->position += count;
+  /* SDL fread reports fewer bytes both at EOF and when the handle became invalid
+   * (at once, or after what stdio still had in its buffer). Read the rest from a
+   * new handle only when the archive's known length says data remains. */
+  if (count < len && ctx->position < ctx->length && ctx->reopen()) {
+    const size_t rest = SDL_RWread(ctx->ops, static_cast<char *>(buf) + count, 1,
+                                   static_cast<size_t>(len) - count);
+    ctx->position += rest;
+    count += rest;
+  }
   return count;
 #else
   return SDL_RWread(getSDLRWops(io), buf, 1, len);
@@ -575,7 +581,7 @@ static bool listingStillCurrent(FileSystemPrivate &p, const std::string &dir) {
 #ifdef __vita__
   std::lock_guard<std::mutex> hold(p.listingLock);
   auto found = p.listingWrites.find(dir);
-  return found != p.listingWrites.end() && found->second == fileWriteGeneration();
+  return found != p.listingWrites.end() && !vitaFolderWrittenSince(dir.c_str(), found->second);
 #else
   (void)p; (void)dir;
   return false;
@@ -1009,8 +1015,44 @@ void FileSystem::openRead(OpenHandler &handler, const char *filename) {
     throw Exception(Exception::NoFileError, "%s", filename);
 }
 
+/* True when filename's folder listing (kept by openRead, taken again if
+ * anything was written since) has no entry of that name. On the Vita's card
+ * a missing name in a big folder costs ~100 ms per open (Pokemon Uranium's
+ * Graphics/Battlers, 1646 files), and Essentials looks up up to seven names
+ * per image: ~0.75 s per missing sprite variant in battle. Only ASCII names
+ * are answered here; others still ask the card. */
+static bool knownMissing(FileSystemPrivate &p, const std::string &path) {
+#ifdef __vita__
+  if (p.havePathCache)
+    return false;
+  const size_t slash = path.rfind('/');
+  if (slash == std::string::npos || slash + 1 >= path.size())
+    return false;
+  const char *name = path.c_str() + slash + 1;
+  for (const char *c = name; *c; ++c)
+    if ((unsigned char)*c >= 0x80)
+      return false;
+  const std::string dir = path.substr(0, slash);
+  auto listing = directoryListing(p, dir, false);
+  if (!listingStillCurrent(p, dir))
+    listing = directoryListing(p, dir, true);
+  if (listing->empty())
+    return false; /* not a listable folder: let PhysFS decide */
+  for (const std::string &entry : *listing)
+    if (strcasecmp(entry.c_str(), name) == 0)
+      return false;
+  return true;
+#else
+  (void)p; (void)path;
+  return false;
+#endif
+}
+
 void FileSystem::openReadRaw(SDL_RWops &ops, const char *filename,
                              bool freeOnClose) {
+
+  if (knownMissing(*p, normalize(filename, 0, 0)))
+    throw Exception(Exception::NoFileError, "%s", filename);
 
   PHYSFS_File *handle = PHYSFS_openRead(normalize(filename, 0, 0).c_str());
 

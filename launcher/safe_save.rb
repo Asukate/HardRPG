@@ -58,7 +58,7 @@ module HardRPGSafeSave
       hardrpg_save_flush
       @hardrpg_save_buffer = nil
       super
-      HardRPGSafeSave.promote(path, @hardrpg_save_target)
+      HardRPGSafeSave.promote(path, @hardrpg_save_target) if @hardrpg_save_target
     end
 
     # The game's write raised: keep the old file, drop the partial one.
@@ -81,6 +81,16 @@ module HardRPGSafeSave
       kept = names.map { |n| n.respond_to?(:to_path) ? n.to_path : n }.include?(@abandoned)
       @abandoned = nil
       kept
+    end
+
+    # A game's own temp save ("Game.rxdata.temp", Pokemon Essentials): it renames the file into
+    # place itself, so it is only written in chunks (Uranium: IO#write was 31% of a save).
+    BUFFER_ONLY = /\.r[xv]data2?\.(?:temp|tmp)\z/i
+
+    def buffer_only?(name, mode)
+      name = name.to_path if name.respond_to?(:to_path)
+      name.is_a?(String) && mode.is_a?(String) && mode.include?('w') && !mode.include?('+') &&
+        BUFFER_ONLY.match?(name)
     end
 
     # The file name to protect, or nil for every other open.
@@ -146,6 +156,16 @@ class << File
     mode = rest[0]
     mode = mode[:mode] if mode.is_a?(Hash)
     target = HardRPGSafeSave.target(name, mode)
+    if !target && HardRPGSafeSave.buffer_only?(name, mode)
+      file = hardrpg_safe_save_open(name, *rest)
+      file.extend(HardRPGSafeSave::Writer)
+      return file unless block
+      begin
+        return yield file
+      ensure
+        file.close unless file.closed?
+      end
+    end
     return hardrpg_safe_save_open(name, *rest, &block) unless target
     HardRPGSafeSave.abandoned = nil
     HardRPGSafeSave.recover(target)
@@ -173,3 +193,42 @@ class << File
 end
 
 HardRPGSafeSave.recover_folder
+
+# Some games delete their own Graphics and Data folders when a picture of theirs was changed
+# (LonaRPG, from map events). Shrunk, translated or modded copies would lose the whole game, so
+# those folders stay: the call does nothing and the game goes on. The module is put in front of
+# FileUtils before the game brings its own copy, whose methods then still come after these.
+module HardRPGKeepGameFolders
+  FOLDERS = %w[. graphics audio data fonts system movies scripts].freeze
+
+  def self.keep?(path)
+    text = (path.respond_to?(:to_path) ? path.to_path : path).to_s.b.tr("\\", '/')
+    base = Dir.pwd.b.tr("\\", '/').chomp('/')
+    text = text[base.size..-1] if !base.empty? && text.downcase.start_with?(base.downcase)
+    text = text.split('/').reject { |part| part.empty? || part == '.' }.join('/').downcase
+    FOLDERS.include?(text.empty? ? '.' : text)
+  rescue StandardError
+    false
+  end
+
+  def self.filter(list)
+    kept, rest = [list].flatten.partition { |path| keep?(path) }
+    unless kept.empty?
+      puts "Kept the game's own folder(s) the game wanted to delete: #{kept.join(', ')}"
+    end
+    rest
+  end
+
+  %i[rm_r rm_rf rmtree remove_dir remove_entry remove_entry_secure].each do |name|
+    define_method(name) do |list, *rest, **options|
+      left = HardRPGKeepGameFolders.filter(list)
+      return list if left.empty?
+      left = left[0] unless list.is_a?(Array)
+      options.empty? ? super(left, *rest) : super(left, *rest, **options)
+    end
+  end
+end
+
+module FileUtils
+  singleton_class.send(:prepend, HardRPGKeepGameFolders)
+end

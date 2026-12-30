@@ -107,7 +107,6 @@ long vitaReleaseGameImageCache()
 extern "C" uint32_t vitaPixelBlockBytes(void); /* SDL shim, lock-free */
 /* Pokemon Essentials games only (essentials-natives.cpp); other games keep Ruby's own pacing. */
 extern "C" volatile int vitaEssentialsMemory;
-static unsigned long long g_bitmapBytesPending = 0;
 #include <psp2/kernel/processmgr.h>
 /* Why the pressure check collected, and what it cost (stats line, probes). */
 static struct { unsigned low, deep, cpu, block, minor, parkSaved, deepWhy; double lowMs, deepMs, cpuMs, blockMs, minorMs; } g_pgc;
@@ -121,7 +120,17 @@ const char *vitaPressureGcStats()
   return line;
 }
 static double pgcMs(uint64_t t0) { return (sceKernelGetProcessTimeWide() - t0) / 1000.0; }
-void vitaNoteBitmapBytes(unsigned long long bytes) { g_bitmapBytesPending += bytes; }
+/* Net pixel bytes made minus released since the last report. Released bitmaps subtract, so a game
+ * that disposes what it makes does not walk Ruby's malloc counters up into major collections. */
+static long long g_bitmapBytesPending = 0;
+void vitaNoteBitmapBytes(unsigned long long bytes)
+{
+  __atomic_add_fetch(&g_bitmapBytesPending, (long long)bytes, __ATOMIC_RELAXED);
+}
+void vitaNoteBitmapFreed(unsigned long long bytes)
+{
+  __atomic_sub_fetch(&g_bitmapBytesPending, (long long)bytes, __ATOMIC_RELAXED);
+}
 static VALUE vitaReportBitmapBytesBody(VALUE bytes)
 {
   rb_gc_adjust_memory_usage((ssize_t)NUM2LL(bytes));
@@ -142,14 +151,14 @@ static VALUE vitaMinorCollect(VALUE)
 static bool vitaReportBitmapBytes()
 {
   if (!vitaEssentialsMemory) {
-    g_bitmapBytesPending = 0;
+    __atomic_store_n(&g_bitmapBytesPending, 0, __ATOMIC_RELAXED);
     return true;
   }
-  if (g_bitmapBytesPending < 256u * 1024) return true;
-  const unsigned long long bytes = g_bitmapBytesPending;
-  g_bitmapBytesPending = 0;
+  const long long pending = __atomic_load_n(&g_bitmapBytesPending, __ATOMIC_RELAXED);
+  if (pending < 256 * 1024 && pending > -256 * 1024) return true;
+  const long long bytes = __atomic_exchange_n(&g_bitmapBytesPending, 0, __ATOMIC_RELAXED);
   int state = 0;
-  rb_protect(vitaReportBitmapBytesBody, LL2NUM((long long)bytes), &state);
+  rb_protect(vitaReportBitmapBytesBody, LL2NUM(bytes), &state);
   if (state) rb_jump_tag(state);
   return true;
 }
@@ -159,6 +168,8 @@ static bool vitaReportBitmapBytes()
 #include <vitaGL.h>
 #include <psp2/kernel/processmgr.h>
 
+static bool g_pgcPace = true; /* rgss-off.txt: pgc-pace */
+void vitaSetPgcPace(bool on) { g_pgcPace = on; }
 static VALUE vitaPressureCollect(VALUE) { return rb_gc_start(); }
 static VALUE vitaPressureCollectDeep(VALUE)
 {
@@ -250,6 +261,9 @@ void vitaGpuPressureSafePoint(const char *phase)
       rb_protect(vitaPressureCollectDeep, Qnil, &state);
       g_pgc.deepWhy |= (skipped ? 1 : 0) | (poolFree < cacheFloor ? 2 : 0) | (blockPressure ? 4 : 0) | (heapPressure ? 8 : 0);
       ++g_pgc.deep; g_pgc.deepMs += pgcMs(t0);
+      GFX_LOCK;
+      Bitmap::drainFreedGpuStorage();
+      GFX_UNLOCK;
       Bitmap::suspendImageReuse(false);
       collecting = false;
       lastDeepUs = lastUs = sceKernelGetProcessTimeWide();
@@ -280,21 +294,38 @@ void vitaGpuPressureSafePoint(const char *phase)
     /* The kernel pixel blocks (VITA_BLOCK_BUDGET, 56 MB) filling up: past the budget new pixel
      * buffers go to the C heap and fragment it until Ruby cannot get a heap page (Uranium battle,
      * out-of-memory). Collect before that: minor first, a full one if that freed too little. */
+    /* Live pixels a collection cannot free (Uranium's outdoor maps keep 45-56 MB of tileset
+     * surfaces) must not make every Bitmap.new pay for one: a full collection there took ~700 ms
+     * and freed nothing, so NPC talk, menus and battles stalled about a second each. Collect again
+     * only once the blocks grew past what the last collection left. */
+    static const uint32_t MB = 1024u * 1024u;
+    static uint32_t afterMinor = 0; /* block bytes the last minor collection left */
     const uint32_t blockBytes = vitaPixelBlockBytes();
     const uint64_t nowUs = sceKernelGetProcessTimeWide();
-    if (vitaEssentialsMemory && blockBytes >= 44u * 1024 * 1024 && nowUs - lastMinorUs >= 250000) {
+    if (blockBytes < afterMinor) afterMinor = blockBytes; /* freed since: measure from here */
+    /* At the 56 MB budget the blocks cannot grow (new pixels spill into the C heap), so growth is
+     * not visible: fall back to a slow pace. */
+    const bool atBudget = blockBytes + 2 * MB >= 56 * MB;
+    const uint64_t minorGapUs = blockBytes >= afterMinor + 4 * MB ? 250000 : atBudget ? 2000000 : 0;
+    if (vitaEssentialsMemory && blockBytes >= 44 * MB && minorGapUs &&
+        nowUs - lastMinorUs >= minorGapUs) {
       static uint64_t lastFullUs = 0;
       collecting = true;
       int state = 0;
       uint64_t t0 = sceKernelGetProcessTimeWide();
       rb_protect(vitaMinorCollect, Qnil, &state);
       ++g_pgc.minor; g_pgc.minorMs += pgcMs(t0);
-      if (!state && vitaPixelBlockBytes() >= 40u * 1024 * 1024 && nowUs - lastFullUs >= 1000000) {
+      const uint32_t left = vitaPixelBlockBytes();
+      /* A full collection (~700 ms) only when the minor one freed nothing, at most every 30 s:
+       * pixels that stay live through a full collection are the map's own (a new map's tileset
+       * looks like growth too), and Essentials already collects fully on every map transfer. */
+      if (!state && left >= 40 * MB && left + MB >= blockBytes && nowUs - lastFullUs >= 30000000) {
         t0 = sceKernelGetProcessTimeWide();
         rb_protect(vitaPressureCollect, Qnil, &state);
         ++g_pgc.block; g_pgc.blockMs += pgcMs(t0);
         lastFullUs = sceKernelGetProcessTimeWide();
       }
+      afterMinor = vitaPixelBlockBytes();
       collecting = false;
       cpuAfterMinor = Bitmap::cpuPixelBytes();
       lastMinorUs = sceKernelGetProcessTimeWide();
@@ -340,7 +371,15 @@ void vitaGpuPressureSafePoint(const char *phase)
   if (freeBytes < lowWater) {
     /* Kept images for reuse go before any collection. */
     GFX_LOCK;
-    bool trimmed = Bitmap::trimReusedImages(lowWater + step);
+    bool trimmed = false;
+    if (g_pgcPace) {
+      Bitmap::drainFreedGpuStorage();
+      if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) > freeBytes)
+        trimmed = true;
+    }
+    if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < lowWater &&
+        Bitmap::trimReusedImages(lowWater + step))
+      trimmed = true;
     /* Then idle file images are parked: milliseconds, where a full
      * collection of a large game costs about a second. */
     if (vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) < lowWater &&
@@ -356,14 +395,21 @@ void vitaGpuPressureSafePoint(const char *phase)
       freeBytes = vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM);
     if (freeBytes >= lowWater) ++g_pgc.parkSaved;
   }
+  static uint64_t lowIntervalUs = 1500000;
   if (freeBytes > ceiling) ceiling = freeBytes;
-  if (freeBytes >= lowWater) return;
+  if (freeBytes >= lowWater) {
+    lowIntervalUs = 1500000;
+    return;
+  }
+  const uint64_t nowLowUs = sceKernelGetProcessTimeWide();
   bool collect = ceiling - freeBytes >= (ceiling / 2 < step ? ceiling / 2 : step) &&
-                 ceiling >= exhausted;
+                 ceiling >= exhausted &&
+                 (!g_pgcPace || freeBytes < exhausted || lastUs == 0 ||
+                  nowLowUs - lastUs >= lowIntervalUs);
   if (!collect && freeBytes < cacheFloor) {
     /* Heavy map loads allocate dozens of bitmaps before Graphics.update runs;
      * collect dropped bitmaps before VRAM/RAM pools approach exhaustion. */
-    collect = sceKernelGetProcessTimeWide() - lastUs >= 1500000;
+    collect = nowLowUs - lastUs >= lowIntervalUs;
   }
   if (!collect && freeBytes < exhausted) {
     /* Pools are spent and new storage is spilling into the C heap, where
@@ -372,14 +418,25 @@ void vitaGpuPressureSafePoint(const char *phase)
               sceKernelGetProcessTimeWide() - lastUs >= 2000000;
   }
   if (!collect) return;
+  const size_t beforeGc = freeBytes;
   collecting = true;
   int state = 0;
   const uint64_t t0 = sceKernelGetProcessTimeWide();
   rb_protect(vitaPressureCollect, Qnil, &state);
   ++g_pgc.low; g_pgc.lowMs += pgcMs(t0);
+  /* Finalizers pushed dead textures into TexPool and vitaGL's deferred purge
+   * ring. Drain both right away so vglMemFree() sees reclaimed storage on the
+   * same frame instead of firing repeated full collections and active-frame
+   * texture parking during a map load. */
+  GFX_LOCK;
+  Bitmap::drainFreedGpuStorage();
+  GFX_UNLOCK;
   collecting = false;
-  /* Released storage returns over the next few frames; measure from here. */
   ceiling = vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM);
+  if (ceiling >= beforeGc + (4u << 20))
+    lowIntervalUs = 1500000;
+  else if (ceiling < beforeGc + (2u << 20) && lowIntervalUs < 8000000)
+    lowIntervalUs *= 2;
   creations = 0;
   lastUs = sceKernelGetProcessTimeWide();
   if (state) rb_jump_tag(state);
@@ -391,6 +448,7 @@ void vitaGpuPressureSafePoint(const char *phase)
 #include <psp2/kernel/threadmgr.h>
 #include <stdio.h>
 
+void vitaSetPgcPace(bool) {}
 static VALUE vitaPressureCollect(VALUE) { return rb_gc_start(); }
 
 void vitaGpuPressureSafePoint(const char *phase)

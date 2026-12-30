@@ -60,6 +60,9 @@ python3 "$P/patch_vitagl_gc_wait.py" "$GL/source"
 python3 "$P/patch_vitagl_shared_hidden_depth.py" "$GL/source"
 python3 "$P/patch_vitagl_texture_ram_preference.py" "$GL/source"
 python3 "$P/patch_vitagl_pool_counter.py" "$GL/source"
+python3 "$P/patch_vitagl_keep_targets.py" "$GL/source"
+python3 "$P/patch_vitagl_temp_pool_reserve.py" "$GL/source"
+python3 "$P/patch_vitagl_spill_pool.py" "$GL/source"
 python3 "$P/patch_vitagl_no_shader_compiler.py" "$GL/source/gxm.c"
 cp "$M/runtime/third_party/vitashark/vitashark.h" "$VITASDK/arm-vita-eabi/include/vitashark.h"
 make -C "$GL" NO_DEBUG=1 NO_SPLASHSCREEN=1 -j"$JOBS"
@@ -132,12 +135,12 @@ vita-make-fself -c -na "$B/mvmz.velf" "$WS/runtime/mvmz.self"
 # 4. Files the runtime loads from app0:/, and its manifest.
 S="$M/runtime/src"
 ASSETS=(polyfills.js rpg_update_helpers.js mv_natives.js mv_logic_fast.js mv_plugin_rewrites.js
-        mv_window_release.js mv_image_adopt.js pixi_walk_fast.js cheats.js mvmz_osk.js crash_rescue_mvmz.js
+        mv_window_release.js mv_image_adopt.js pixi_walk_fast.js canvas_filters.js cheats.js mvmz_osk.js crash_rescue_mvmz.js
         mz/pixi-legacy-5.2.4.min.js mz/pixi-legacy-5.3.12.min.js mz/mz_adapter_early.js mz/mz_file_store.js
-        mz/mz_adapter_late.js mz/mz_canvas_screen.js mz/mz_canvas_tiles.js mz/mz_webaudio_stream.js
+        mz/mz_adapter_late.js mz/mz_canvas_tiles.js mz/mz_webaudio_stream.js
         mz/mz_pattern_release.js mz/mz_font_fallback.ttf
         shaders/present_v.gxp shaders/present_f.gxp shaders/present_sharp_f.gxp shaders/present_box_f.gxp shaders/canvas_v.gxp
-        shaders/solid_f.gxp shaders/texture_f.gxp shaders/sprite_f.gxp shaders/text_f.gxp shaders/gradient_f.gxp shaders/tint_f.gxp
+        shaders/solid_f.gxp shaders/texture_f.gxp shaders/sprite_f.gxp shaders/text_f.gxp shaders/gradient_f.gxp shaders/tint_f.gxp shaders/matrix_f.gxp
         shaders/efk_v.gxp shaders/efk_f.gxp
         pixi7_canvas.js hrpg_fault.suprx hrpg_fault_old.suprx)
 rm -rf "$WS/assets" && mkdir -p "$WS/assets/mz" "$WS/assets/shaders" "$WS/assets/licenses/mvmz"

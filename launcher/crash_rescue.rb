@@ -46,10 +46,26 @@
 # The engine sets $hardrpg_rescue_base (the file name without extension) and
 # $hardrpg_rescue_rgss before preload scripts run; without them this file
 # does nothing.
+# alias_method that skips methods a game prepended (module + super): aliasing a prepended method
+# and redefining it in the class makes the two call each other until the stack runs out.
+unless defined?(HardRPGAlias)
+  module HardRPGAlias
+    def self.own(klass, new_name, name)
+      prepended = klass.ancestors.take_while { |m| !m.equal?(klass) }
+      m = klass.instance_method(name)
+      m = m.super_method while m && prepended.include?(m.owner)
+      return klass.send(:alias_method, new_name, name) if m.nil? || m.owner.equal?(klass) && prepended.empty?
+      klass.send(:define_method, new_name, m)
+    end
+  end
+end
+
 module HardRPGRescue
   BASE = $hardrpg_rescue_base
   RGSS = $hardrpg_rescue_rgss.to_i
   FORMAT = 2
+  # Module#name itself: a game class may define its own self.name.
+  MODULE_NAME = ::Module.instance_method(:name)
   GAP_MIN = 10
   GAP_MAX = 120
   REUSE_MAX = 6
@@ -656,7 +672,7 @@ module HardRPGRescue
       return 'resume pending' if @pending
       return 'no map' unless $game_map && map_id > 0
       scene = RGSS == 3 ? (SceneManager.scene rescue nil) : $scene
-      name = scene.class.name.to_s
+      name = MODULE_NAME.bind_call(scene.class).to_s
       return "scene #{name}" if scene.nil? || name =~ QUICK_EXIT_KEEP
       nil
     rescue StandardError => e
@@ -895,6 +911,15 @@ module HardRPGRescue
       return true if @installed
       return false unless defined?(Scene_Map) && defined?(Spriteset_Map) && defined?(Game_Player)
       @installed = true
+      # The copy is made with the game's own write_save_data. Games that save another way
+      # (Pokemon Essentials has no Scene_Save) would only fail each copy and pay the hooks.
+      save_class = RGSS == 1 ? (defined?(Scene_Save) && Scene_Save) : (defined?(Scene_File) && Scene_File)
+      unless save_class && (save_class.method_defined?(:write_save_data) ||
+                            save_class.private_method_defined?(:write_save_data))
+        @failures = 3
+        log("off: no #{RGSS == 1 ? 'Scene_Save' : 'Scene_File'}#write_save_data")
+        return false
+      end
       watch_self_switches
       Static.hook
       # A transfer marks itself; the next map sprites are built while the
@@ -919,7 +944,7 @@ module HardRPGRescue
         end
       end
       Spriteset_Map.class_eval do
-        alias_method :hardrpg_rescue_initialize, :initialize
+        HardRPGAlias.own(self, :hardrpg_rescue_initialize, :initialize)
         def initialize(*args)
           if HardRPGRescue.transferring && ($scene.is_a?(Scene_Map) rescue false)
             HardRPGRescue.transferring = false
@@ -982,7 +1007,7 @@ module HardRPGRescue
           # still has to be loaded first.
           log("#{$scene.class} replaced the resume; resume put back")
           $scene = @resume_scene
-        elsif $scene && !$scene.equal?(@resume_scene) && $scene.class.name.to_s =~ STARTUP_SCENE
+        elsif $scene && !$scene.equal?(@resume_scene) && MODULE_NAME.bind_call($scene.class).to_s =~ STARTUP_SCENE
           log("#{$scene.class} replaced the resumed map; map put back")
           $scene = @resume_scene
         end

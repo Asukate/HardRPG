@@ -1,14 +1,34 @@
-# Vita Time#strftime guard (preload). Measured failure: the Vita Ruby fork's
-# Time value formatting reads garbage native args -- Time#strftime raises
-# `TypeError: wrong argument type <garbage> (expected String)` and sometimes
-# segfaults outright (4 decoded psp2core dumps, all in Scene_File timestamp
-# draw). Time#year/month/day/... and Time#inspect are broken the same way,
-# so no pure-Ruby reimplementation is possible: this override never touches
-# native formatting and returns an honest placeholder instead.
-# Affects display-only timestamps (XP save-file list). Playtime etc. use
-# frame counts, not Time, and are unaffected.
+# Dates with a net under them (preload). Time#strftime once failed on the Vita
+# ("wrong argument type" from garbage arguments, sometimes a crash), so every
+# date was a row of dashes. With the Ruby of 0.8 all parts of a time and 27
+# formats, one of them 2000 times, came out right on a real Vita (2026-12-28),
+# and games get real dates again. Should formatting raise, the dashes come back.
 class Time
-  def strftime(_fmt)
-    "----/--/-- --:--"
+  unless method_defined?(:hardrpg_strftime)
+    alias_method :hardrpg_strftime, :strftime
+    def strftime(fmt)
+      hardrpg_strftime(fmt)
+    rescue TypeError
+      raise unless fmt.is_a?(String)
+      hardrpg_date_dashes(fmt)
+    end
   end
+
+  # In the shape the game asked for: a date in a file name must not bring "/" or ":" (LonaRPG).
+  def hardrpg_date_dashes(fmt)
+    fmt.to_s.gsub(/%[-0^#_:]*\d*([A-Za-z%])/) do
+      case $1
+      when '%' then '%'
+      when 'Y' then '----'
+      when 'F' then '----------'
+      when 'T', 'X' then '--:--:--'
+      when 'R' then '--:--'
+      when 'D', 'x' then '--/--/--'
+      when 'c' then '----/--/-- --:--'
+      when 'L', 'j' then '---'
+      else '--'
+      end
+    end
+  end
+  private :hardrpg_date_dashes
 end

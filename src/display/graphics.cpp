@@ -62,6 +62,7 @@ extern "C" void *vglGetTexDataPointerByID(unsigned int texture);
 extern "C" void *vglGetFramebufferColorData(unsigned int fbo);
 extern "C" void glFinish(void);
 extern "C" void vitaBootPackTick(void);
+extern "C" void vitaHangTick(void);
 extern "C" SceGxmContext *gxm_context;
 /* Minimal vitaGL texture-struct prefix (matches the pa build: no
  * TEXTURES_SPEEDHACK / HAVE_TEX_CACHE / HAVE_UNPURE_TEXTURES defines —
@@ -145,6 +146,7 @@ static inline void vitaBootMarkFirstGamePresent()
 	done = true;
 	vitaDiagLog("BOOTPERF", "first_game_present");
 	vitaStartupTimerMark("first_game_present");
+	vitaStartupTimerReport();
 }
 #else
 static inline void vitaBootMarkFirstGamePresent() {}
@@ -1369,6 +1371,9 @@ struct FPSLimiter {
     
     bool disabled;
     
+    /* What the last delay() waited, in microseconds */
+    uint32_t waitedUs = 0;
+    
     /* Data for frame timing adjustment */
     struct {
         /* Last tick count */
@@ -1392,8 +1397,21 @@ struct FPSLimiter {
     }
     
     void setDesiredFPS(uint16_t value) { tpf = tickFreq / value; }
+
+    uint32_t remainingUs() const {
+        if (disabled || adj.resetFlag)
+            return 0;
+        const int64_t tickDelta = static_cast<int64_t>(SDL_GetPerformanceCounter() - lastTickCount);
+        int64_t toDelay = tpf - tickDelta - adj.idealDiff;
+        if (toDelay <= 0)
+            return 0;
+        if (toDelay > tpf)
+            toDelay = tpf;
+        return static_cast<uint32_t>(toDelay * 1000000 / static_cast<int64_t>(tickFreq));
+    }
     
     void delay() {
+        waitedUs = 0;
         if (disabled)
             return;
         
@@ -1407,6 +1425,7 @@ struct FPSLimiter {
         if (toDelay < 0)
             toDelay = 0;
         
+        waitedUs = static_cast<uint32_t>(toDelay * 1000000 / static_cast<int64_t>(tickFreq));
         delayTicks(toDelay);
         
         uint64_t now = lastTickCount = SDL_GetPerformanceCounter();
@@ -1463,6 +1482,9 @@ private:
 };
 
 struct GraphicsPrivate {
+    uint32_t recentPreDelayUs[4] = {};
+    uint32_t preDelaySamples = 0;
+    uint64_t updateStartTicks = 0;
 #if defined(__vita__) && defined(MKXPZ_PROTO_LAUNCHER)
     void (*rescuePreviewCallback)(hardrpg::Image) = nullptr;
 
@@ -2067,6 +2089,12 @@ struct GraphicsPrivate {
         s42iMark("FPS_DELAY_BEGIN");
 #endif
         double ffWork = nowUs() - ffFrameEnd;
+        if (updateStartTicks) {
+            const uint64_t elapsed = SDL_GetPerformanceCounter() - updateStartTicks;
+            recentPreDelayUs[preDelaySamples++ & 3] =
+                static_cast<uint32_t>(elapsed * 1000000 / fpsLimiter.tickFreq);
+            updateStartTicks = 0;
+        }
         { FrameProfile::Scope pacing(FrameProfile::Pacing); fpsLimiter.delay(); }
         const double ffWaitEnd = nowUs();
 #ifdef MKXPZ_VITA_DIAGNOSTICS
@@ -2769,7 +2797,11 @@ struct GraphicsPrivate {
         while (!glLockOwner.compare_exchange_weak(expected, me, std::memory_order_acquire,
                                                   std::memory_order_relaxed)) {
             expected = nullptr;
-            SDL_Delay(0);
+            /* Not SDL_Delay(0): on the Vita that returns at once when the owner
+             * has the same priority on the same core, so a Ruby thread freeing
+             * a Bitmap spun here forever while the game's thread never ran to
+             * give the lock back (Pokemon Reborn froze for good). */
+            SDL_Delay(1);
         }
         glLockDepth = 1;
     }
@@ -2844,10 +2876,12 @@ double Graphics::lastUpdate() {
 void Graphics::update(bool checkForShutdown) {
     FrameProfile::Scope profile(FrameProfile::GraphicsOther);
 #ifdef __vita__
+    vitaHangTick();
     vitaBootPackTick();
 #endif
     /* Session 27: heavy per-frame logging removed (only gated S27 tail
      * markers remain in swapGLBuffer, frames 35-50). */
+    p->fpsLimiter.waitedUs = 0; /* a frozen or undrawn frame says nothing about spare time */
     p->threadData->rqWindowAdjust.wait();
     p->last_update = shState->runTime();
     if (p->threadData->rqFrameReset) {
@@ -2868,6 +2902,7 @@ void Graphics::update(bool checkForShutdown) {
         p->checkShutDownReset();
     
     p->checkSyncLock();
+    p->updateStartTicks = SDL_GetPerformanceCounter();
     p->updateFastForward();
 #if defined(__vita__) && defined(MKXPZ_PROTO_LAUNCHER)
     if (!p->frozen && p->playingGame())
@@ -3091,6 +3126,19 @@ void Graphics::setFrameRate(int value) {
     
     p->fpsLimiter.setDesiredFPS(p->fastForward.rate(p->frameRate));
     //shState->input().recalcRepeat((unsigned int)p->frameRate);
+}
+
+uint32_t Graphics::lastWaitUs() const { return p->fpsLimiter.waitedUs; }
+
+uint32_t Graphics::spareBeforeUpdateUs() const {
+    if (p->frozen || p->fpsLimiter.disabled || p->fastForward.active || p->preDelaySamples < 4)
+        return 0;
+    const uint32_t rem = p->fpsLimiter.remainingUs();
+    const uint32_t render = std::max(
+        std::max(p->recentPreDelayUs[0], p->recentPreDelayUs[1]),
+        std::max(p->recentPreDelayUs[2], p->recentPreDelayUs[3]));
+    const uint32_t reserve = render + 2000;
+    return rem > reserve ? rem - reserve : 0;
 }
 
 double Graphics::averageFrameRate() {

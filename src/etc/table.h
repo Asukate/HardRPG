@@ -62,6 +62,10 @@ public:
 		return data[xs*ys*z + xs*y + x];
 	}
 
+	inline uint32_t revision() const { return rev; }
+	inline const int16_t *rawData() const { return data.empty() ? 0 : &data[0]; }
+	inline size_t rawSize() const { return data.size(); }
+
 #ifdef __vita__
 	/* RGSS Table mutation and its tilemap observers run on the script/render
 	 * thread. Avoid allocating one scarce Vita kernel semaphore per transient
@@ -73,6 +77,7 @@ public:
 
 private:
 	int xs, ys, zs;
+	uint32_t rev;
 	std::vector<int16_t> data;
 };
 

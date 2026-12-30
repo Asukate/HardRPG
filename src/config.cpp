@@ -23,6 +23,13 @@
 
 #include "util/iniconfig.h"
 #ifdef __vita__
+#include "vita_deep_paths.h"
+#include "vita_packed_files.h"
+#include "mkxp_player.h"
+#include <dirent.h>
+#include <zlib.h>
+#endif
+#ifdef __vita__
 #include "filesystem/vita-content.h"
 #ifdef MKXPZ_PROTO_LAUNCHER
 #include "vita_proto_launcher.h"
@@ -133,6 +140,54 @@ json::value readConfFile(const char *path) {
 
 #define CONF_FILE "mkxp.json"
 
+#ifdef __vita__
+/* The player the game came with, remembered while its file stays the same. */
+static int programPlayer(const std::string &exe) {
+    struct stat st;
+    if (stat(exe.c_str(), &st) != 0)
+        return MkxpPlayer::None;
+    char note[96], want[64], have[80] = {0};
+    snprintf(note, sizeof(note), "ux0:/data/hardrpg/cache/player-v1/%08lx.txt",
+             (unsigned long)crc32(0, reinterpret_cast<const Bytef *>(exe.data()), exe.size()));
+    snprintf(want, sizeof(want), "%lld %lld ", (long long)st.st_size, (long long)st.st_mtime);
+    if (FILE *f = fopen(note, "rb")) {
+        const size_t n = fread(have, 1, sizeof(have) - 1, f);
+        fclose(f);
+        const size_t w = strlen(want);
+        if (n == w + 1 && !memcmp(have, want, w) && have[w] >= '0' && have[w] <= '2')
+            return have[w] - '0';
+    }
+    const int kind = MkxpPlayer::detect(exe.c_str());
+    mkdir("ux0:/data/hardrpg/cache", 0777);
+    mkdir("ux0:/data/hardrpg/cache/player-v1", 0777);
+    if (FILE *f = fopen(note, "wb")) {
+        fprintf(f, "%s%d", want, kind);
+        fclose(f);
+    }
+    return kind;
+}
+
+static int gameMkxpPlayer(const std::string &folder, const std::string &execName) {
+    int kind = programPlayer(folder + "/" + execName + ".exe");
+    /* Pokemon Xenoverse starts its mkxp-z from a wrapped Game.exe; Rejuvenation names it itself. */
+    if (kind == MkxpPlayer::None && mkxp_fs::fileExists((folder + "/" CONF_FILE).c_str())) {
+        std::vector<std::string> names;
+        if (DIR *d = opendir(folder.c_str())) {
+            while (dirent *e = readdir(d)) {
+                const std::string n = e->d_name;
+                if (n.size() > 4 && !strcasecmp(n.c_str() + n.size() - 4, ".exe"))
+                    names.push_back(n);
+            }
+            closedir(d);
+        }
+        std::sort(names.begin(), names.end());
+        for (size_t i = 0; i < names.size() && kind == MkxpPlayer::None; ++i)
+            kind = programPlayer(folder + "/" + names[i]);
+    }
+    return kind;
+}
+#endif
+
 Config::Config() {}
 
 void Config::read(int argc, char *argv[]) {
@@ -146,6 +201,7 @@ void Config::read(int argc, char *argv[]) {
         {"crashRescue", true},
         {"powerSaving", false},
         {"powerLog", false},
+        {"rubyJit", true},
         {"audioBoost", 100},
         {"textureDepth", 16},
         {"winResizable", true},
@@ -229,6 +285,7 @@ void Config::read(int argc, char *argv[]) {
         {"fontKerning", true},
         {"fontHinting", 3}, // TTF_HINTING_NONE
         {"fontHeightReporting", 0},
+        {"fontPlayer", -1}, // -1: look at the game's own Game.exe (see mkxp_player.h)
         {"fontOutlineCrop", true},
         {"rubyLoadpath", json::array({})},
         {"JITEnable", false},
@@ -309,6 +366,11 @@ try { exp } catch (...) {}
 #endif
 
     // Take a break real quick and witch to set game folder and read the game's ini
+#ifdef __vita__
+    // A game with folders too deep for the Vita runs from a short path (vita_deep_paths.c).
+    if (!gameFolder.empty())
+        vitaDeepPathsPrepare(gameFolder.c_str());
+#endif
     if (!gameFolder.empty() && !mkxp_fs::setCurrentDirectory(gameFolder.c_str())) {
 #ifdef __vita__
         // Vita: game folders come from user copies of official downloads whose
@@ -325,6 +387,15 @@ try { exp } catch (...) {}
         throw Exception(Exception::MKXPError, "Unable to switch into gameFolder %s", gameFolder.c_str());
 #endif
     }
+#ifdef __vita__
+    // A game made by the game packer: its files are answered out of hardrpg.pak from here on.
+    if (const char *problem = vitaPackedStart(gameFolder.c_str()); *problem)
+        throw Exception(Exception::MKXPError,
+                        strstr(problem, "switched off")
+                            ? "This is a packed game, and packed games are switched off."
+                            : "This packed game was not copied completely, or is damaged (%s). Copy it to the Vita again.",
+                        problem);
+#endif
     
     readGameINI();
     
@@ -407,6 +478,7 @@ try { exp } catch (...) {}
     SET_OPT(crashRescue, boolean);
     SET_OPT(powerSaving, boolean);
     SET_OPT(powerLog, boolean);
+    SET_OPT(rubyJit, boolean);
     SET_OPT(audioBoost, integer);
     if (audioBoost < 100 || audioBoost > 400)
         audioBoost = 100;
@@ -548,6 +620,32 @@ try { exp } catch (...) {}
     SET_OPT(fontKerning, boolean);
     SET_OPT(fontHinting, integer);
     SET_OPT(fontHeightReporting, integer);
+    SET_OPT(fontPlayer, integer);
+#ifdef __vita__
+    if (fontPlayer < 0) {
+        const bool game = !gameFolder.empty() && gameFolder != "app0:/stub" && customScript.empty();
+        fontPlayer = game ? gameMkxpPlayer(gameFolder, execName) : 0;
+        if (fontPlayer == MkxpPlayer::Old) {
+            fontHeightReporting = 1; /* it reports the height as measured */
+        } else if (fontPlayer == MkxpPlayer::New) {
+            /* The text settings the game chose for that player. */
+            json::value own = readConfFile((gameFolder + "/" CONF_FILE).c_str());
+            auto &o = own.as_object();
+            for (auto &it : o) {
+                if (it.first == "fontHeightReporting" && it.second.is_number())
+                    fontHeightReporting = it.second.as_integer();
+                else if (it.first == "fontHinting" && it.second.is_number())
+                    fontHinting = it.second.as_integer();
+                else if (it.first == "fontKerning" && it.second.is_boolean())
+                    fontKerning = it.second.as_boolean();
+                else if (it.first == "fontScale" && it.second.is_number())
+                    fontScale = it.second.as_number();
+            }
+        }
+    }
+#else
+    fontPlayer = std::max(fontPlayer, 0);
+#endif
     SET_OPT(fontOutlineCrop, boolean);
     fillStringVec(opts["rubyLoadpath"], rubyLoadpaths);
     

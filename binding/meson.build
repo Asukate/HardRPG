@@ -37,6 +37,7 @@ binding_source = [files(
     'native-events.cpp',
     'sprite-scripts.cpp',
     'essentials-natives.cpp',
+    'vm-fastpaths.cpp',
     'json-natives.cpp',
     'fs-natives.cpp',
     'hardrpg-prof.cpp'

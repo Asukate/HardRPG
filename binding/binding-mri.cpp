@@ -20,6 +20,7 @@
  */
 
 #ifdef __vita__
+#include <atomic>
 #include "asset_prefetch.h"
 #include "display/bitmap.h"
 #endif
@@ -59,10 +60,12 @@
 #endif
 #include "native_launcher/image.h"
 #include "util/win32-text.h"
+#include "script-split.h"
 #include <memory>
 #endif
 
 #include <vector>
+#include "script-text.h"
 #include "util/rapidcsv.h"
 
 extern "C" {
@@ -84,14 +87,21 @@ extern "C" {
 
 #include <assert.h>
 #include <cstring>
+#include <fstream>
+#include <set>
 #include <string>
 #include <map>
+#include <unordered_map>
 #include <zlib.h>
 #ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
+extern "C" int vitaKernelMakeRoom(void);
 #include <cstdio>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include "packed-hash.h"
 
 #include <SDL_cpuinfo.h>
 #include <SDL_filesystem.h>
@@ -220,6 +230,11 @@ void CUSLBindingInit();
 void httpBindingInit();
 void nativeEventsInit(int rgssVersion);
 void essentialsNativesInit(int rgssVersion);
+extern bool g_tilemapScrollFast;
+extern void spriteSetFastCullShader(bool enabled);
+extern bool g_batchedTilemapFast;
+extern bool g_bltUntaintedAlphaFast;
+void vmFastpathsInit();
 extern "C" void jsonNativesInit();
 extern "C" void fsNativesInit();
 void hardrpgProfInit();
@@ -406,6 +421,7 @@ static void mriBindingInit() {
     else
         assert(!"unreachable");
 
+    vmFastpathsInit();
     nativeEventsInit(rgssVer);
     essentialsNativesInit(rgssVer);
     jsonNativesInit();
@@ -446,6 +462,11 @@ static void mriBindingInit() {
         "  private\n"
         "  def _steam_achievement_unlock(name)\n"
         "    System.unlock_achievement(name.to_s) if System.respond_to?(:unlock_achievement)\n"
+        "  end\n"
+        /* Impostor Factory names the font for missing families on every
+         * change of language (issue 76). */
+        "  def _mkxp_set_default_font_family(family)\n"
+        "    System.default_font_family = family.to_s\n"
         "  end\n"
         "end\n");
 #endif
@@ -1258,11 +1279,9 @@ struct Entry
 {
     uint32_t length, crc, adler;
     std::string binary;
+    bool used = false; /* since the engine started; not in the file */
 };
 
-static std::map<std::string, Entry> entries;
-static std::string path, game;
-static bool dirty = false, loaded = false;
 static const char Magic[8] = {'H','R','G','I','S','Q','1','\n'};
 
 static void source(VALUE string, uint32_t &length, uint32_t &crc, uint32_t &adler)
@@ -1276,10 +1295,73 @@ static void source(VALUE string, uint32_t &length, uint32_t &crc, uint32_t &adle
 static std::string rubyBuild()
 {
     VALUE description = rb_const_get(rb_cObject, rb_intern("RUBY_DESCRIPTION"));
-    return std::string(RSTRING_PTR(description), RSTRING_LEN(description));
+    /* Our Ruby patch may change the compiled form without changing the description. */
+    return std::string(RSTRING_PTR(description), RSTRING_LEN(description)) + " " MKXPZ_RUBY_PATCH_ID;
 }
 
-static void load(const std::string &gameScripts)
+static VALUE iseqClassCached()
+{
+    static VALUE cls = Qnil;
+    if (NIL_P(cls))
+        cls = rb_path2class("RubyVM::InstructionSequence");
+    return cls;
+}
+
+static VALUE loadBinary(VALUE binary)
+{
+    static ID idLoad = 0;
+    if (!idLoad)
+        idLoad = rb_intern("load_from_binary");
+    return rb_funcall(iseqClassCached(), idLoad, 1, binary);
+}
+
+static VALUE compile(VALUE args)
+{
+    static ID idCompile = 0;
+    if (!idCompile)
+        idCompile = rb_intern("compile");
+    return rb_funcall(iseqClassCached(), idCompile, 2, rb_ary_entry(args, 0), rb_ary_entry(args, 1));
+}
+
+static VALUE toBinary(VALUE iseq)
+{
+    static ID idToBin = 0;
+    if (!idToBin)
+        idToBin = rb_intern("to_binary");
+    return rb_funcall(iseq, idToBin, 0);
+}
+
+static VALUE evaluate(VALUE iseq)
+{
+    static ID idEval = 0;
+    if (!idEval)
+        idEval = rb_intern("eval");
+    return rb_funcall(iseq, idEval, 0);
+}
+
+/* One cache file. */
+struct Store
+{
+std::unordered_map<std::string, Entry> entries;
+std::string path, game;
+bool dirty = false, loaded = false;
+uint64_t hashTicks = 0, loadBinTicks = 0, compileTicks = 0, evalTicks = 0;
+unsigned hitCount = 0, missCount = 0;
+/* Script files of a game's own loader: many may share a name (Pokemon Desolation has dozens of
+ * "" and "------" sections), so the text is part of the key, and scripts the game no longer has are
+ * dropped when the file is written again. */
+bool byText = false;
+
+std::string key(const std::string &name, uint32_t length, uint32_t crc) const
+{
+    if (!byText)
+        return name;
+    char text[24];
+    snprintf(text, sizeof(text), "|%lx|%08lx", (unsigned long)length, (unsigned long)crc);
+    return name + text;
+}
+
+void load(const std::string &gameScripts)
 {
     if (loaded)
         return;
@@ -1292,89 +1374,108 @@ static void load(const std::string &gameScripts)
     FILE *f = fopen(path.c_str(), "rb");
     if (!f)
         return;
-    std::string bytes;
+    /* Vita newlib defaults to a 1 KB stdio buffer; buffer reads in 64 KB chunks
+     * so loading a multi-MB script cache does ~150 syscalls instead of ~10,000. */
+    std::vector<char> ioBuf(65536);
+    setvbuf(f, ioBuf.data(), _IOFBF, ioBuf.size());
+    /* Read straight into the entries: a copy of the whole file next to them
+     * is memory a game with a big database does not have (issue 134). */
     fseek(f, 0, SEEK_END);
-    long size = ftell(f);
+    const long size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (size > 16 && size < 64 * 1024 * 1024) {
-        bytes.resize(size);
-        if (fread(&bytes[0], 1, size, f) != static_cast<size_t>(size))
-            bytes.clear();
+    if (size <= 16 || size >= 64 * 1024 * 1024) {
+        fclose(f);
+        return;
     }
-    fclose(f);
-    if (bytes.size() < 16 || memcmp(bytes.data(), Magic, 8))
-        return;
-    uint32_t stored;
-    memcpy(&stored, bytes.data() + bytes.size() - 4, 4);
-    if (stored != crc32(0, reinterpret_cast<const Bytef *>(bytes.data()), bytes.size() - 4))
-        return;
-    size_t at = 8, end = bytes.size() - 4;
+    size_t left = size_t(size) - 4;
+    uint32_t check = crc32(0, nullptr, 0);
     auto take = [&](void *out, size_t n) {
-        if (end - at < n)
+        if (left < n || fread(out, 1, n, f) != n)
             return false;
-        memcpy(out, bytes.data() + at, n);
-        at += n;
+        check = crc32(check, static_cast<const Bytef *>(out), n);
+        left -= n;
         return true;
     };
     auto takeString = [&](std::string &out) {
         uint32_t n;
-        if (!take(&n, 4) || end - at < n)
+        if (!take(&n, 4) || left < n)
             return false;
-        out.assign(bytes.data() + at, n);
-        at += n;
-        return true;
+        out.resize(n);
+        return !n || take(&out[0], n);
     };
+    char magic[8];
     std::string build, game;
-    uint32_t count;
-    if (!takeString(build) || build != rubyBuild() || !takeString(game) || game != gameScripts ||
-        !take(&count, 4))
-        return;
-    std::map<std::string, Entry> read;
-    for (uint32_t i = 0; i < count; ++i) {
+    uint32_t count = 0, stored = 0;
+    std::unordered_map<std::string, Entry> read;
+    bool ok = take(magic, 8) && !memcmp(magic, Magic, 8) && takeString(build) && build == rubyBuild() &&
+              takeString(game) && game == gameScripts && take(&count, 4);
+    if (ok && count < 65536)
+        read.reserve(count);
+    for (uint32_t i = 0; ok && i < count; ++i) {
         std::string scriptName;
-        Entry e;
-        if (!takeString(scriptName) || !take(&e.length, 4) || !take(&e.crc, 4) ||
-            !take(&e.adler, 4) || !takeString(e.binary))
-            return;
-        read[scriptName] = e;
+        ok = takeString(scriptName);
+        if (ok) {
+            Entry &e = read[scriptName];
+            ok = take(&e.length, 4) && take(&e.crc, 4) && take(&e.adler, 4) && takeString(e.binary);
+        }
     }
-    if (at == end)
-        entries = read;
+    ok = ok && !left && fread(&stored, 1, 4, f) == 4 && stored == check;
+    fclose(f);
+    if (ok)
+        entries.swap(read);
 }
 
-static void save()
+/* Once every script has been compiled nothing needs the entries until a
+ * reset runs the scripts again; load() then reads them back. */
+void release()
+{
+    if (dirty)
+        return; /* not saved: they are all there is */
+    entries.clear();
+    loaded = false;
+}
+
+void save()
 {
     if (!dirty || path.empty())
         return;
     dirty = false;
-    std::string bytes(Magic, 8);
-    auto put = [&](const void *data, size_t n) { bytes.append(static_cast<const char *>(data), n); };
-    auto putString = [&](const std::string &value) {
-        uint32_t n = value.size();
-        put(&n, 4);
-        bytes += value;
-    };
-    putString(rubyBuild());
-    putString(game);
-    uint32_t count = entries.size();
-    put(&count, 4);
-    for (std::map<std::string, Entry>::const_iterator i = entries.begin(); i != entries.end(); ++i) {
-        putString(i->first);
-        put(&i->second.length, 4);
-        put(&i->second.crc, 4);
-        put(&i->second.adler, 4);
-        putString(i->second.binary);
-    }
-    uint32_t check = crc32(0, reinterpret_cast<const Bytef *>(bytes.data()), bytes.size());
-    put(&check, 4);
-
     mkdir("ux0:/data/hardrpg/cache", 0777);
     mkdir("ux0:/data/hardrpg/cache/scripts-v1", 0777);
     const std::string temp = path + ".tmp";
     FILE *f = fopen(temp.c_str(), "wb");
     if (!f)
         return;
-    bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    std::vector<char> ioBuf(65536);
+    setvbuf(f, ioBuf.data(), _IOFBF, ioBuf.size());
+    bool ok = true;
+    uint32_t check = crc32(0, nullptr, 0);
+    auto put = [&](const void *data, size_t n) {
+        ok = ok && fwrite(data, 1, n, f) == n;
+        check = crc32(check, static_cast<const Bytef *>(data), n);
+    };
+    auto putString = [&](const std::string &value) {
+        uint32_t n = value.size();
+        put(&n, 4);
+        if (n)
+            put(value.data(), n);
+    };
+    put(Magic, 8);
+    putString(rubyBuild());
+    putString(game);
+    if (byText)
+        for (std::unordered_map<std::string, Entry>::iterator i = entries.begin(); i != entries.end();)
+            i = i->second.used ? std::next(i) : entries.erase(i);
+    uint32_t count = entries.size();
+    put(&count, 4);
+    for (std::unordered_map<std::string, Entry>::const_iterator i = entries.begin(); i != entries.end(); ++i) {
+        putString(i->first);
+        put(&i->second.length, 4);
+        put(&i->second.crc, 4);
+        put(&i->second.adler, 4);
+        putString(i->second.binary);
+    }
+    ok = ok && fwrite(&check, 1, 4, f) == 4;
     ok = fclose(f) == 0 && ok;
     if (ok) {
         remove(path.c_str());
@@ -1384,21 +1485,239 @@ static void save()
         remove(temp.c_str());
 }
 
-static VALUE loadBinary(VALUE binary)
+/* Runs one game script from the cache, or compiles it and keeps it. Returns
+ * false, with nothing run, when the script does not compile as is. */
+bool eval(VALUE string, VALUE fname, bool last, int &state, VALUE *outVal = nullptr, const char *tag = "")
 {
-    VALUE iseqClass = rb_path2class("RubyVM::InstructionSequence");
-    return rb_funcall(iseqClass, rb_intern("load_from_binary"), 1, binary);
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    uint32_t length, crc, adler;
+    source(string, length, crc, adler);
+    const std::string name = key(std::string(RSTRING_PTR(fname), RSTRING_LEN(fname)) + tag, length, crc);
+    uint64_t t1 = SDL_GetPerformanceCounter();
+    hashTicks += t1 - t0;
+    VALUE iseq = Qnil;
+    int failed = 0;
+    std::unordered_map<std::string, Entry>::iterator found = entries.find(name);
+    if (found != entries.end()) {
+        Entry *e = &found->second;
+        if (e->length == length && e->crc == crc && e->adler == adler) {
+            VALUE binStr = rb_str_new(e->binary.data(), e->binary.size());
+            iseq = rb_protect(loadBinary, binStr, &failed);
+            rb_str_resize(binStr, 0);
+            if (failed) {
+                rb_set_errinfo(Qnil);
+                iseq = Qnil;
+            } else {
+                e->used = true;
+                ++hitCount;
+            }
+        }
+    }
+    uint64_t t2 = SDL_GetPerformanceCounter();
+    loadBinTicks += t2 - t1;
+    if (NIL_P(iseq)) {
+        iseq = rb_protect(compile, rb_ary_new_from_args(2, string, fname), &failed);
+        if (failed) {
+            compileTicks += SDL_GetPerformanceCounter() - t2;
+            rb_set_errinfo(Qnil);
+            return false;
+        }
+        ++missCount;
+        VALUE binary = rb_protect(toBinary, iseq, &failed);
+        if (failed) {
+            rb_set_errinfo(Qnil);
+        } else {
+            Entry &e = entries[name];
+            e.length = length;
+            e.crc = crc;
+            e.adler = adler;
+            e.used = true;
+            e.binary.assign(RSTRING_PTR(binary), RSTRING_LEN(binary));
+            dirty = true;
+            rb_str_resize(binary, 0);
+        }
+    }
+    uint64_t t3 = SDL_GetPerformanceCounter();
+    compileTicks += t3 - t2;
+    /* The last script runs the game and returns only when it ends. */
+    if (last) {
+        save();
+        release();
+    }
+    VALUE res = rb_protect(evaluate, iseq, &state);
+    evalTicks += SDL_GetPerformanceCounter() - t3;
+    if (outVal)
+        *outVal = res;
+    return true;
+}
+};
+
+static Store scripts;
+/* Loose script files evaluated during boot by folder-script loaders (e.g.
+ * Data/Scripts/*.rb or Scripts/*.rb). Saved and freed at first_game_present. */
+static Store loose;
+static std::string looseGame;
+static bool looseOpen = false;
+/* The engine's own scripts (preloadScript, 600 KB), the same for every game: they were read and
+ * compiled again at each start. One file serves all games; a changed script is compiled again. */
+static Store helpers;
+
+}
+#endif
+
+/* Scripts of a few MB, which are always data such as a game's dialogue in one
+ * hash literal. Monster Girl Quest Paradox v2.41 has 33 MB of them: kept
+ * decoded for the whole session, and compiled whole at up to nine times
+ * their size, they alone used up the Vita's memory (issue 134). So they stay
+ * packed in $RGSS_SCRIPTS (their decoded text there is empty), are decoded
+ * when their turn comes, and are compiled in pieces when ScriptSplit can cut
+ * them. They are not in the script cache, whose copy would be as big. */
+namespace BigScript {
+static const size_t From = 2 * 1024 * 1024, PieceBytes = 256 * 1024;
+static const size_t PackedHashFrom = 512 * 1024;
+
+#ifdef __vita__
+static void *packedHashPageAlloc(size_t bytes, intptr_t *handle)
+{
+    void *base = nullptr;
+    *handle = 0;
+    const SceSize aligned = (SceSize(bytes) + 4095u) & ~4095u;
+    SceUID block = sceKernelAllocMemBlock("hardrpg_packed_hash", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, aligned, NULL);
+    if (block < 0 && vitaKernelMakeRoom())
+        block = sceKernelAllocMemBlock("hardrpg_packed_hash", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, aligned, NULL);
+    if (block >= 0 && sceKernelGetMemBlockBase(block, &base) >= 0 && base) {
+        *handle = block;
+        return base;
+    }
+    if (block >= 0)
+        sceKernelFreeMemBlock(block);
+    return malloc(bytes);
+}
+static void packedHashPageFree(void *page, intptr_t handle)
+{
+    if (handle > 0)
+        sceKernelFreeMemBlock(SceUID(handle));
+    else
+        free(page);
+}
+#endif
+
+struct DecodedBuffer {
+    char *ptr = nullptr;
+    size_t len = 0;
+    intptr_t handle = 0;
+    ~DecodedBuffer() { release(); }
+    void release() {
+        if (!ptr)
+            return;
+#ifdef __vita__
+        if (handle > 0)
+            sceKernelFreeMemBlock(SceUID(handle));
+        else
+            free(ptr);
+#else
+        free(ptr);
+#endif
+        ptr = nullptr;
+        len = 0;
+        handle = 0;
+    }
+};
+
+/* Inflates a >= 2 MB script into a temporary kernel memblock (malloc on PC) so the 112 MiB C heap
+ * does not have to hold a 50 MB source string during packing. */
+static bool decodeToBuffer(VALUE packed, size_t size, DecodedBuffer &out)
+{
+    out.release();
+#ifdef __vita__
+    out.ptr = static_cast<char *>(packedHashPageAlloc(size + 1, &out.handle));
+#else
+    out.ptr = static_cast<char *>(malloc(size + 1));
+#endif
+    if (!out.ptr)
+        return false;
+    uLongf dstLen = uLongf(size);
+    if (uncompress(reinterpret_cast<Bytef *>(out.ptr), &dstLen,
+                   reinterpret_cast<const Bytef *>(RSTRING_PTR(packed)), RSTRING_LEN(packed)) != Z_OK) {
+        out.release();
+        return false;
+    }
+    out.ptr[dstLen] = '\0';
+    out.len = strnlen(out.ptr, size_t(dstLen));
+    return true;
+}
+
+static bool packedHashEnabled()
+{
+    VALUE off = rb_gv_get("$hardrpg_off");
+    if (RB_TYPE_P(off, T_ARRAY)) {
+        for (long i = 0; i < RARRAY_LEN(off); ++i) {
+            VALUE s = rb_ary_entry(off, i);
+            if (RB_TYPE_P(s, T_STRING) && RSTRING_LEN(s) == 11 && !memcmp(RSTRING_PTR(s), "packed-hash", 11))
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool evalPacked(const char *src, size_t len, VALUE fname, int &state)
+{
+    if (!packedHashEnabled() || len < PackedHashFrom)
+        return false;
+#ifdef __vita__
+    PackedHash::gPageAlloc = packedHashPageAlloc;
+    PackedHash::gPageFree = packedHashPageFree;
+#endif
+    PackedHash::Stats stats;
+    const uint64_t t0 = SDL_GetPerformanceCounter();
+    if (!PackedHash::evalScript(src, len, fname, state, PackedHash::MinConstantBytes, &stats))
+        return false;
+    if (!state) {
+        const unsigned ms = unsigned((SDL_GetPerformanceCounter() - t0) * 1000 / SDL_GetPerformanceFrequency());
+        fprintf(stderr, "packed hash %s: %u hashes (%u entries), %u -> %u KB in %u ms\n",
+                StringValueCStr(fname), unsigned(stats.packedHashes), unsigned(stats.packedEntries),
+                unsigned(stats.rawBytes >> 10), unsigned(stats.compBytes >> 10), ms);
+    }
+    return true;
+}
+
+/* The decoded size, or 0 when the data is damaged. */
+static size_t measure(VALUE packed)
+{
+    std::vector<Bytef> chunk(32768);
+    z_stream z = {};
+    if (inflateInit(&z) != Z_OK)
+        return 0;
+    z.next_in = reinterpret_cast<Bytef *>(RSTRING_PTR(packed));
+    z.avail_in = RSTRING_LEN(packed);
+    int result;
+    do {
+        z.next_out = chunk.data();
+        z.avail_out = chunk.size();
+        result = inflate(&z, Z_NO_FLUSH);
+    } while (result == Z_OK);
+    const size_t size = z.total_out;
+    inflateEnd(&z);
+    return result == Z_STREAM_END ? size : 0;
+}
+
+static VALUE decode(VALUE args)
+{
+    VALUE packed = rb_ary_entry(args, 0);
+    uLongf size = NUM2ULONG(rb_ary_entry(args, 1));
+    VALUE text = rb_utf8_str_new(nullptr, size);
+    if (uncompress(reinterpret_cast<Bytef *>(RSTRING_PTR(text)), &size,
+                   reinterpret_cast<const Bytef *>(RSTRING_PTR(packed)), RSTRING_LEN(packed)) != Z_OK)
+        rb_raise(rb_eRuntimeError, "a game script is damaged");
+    /* Up to a zero byte, as for every other script. */
+    rb_str_set_len(text, strnlen(RSTRING_PTR(text), size));
+    return text;
 }
 
 static VALUE compile(VALUE args)
 {
-    VALUE iseqClass = rb_path2class("RubyVM::InstructionSequence");
-    return rb_funcall(iseqClass, rb_intern("compile"), 2, rb_ary_entry(args, 0), rb_ary_entry(args, 1));
-}
-
-static VALUE toBinary(VALUE iseq)
-{
-    return rb_funcall(iseq, rb_intern("to_binary"), 0);
+    VALUE argv[4] = {rb_ary_entry(args, 0), rb_ary_entry(args, 1), Qnil, rb_ary_entry(args, 2)};
+    return rb_funcall2(rb_path2class("RubyVM::InstructionSequence"), rb_intern("compile"), 4, argv);
 }
 
 static VALUE evaluate(VALUE iseq)
@@ -1406,62 +1725,90 @@ static VALUE evaluate(VALUE iseq)
     return rb_funcall(iseq, rb_intern("eval"), 0);
 }
 
-/* Runs one game script from the cache, or compiles it and keeps it. Returns
- * false, with nothing run, when the script does not compile as is. */
-static bool eval(VALUE string, VALUE fname, bool last, int &state)
+/* False, with nothing kept, when the script has to run whole. */
+static bool eval(VALUE string, VALUE fname, int &state)
 {
-    const std::string name(RSTRING_PTR(fname), RSTRING_LEN(fname));
-    uint32_t length, crc, adler;
-    source(string, length, crc, adler);
-    VALUE iseq = Qnil;
-    int failed = 0;
-    std::map<std::string, Entry>::const_iterator found = entries.find(name);
-    if (found != entries.end()) {
-        const Entry *e = &found->second;
-        if (e->length == length && e->crc == crc && e->adler == adler) {
-            iseq = rb_protect(loadBinary, rb_str_new(e->binary.data(), e->binary.size()), &failed);
-            if (failed) {
-                rb_set_errinfo(Qnil);
-                iseq = Qnil;
-            }
-        }
-    }
-    if (NIL_P(iseq)) {
-        iseq = rb_protect(compile, rb_ary_new_from_args(2, string, fname), &failed);
-        if (failed) {
+    std::vector<ScriptSplit::Piece> pieces;
+    if (!ScriptSplit::split(RSTRING_PTR(string), RSTRING_LEN(string), PieceBytes, pieces))
+        return false;
+    for (const ScriptSplit::Piece &p : pieces) {
+        VALUE text = rb_utf8_str_new(p.before.data(), p.before.size());
+        rb_str_cat(text, RSTRING_PTR(string) + p.from, p.to - p.from);
+        rb_str_cat(text, p.after.data(), p.after.size());
+        VALUE iseq = rb_protect(compile, rb_ary_new_from_args(3, text, fname, INT2NUM(p.line)), &state);
+        rb_str_resize(text, 0);
+        if (state) {
+            /* The whole script shows its own error, or works. */
             rb_set_errinfo(Qnil);
+            state = 0;
             return false;
         }
-        VALUE binary = rb_protect(toBinary, iseq, &failed);
-        if (failed) {
-            rb_set_errinfo(Qnil);
-        } else {
-            Entry e;
-            e.length = length;
-            e.crc = crc;
-            e.adler = adler;
-            e.binary.assign(RSTRING_PTR(binary), RSTRING_LEN(binary));
-            entries[name] = e;
-            dirty = true;
-        }
+        rb_protect(evaluate, iseq, &state);
+        RB_GC_GUARD(iseq);
+        if (state)
+            break;
     }
-    /* The last script runs the game and returns only when it ends. */
-    if (last)
-        save();
-    rb_protect(evaluate, iseq, &state);
+    fprintf(stderr, "big script %s: %ld KB run in %u pieces\n", StringValueCStr(fname),
+            RSTRING_LEN(string) / 1024, unsigned(pieces.size()));
     return true;
 }
 }
-#endif
 
 #ifdef __vita__
 extern "C" void vitaScriptCacheFlush(void)
 {
-    ScriptCache::save();
+    ScriptCache::scripts.save();
+    ScriptCache::looseOpen = false;
+    ScriptCache::loose.save();
+    ScriptCache::loose.release();
 }
 #endif
 
-static void runCustomScript(const std::string &filename) {
+#ifdef __vita__
+/* ux0:/data/hardrpg/rgss-off.txt: names of speedups/memory features to leave out, for finding which
+ * change causes a problem (tight-park, addon-park, helper-cache, repairs-cache, ivar-cache,
+ * idle-events, vx-offscreen, packed-hash, event-repack, shadow-text, ebs-sprites,
+ * battle-menu-cache, gpu-drain, ruby-jit, gc-even-steps, engine-preloads, script-drop-gc-gate,
+ * ess-gamedata-fast, ess-sprites-fast, ess-speech-bubble-fast).
+ * No file: all on. */
+static const std::set<std::string> &switchedOffNames() {
+    static const std::set<std::string> names = [] {
+        std::set<std::string> found;
+        std::ifstream file("ux0:/data/hardrpg/rgss-off.txt");
+        std::string name;
+        while (file >> name)
+            found.insert(name);
+        return found;
+    }();
+    return names;
+}
+static bool switchedOff(const char *name) { return switchedOffNames().count(name) != 0; }
+
+/* The compiler for busy Ruby methods (hrpg_sljit.c in the Ruby patch): its state and counters. */
+extern "C" int rb_hrpg_jit_status(char *out, size_t size);
+static void logRubyJit(const char *when) {
+    char status[512];
+    rb_hrpg_jit_status(status, sizeof(status));
+    fprintf(stderr, "Ruby JIT (%s): %s\n", when, status);
+}
+static bool rubyJitOn = false;
+/* Called once a frame from Graphics.update. Games are often closed from the LiveArea, so the counters are
+ * written after 1, 2, 4, 8, ... minutes too, not only at the end. */
+void vitaRubyJitFrame() {
+    static uint64_t next = 0, wait = 60000000;
+    if (!rubyJitOn)
+        return;
+    const uint64_t now = sceKernelGetProcessTimeWide();
+    if (!next)
+        next = now + wait;
+    if (now < next)
+        return;
+    next = now + (wait *= 2);
+    logRubyJit("playing");
+}
+#endif
+
+static void runCustomScript(const std::string &filename, bool cached = false) {
     std::string scriptData;
     std::string scriptPath = filename;
 
@@ -1478,8 +1825,16 @@ static void runCustomScript(const std::string &filename) {
     }
     
     int state = 0;
-    evalString(newStringUTF8(scriptData.c_str(), scriptData.size()),
-               newStringUTF8(filename.c_str(), filename.size()), &state);
+    VALUE text = newStringUTF8(scriptData.c_str(), scriptData.size());
+    VALUE name = newStringUTF8(filename.c_str(), filename.size());
+#ifdef __vita__
+    /* Only the packaged ones: a game's own file name may mean another file in the next game. */
+    if (cached && !switchedOff("helper-cache") && !filename.compare(0, 6, "app0:/") && ScriptCache::helpers.eval(text, name, false, state))
+        return;
+#else
+    (void)cached;
+#endif
+    evalString(text, name, &state);
 }
 
 /* The in-game menu's Cheats page: HardRPGCheats.request (launcher/cheats.rb)
@@ -2119,15 +2474,38 @@ static void crashRescueCleanExit() {
  * so it can only be loaded once they exist, and RGSS1 and RGSS2 offer no
  * point between loading scripts and running them. Graphics.update calls this
  * every frame until the classes are there (the first frame of the title in
- * practice), then never again. A game whose movement is not the stock tile
- * movement is left alone. */
+ * practice), and keeps the enabled flag synced when toggled in-game. A game
+ * whose movement is not supported is marked unsupported for the Controls UI. */
+static std::atomic<int> g_vitaTapToWalkStatus{0};
+
+int vitaTapToWalkStatus() {
+    return g_vitaTapToWalkStatus.load(std::memory_order_relaxed);
+}
+
 void vitaTapToWalkTick() {
     static bool settled = false;
+    static bool installed = false;
+    static bool lastEnabled = false;
     static unsigned tries = 0;
-    if (settled || !vitaControlProfile().tapToWalk)
+    const bool want = vitaControlProfile().tapToWalk;
+    if (installed) {
+        if (want != lastEnabled) {
+            lastEnabled = want;
+            int state = 0;
+            rb_eval_string_protect(
+                want ? "HardRPGTapWalk.enabled = true if defined?(HardRPGTapWalk)"
+                     : "HardRPGTapWalk.enabled = false if defined?(HardRPGTapWalk)",
+                &state);
+            if (state)
+                rb_set_errinfo(Qnil);
+        }
+        return;
+    }
+    if (settled || !want)
         return;
     if (++tries > 1800) {
         settled = true;
+        g_vitaTapToWalkStatus.store(-1, std::memory_order_relaxed);
         return;
     }
     int state = 0;
@@ -2151,10 +2529,15 @@ void vitaTapToWalkTick() {
         "end\n", &state);
     if (state) {
         rb_set_errinfo(Qnil);
+        g_vitaTapToWalkStatus.store(-1, std::memory_order_relaxed);
         fprintf(stderr, "Tap to walk could not be loaded\n");
     } else if (RB_TYPE_P(problem, RUBY_T_STRING)) {
+        g_vitaTapToWalkStatus.store(-1, std::memory_order_relaxed);
         fprintf(stderr, "Tap to walk is off for this game: %s\n", StringValueCStr(problem));
     } else {
+        installed = true;
+        lastEnabled = true;
+        g_vitaTapToWalkStatus.store(1, std::memory_order_relaxed);
         fprintf(stderr, "Tap to walk is on\n");
     }
 }
@@ -2298,7 +2681,7 @@ static bool repairLegacySyntax(VALUE &string) {
  * module_eval called with a String are retried with the legacy repair after a
  * SyntaxError, before any of that code has run. The original method is
  * called from C, so the code still sees the caller's self, locals and class. */
-static ID legacyEvalIds[4];
+static ID legacyEvalIds[5];
 
 struct LegacyEvalCall {
     VALUE self;
@@ -2348,7 +2731,58 @@ static VALUE legacyEvalWithRepair(int which, int argc, VALUE *argv, VALUE self) 
     return result;
 }
 
+/* A script file evaluated by the game's own loader: eval(code, nil, "123_Name.rb") from the main
+ * object. See __hardrpg_eval_script_file in launcher/legacy_ruby_compat.rb. */
+static bool isScriptFileEval(int argc, VALUE *argv, VALUE self) {
+    if (argc < 3 || argc > 4 || !NIL_P(argv[1]) ||
+        /* XP sections run on nil, or on main when they come from the script cache */
+        (self != topSelf && self != rb_funcall(rb_const_get(rb_cObject, rb_intern("TOPLEVEL_BINDING")),
+                                               rb_intern("receiver"), 0)) ||
+        !RB_TYPE_P(argv[0], RUBY_T_STRING) || !RB_TYPE_P(argv[2], RUBY_T_STRING))
+        return false;
+    const long n = RSTRING_LEN(argv[2]);
+    return n > 3 && !memcmp(RSTRING_PTR(argv[2]) + n - 3, ".rb", 3) &&
+           rb_obj_respond_to(self, rb_intern("__hardrpg_eval_script_file"), 1);
+}
+
+#ifdef __vita__
+static bool isLooseBootScriptEval(int argc, VALUE *argv, VALUE self) {
+    if (argc < 3 || argc > 4 || !NIL_P(argv[1]))
+        return false;
+    if (argc == 4 && argv[3] != INT2FIX(1))
+        return false;
+    if (self != topSelf && self != rb_funcall(rb_const_get(rb_cObject, rb_intern("TOPLEVEL_BINDING")),
+                                              rb_intern("receiver"), 0))
+        return false;
+    if (!RB_TYPE_P(argv[0], RUBY_T_STRING) || !RB_TYPE_P(argv[2], RUBY_T_STRING))
+        return false;
+    const long codeLen = RSTRING_LEN(argv[0]);
+    const long nameLen = RSTRING_LEN(argv[2]);
+    if (codeLen <= 0 || codeLen >= (long)BigScript::From || nameLen <= 0 || nameLen >= 256)
+        return false;
+    const bool isRb = nameLen > 3 && !memcmp(RSTRING_PTR(argv[2]) + nameLen - 3, ".rb", 3);
+    return isRb || codeLen >= 256;
+}
+#endif
+
 static VALUE legacyKernelEval(int argc, VALUE *argv, VALUE self) {
+#ifdef __vita__
+    if (!rb_block_given_p() && ScriptCache::looseOpen && isLooseBootScriptEval(argc, argv, self)) {
+        ScriptCache::loose.byText = true;
+        ScriptCache::loose.load(ScriptCache::looseGame);
+        int state = 0;
+        VALUE res = Qnil;
+        if (ScriptCache::loose.eval(argv[0], argv[2], false, state, &res)) {
+            if (state)
+                rb_jump_tag(state);
+            return res;
+        }
+    }
+#endif
+    if (!rb_block_given_p() && isScriptFileEval(argc, argv, self)) {
+        VALUE args[] = {argv[0], argv[2], argc > 3 ? argv[3] : INT2FIX(1)};
+        return legacyEvalWithRepair(4, 3, args, self);
+    }
     return legacyEvalWithRepair(0, argc, argv, self);
 }
 static VALUE legacyInstanceEval(int argc, VALUE *argv, VALUE self) {
@@ -2380,6 +2814,7 @@ static void installLegacyRuby18Hooks() {
     legacyEvalIds[1] = rb_intern("__hardrpg_instance_eval");
     legacyEvalIds[2] = rb_intern("__hardrpg_class_eval");
     legacyEvalIds[3] = rb_intern("__hardrpg_module_eval");
+    legacyEvalIds[4] = rb_intern("__hardrpg_eval_script_file");
     rb_define_alias(rb_mKernel, "__hardrpg_eval", "eval");
     rb_define_alias(rb_cBasicObject, "__hardrpg_instance_eval", "instance_eval");
     rb_define_alias(rb_cModule, "__hardrpg_class_eval", "class_eval");
@@ -2442,6 +2877,8 @@ static void runCompatHooks(const char *method = "run") {
     }
 }
 
+void scriptTextTick() { ScriptText::tick(); }
+
 static void runRMXPScripts(BacktraceData &btData) {
     const Config &conf = shState->rtData().config;
     const std::string &scriptPack = conf.game.scripts;
@@ -2479,13 +2916,14 @@ static void runRMXPScripts(BacktraceData &btData) {
 #endif
     vitaDiagLog("BOOTPERF", "rgss_script_pack_load_end");
     
-    rb_gv_set("$RGSS_SCRIPTS", scriptArray);
+    ScriptText::begin(scriptArray);
     
     long scriptCount = RARRAY_LEN(scriptArray);
     vitaDiagLog("RUBY", "rgss_script_array count=%ld", scriptCount);
     
     std::string decodeBuffer;
     decodeBuffer.resize(0x1000);
+    std::map<long, size_t> bigScripts; /* decoded size, by index */
     vitaDiagLog("BOOTPERF", "rgss_decode_begin count=%ld", scriptCount);
     
     for (long i = 0; i < scriptCount; ++i) {
@@ -2504,6 +2942,7 @@ static void runRMXPScripts(BacktraceData &btData) {
         int result = Z_OK;
         unsigned long bufferLen;
         
+        bool big = false;
         while (true) {
             unsigned char *bufferPtr = reinterpret_cast<unsigned char *>(
                                                                          const_cast<char *>(decodeBuffer.c_str()));
@@ -2520,6 +2959,12 @@ static void runRMXPScripts(BacktraceData &btData) {
             if (result != Z_BUF_ERROR)
                 break;
             
+            if (decodeBuffer.size() >= BigScript::From) {
+                bigScripts[i] = BigScript::measure(scriptString);
+                big = bigScripts[i] != 0;
+                result = big ? Z_OK : Z_DATA_ERROR;
+                break;
+            }
             decodeBuffer.resize(decodeBuffer.size() * 2);
         }
         
@@ -2533,9 +2978,12 @@ static void runRMXPScripts(BacktraceData &btData) {
             break;
         }
         
-        rb_ary_store(script, 3, rb_utf8_str_new_cstr(decodeBuffer.c_str()));
+        VALUE text = big ? rb_utf8_str_new("", 0) : rb_utf8_str_new_cstr(decodeBuffer.c_str());
+        rb_ary_store(script, 3, text);
+        ScriptText::remember(i, text);
 
     }
+    std::string().swap(decodeBuffer);
 
     vitaDiagLog("RUBY", "rgss_decode_complete count=%ld", scriptCount);
     vitaDiagLog("BOOTPERF", "rgss_decode_end count=%ld", scriptCount);
@@ -2552,13 +3000,58 @@ static void runRMXPScripts(BacktraceData &btData) {
     /* Execute preloaded scripts */
     vitaDiagLog("BOOTPERF", "preload_begin count=%u",
                 (unsigned)conf.preloadScripts.size());
+#ifdef __vita__
+    VALUE offNames = rb_ary_new();
+    std::string offText;
+    for (const std::string &name : switchedOffNames()) {
+        rb_ary_push(offNames, newStringUTF8(name.c_str(), name.size()));
+        offText += " " + name;
+    }
+    rb_gv_set("$hardrpg_off", offNames);
+    if (!offText.empty())
+        Debug() << "Speedups switched off (rgss-off.txt):" + offText;
+    Bitmap::setDrainFreedGpu(!switchedOff("gpu-drain"));
+    Bitmap::setBltNoShown(!switchedOff("blt-no-shown"));
+    Bitmap::setCpuSheetCompose(!switchedOff("cpu-sheet-compose"));
+    vitaSetPgcPace(!switchedOff("pgc-pace"));
+    g_tilemapScrollFast = !switchedOff("tilemap-scroll-fast");
+    spriteSetFastCullShader(!switchedOff("sprite-fast-cull-shader"));
+    g_batchedTilemapFast = !switchedOff("batched-tilemap-fast");
+    g_bltUntaintedAlphaFast = !switchedOff("bush-bitmap-fast");
+    if (!switchedOff("helper-cache"))
+        ScriptCache::helpers.load("HardRPG helper scripts");
+    vitaStartupTimerMark("helpers_read");
+#endif
     for (std::vector<std::string>::const_iterator i = conf.preloadScripts.begin();
          i != conf.preloadScripts.end(); ++i)
     {
         if (shState->rtData().rqTerm)
             break;
-        runCustomScript(*i);
+        const size_t slash = i->rfind('/');
+        const char *base = i->c_str() + (slash == std::string::npos ? 0 : slash + 1);
+#ifdef __vita__
+        const bool gatePreloads = !switchedOff("engine-preloads");
+#else
+        const bool gatePreloads = true;
+#endif
+        if (gatePreloads) {
+            if (rgssVer != 1 &&
+                (strcmp(base, "essentials_compat.rb") == 0 ||
+                 strcmp(base, "essentials_natives.rb") == 0 ||
+                 strcmp(base, "xp_scene_switch.rb") == 0))
+                continue;
+            if (rgssVer != 3 && strcmp(base, "vxace_map_speedups.rb") == 0)
+                continue;
+        }
+        runCustomScript(*i, true);
+#ifdef __vita__
+        vitaStartupTimerMark(base);
+#endif
     }
+#ifdef __vita__
+    ScriptCache::helpers.save();
+    ScriptCache::helpers.release();
+#endif
     vitaDiagLog("BOOTPERF", "preload_end");
     
     VALUE exc = rb_gv_get("$!");
@@ -2568,19 +3061,70 @@ static void runRMXPScripts(BacktraceData &btData) {
     installLegacyRuby18Hooks();
     runCompatHooks("after_preloads");
     
-#ifdef __vita__
-    ScriptCache::load(mkxp_fs::getCurrentDirectory() + "|" + scriptPack);
-#endif
     while (true) {
+#ifdef __vita__
+        const std::string scriptKey = mkxp_fs::getCurrentDirectory() + "|" + scriptPack;
+        ScriptCache::scripts.load(scriptKey);
+        ScriptCache::looseGame = scriptKey + "|loose";
+        ScriptCache::looseOpen = !switchedOff("loose-script-cache");
+        vitaStartupTimerMark("script_cache_read");
+#endif
         vitaDiagLog("RUBY", "rgss_eval_begin count=%ld", scriptCount);
         vitaDiagLog("BOOTPERF", "rgss_eval_begin count=%ld", scriptCount);
 #ifdef __vita__
         vitaStartupTimerMark("rgss_eval_begin");
 #endif
+        ScriptText::restore(); /* after a reset */
+        ScriptText::restores = 0;
+        extern void bigMarshalReset(void);
+        bigMarshalReset();
+        PackedHash::resetCache();
+        const long lastScript = ScriptText::lastWithCode();
+#ifdef __vita__
+        ScriptCache::scripts.hashTicks = ScriptCache::scripts.loadBinTicks =
+            ScriptCache::scripts.compileTicks = ScriptCache::scripts.evalTicks = 0;
+        ScriptCache::scripts.hitCount = ScriptCache::scripts.missCount = 0;
+        uint64_t stepRegexpTicks = 0, stepNativeEvTicks = 0, stepCompatTicks = 0;
+        const double ticksToMs = 1000.0 / (double)SDL_GetPerformanceFrequency();
+#endif
         for (long i = 0; i < scriptCount; ++i) {
             if (shState->rtData().rqTerm)
                 break;
             
+            ScriptText::finished = i;
+            if (i == lastScript) {
+                const size_t dropped = ScriptText::drop();
+#ifdef __vita__
+                vitaStartupTimerMark("game_scripts_run");
+                fprintf(stderr,
+                        "Script steps (ms): hits=%u miss=%u regexp=%.0f hash=%.0f load_bin=%.0f compile=%.0f eval=%.0f native_ev=%.0f compat=%.0f\n",
+                        ScriptCache::scripts.hitCount, ScriptCache::scripts.missCount,
+                        stepRegexpTicks * ticksToMs,
+                        ScriptCache::scripts.hashTicks * ticksToMs,
+                        ScriptCache::scripts.loadBinTicks * ticksToMs,
+                        ScriptCache::scripts.compileTicks * ticksToMs,
+                        ScriptCache::scripts.evalTicks * ticksToMs,
+                        stepNativeEvTicks * ticksToMs,
+                        stepCompatTicks * ticksToMs);
+#endif
+                /* Force an immediate full collection only for multi-MB script tables
+                 * (e.g. MGQ Paradox) that need the RAM back before load_database; normal
+                 * games let their dropped text go on the next regular collection instead
+                 * of shrinking the heap and paying ~160-215 ms right before Main. */
+                static const size_t kScriptDropGcBytes = 4 * 1024 * 1024;
+#ifdef __vita__
+                const bool runDropGc = dropped >= kScriptDropGcBytes || switchedOff("script-drop-gc-gate");
+#else
+                const bool runDropGc = dropped >= kScriptDropGcBytes;
+#endif
+                if (runDropGc)
+                    rb_gc_start();
+                fprintf(stderr, "script text: %u KB let go before the game starts%s\n",
+                        unsigned(dropped >> 10), runDropGc ? " (gc)" : "");
+#ifdef __vita__
+                vitaStartupTimerMark("script_text_dropped");
+#endif
+            }
             VALUE script = rb_ary_entry(scriptArray, i);
             VALUE scriptDecoded = rb_ary_entry(script, 3);
             VALUE string =
@@ -2638,32 +3182,94 @@ static void runRMXPScripts(BacktraceData &btData) {
              }
              */
             
-            int state;
+            int state = 0;
 
-            prepareLegacyRegexps(string, script);
-            
+            /* A game that put its own text in $RGSS_SCRIPTS gets that one. */
+            const std::map<long, size_t>::const_iterator bigSize = bigScripts.find(i);
+            const bool big = bigSize != bigScripts.end() && !RSTRING_LEN(string);
+            bool packedHandled = false;
+            if (big) {
+                BigScript::DecodedBuffer buf;
+                if (BigScript::decodeToBuffer(rb_ary_entry(script, 2), bigSize->second, buf)) {
+                    packedHandled = BigScript::evalPacked(buf.ptr, buf.len, fname, state);
+                    if (!packedHandled && !state)
+                        string = newStringUTF8(buf.ptr, buf.len);
+                    buf.release();
+                } else {
+                    string = rb_protect(BigScript::decode, rb_ary_new_from_args(2, rb_ary_entry(script, 2),
+                                        ULONG2NUM(bigSize->second)), &state);
+                }
+                if (state)
+                    break;
+            }
+            if (packedHandled) {
+                rb_gc_start();
+            } else {
 #ifdef __vita__
-            if (!ScriptCache::eval(string, fname, i + 1 == scriptCount, state)) {
-                if (i + 1 == scriptCount)
-                    ScriptCache::save();
-                evalString(string, fname, &state);
-            }
-#else
-            evalString(string, fname, &state);
+                uint64_t st0 = SDL_GetPerformanceCounter();
 #endif
-            if (!state)
-                nativeEventsSectionLoaded(fname, string);
-            for (int repairs = 0; state && repairs < 16 && repairLegacySyntax(string); ++repairs) {
-                vitaDiagLog("RUBY", "rgss_legacy_syntax_repair index=%ld name=%s pass=%d",
-                            i, scriptName, repairs + 1);
+                prepareLegacyRegexps(string, script);
+#ifdef __vita__
+                stepRegexpTicks += SDL_GetPerformanceCounter() - st0;
+#endif
+                if (big && RSTRING_LEN(rb_ary_entry(script, 3)))
+                    rb_ary_store(script, 3, rb_utf8_str_new("", 0));
+
+                if (BigScript::evalPacked(RSTRING_PTR(string), size_t(RSTRING_LEN(string)), fname, state)) {
+                    /* packed 512 KB..2 MB literal table, or raised */
+                } else if (big && BigScript::eval(string, fname, state)) {
+                    /* done, or raised */
+                } else
+#ifdef __vita__
+                if (big || !ScriptCache::scripts.eval(string, fname, i + 1 == scriptCount, state)) {
+                    if (i + 1 == scriptCount) {
+                        ScriptCache::scripts.save();
+                        ScriptCache::scripts.release();
+                    }
+                    evalString(string, fname, &state);
+                }
+#else
                 evalString(string, fname, &state);
-                /* Keep the repair for resets and for games that read
-                 * $RGSS_SCRIPTS themselves. */
-                if (!state)
-                    rb_ary_store(script, 3, string);
+#endif
+                if (!state && !big) {
+#ifdef __vita__
+                    uint64_t st1 = SDL_GetPerformanceCounter();
+#endif
+                    nativeEventsSectionLoaded(fname, string);
+#ifdef __vita__
+                    stepNativeEvTicks += SDL_GetPerformanceCounter() - st1;
+#endif
+                }
+                for (int repairs = 0; state && repairs < 16 && repairLegacySyntax(string); ++repairs) {
+                    vitaDiagLog("RUBY", "rgss_legacy_syntax_repair index=%ld name=%s pass=%d",
+                                i, scriptName, repairs + 1);
+#ifdef __vita__
+                    /* Kept under the repaired text: a changed repair compiles again, and later
+                     * starts put the same repaired text in $RGSS_SCRIPTS as the first. */
+                    if (big || !ScriptCache::scripts.eval(string, fname, i + 1 == scriptCount, state, nullptr, "|repaired"))
+                        evalString(string, fname, &state);
+#else
+                    evalString(string, fname, &state);
+#endif
+                    /* Keep the repair for resets and for games that read
+                     * $RGSS_SCRIPTS themselves. */
+                    if (!state)
+                        rb_ary_store(script, 3, string);
+                }
+                if (big && !RB_OBJ_FROZEN(string) && rb_ary_entry(script, 3) != string) {
+                    rb_str_resize(string, 0);
+                    rb_gc_start();
+                }
             }
-            if (!state)
+            if (!state) {
+#ifdef __vita__
+                uint64_t st2 = SDL_GetPerformanceCounter();
+#endif
                 runCompatHooks();
+#ifdef __vita__
+                stepCompatTicks += SDL_GetPerformanceCounter() - st2;
+#endif
+            }
             if (state)
                 break;
         }
@@ -2923,6 +3529,21 @@ static void showExc(VALUE exc, const BacktraceData &btData) {
     showMsg(ms);
 }
 
+#ifdef __vita__
+/* 0 when the file is not there: the game's own error follows later. */
+static size_t scriptArchiveBytes(const std::string &path) {
+    try {
+        SDL_RWops ops;
+        shState->fileSystem().openReadRaw(ops, path.c_str());
+        const Sint64 size = SDL_RWsize(&ops);
+        SDL_RWclose(&ops);
+        return size > 0 ? size_t(size) : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+#endif
+
 static void mriBindingExecute() {
     Config &conf = shState->rtData().config;
 #ifdef __vita__
@@ -2937,12 +3558,23 @@ static void mriBindingExecute() {
      * stdio streams on some platforms (eg. Windows) */
     int argc = 0;
     char **argv = 0;
+#ifdef __vita__
+    if (switchedOff("ivar-cache"))
+        setenv("RUBY_GENIV_CACHE", "0", 1);
+    rubyJitOn = conf.rubyJit && !switchedOff("ruby-jit");
+    setenv("RUBY_HRPG_JIT", rubyJitOn ? "1" : "0", 1);
+    if (switchedOff("gc-even-steps"))
+        setenv("RUBY_GC_EVEN_STEPS", "0", 1);
+#endif
     ruby_sysinit(&argc, &argv);
     vitaDiagLog("RUBY", "ruby_sysinit_ok");
 
     RUBY_INIT_STACK;
     ruby_init();
     vitaDiagLog("RUBY", "ruby_init_ok");
+#ifdef __vita__
+    logRubyJit("start");
+#endif
 #ifdef MKXPZ_VITA_DIAGNOSTICS
     vitaDiagLog("RUBY", "features_after_init enumerator=%d thread=%d fiber=%d",
                 rb_provided("enumerator.so"),
@@ -2968,6 +3600,16 @@ static void mriBindingExecute() {
      * for those under 300000. */
     setenv("RUBY_GC_HEAP_GROWTH_MAX_SLOTS", "150000", 0);
     setenv("RUBY_GC_HEAP_FREE_SLOTS_MIN_RATIO", "0.05", 0);
+    /* A game with megabytes of packed script tables (Monster Girl Quest Paradox, issue 134) fills
+     * memory while it loads. Return empty heap pages after such bursts instead of keeping up to
+     * 65% free slots, and collect promoted temporary objects before the old generation doubles.
+     * Both cost more collections, each a pause in play, so every other game keeps Ruby's values. */
+    if (scriptArchiveBytes(conf.game.scripts) >= 4 * 1024 * 1024) {
+        vitaDiagLog("RUBY", "gc settings for a game with large script tables");
+        setenv("RUBY_GC_HEAP_FREE_SLOTS_MAX_RATIO", "0.25", 0);
+        setenv("RUBY_GC_HEAP_FREE_SLOTS_GOAL_RATIO", "0.15", 0);
+        setenv("RUBY_GC_HEAP_OLDOBJECT_LIMIT_FACTOR", "1.35", 0);
+    }
 #endif
     std::vector<const char*> rubyArgsC{"mkxp-z"};
     rubyArgsC.push_back("-e ");
@@ -3128,6 +3770,10 @@ static void mriBindingExecute() {
     }
 #endif
 
+#ifdef __vita__
+    if (rubyJitOn)
+        logRubyJit("end");
+#endif
     ruby_cleanup(0);
     vitaDiagLog("RUBY", "ruby_cleanup_ok");
 #ifdef __vita__

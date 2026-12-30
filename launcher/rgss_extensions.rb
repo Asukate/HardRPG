@@ -34,6 +34,23 @@ module HardRPGCompat
     run(STARTUP_HOOKS)
   end
 
+  # Wraps cls#name with the block, which gets the method it replaces as an
+  # UnboundMethod. Never a prepended module: a game script that aliases the
+  # method in a later section would alias the module's method, whose super
+  # then calls the game's replacement, which calls the alias again until
+  # SystemStackError (ATS in Weird and Unfortunate Things, issue 66). A
+  # wrapper defined on the class itself is what such an alias captures.
+  # A later section that replaces the method (a plain def, or an alias and
+  # def) is wrapped again on the next run; true when it wrapped.
+  def self.wrap(cls, name, &body)
+    key = :"@__hrpg_wrapped_#{name}"
+    return false if cls.instance_variable_get(key) == cls.instance_method(name)
+    stock = cls.instance_method(name)
+    cls.send(:define_method, name, &body.call(stock))
+    cls.instance_variable_set(key, cls.instance_method(name))
+    true
+  end
+
   def self.report(name, what)
     return if REPORTED[[name, what]]
     REPORTED[[name, what]] = true
@@ -817,16 +834,18 @@ module HardRPGEventScriptRepair
     true
   end
 
-  module Interpreter
-    def command_355
+  def self.command_355(stock)
+    proc do |*args, &block|
       start = @index
-      super
-    rescue SyntaxError
-      # repair_list refuses text that compiles: then the error came from
-      # inside the script (a nested eval) and is the game's own.
-      raise unless @list && HardRPGEventScriptRepair.repair_list(@list, start)
-      @index = start
-      super
+      begin
+        stock.bind_call(self, *args, &block)
+      rescue SyntaxError
+        # repair_list refuses text that compiles: then the error came from
+        # inside the script (a nested eval) and is the game's own.
+        raise unless @list && HardRPGEventScriptRepair.repair_list(@list, start)
+        @index = start
+        stock.bind_call(self, *args, &block)
+      end
     end
   end
 end
@@ -837,9 +856,7 @@ HardRPGCompat.add('event script quote repair') do
     next unless Object.const_defined?(name)
     cls = Object.const_get(name)
     next unless cls.is_a?(Class) && cls.method_defined?(:command_355)
-    next if cls.ancestors.include?(HardRPGEventScriptRepair::Interpreter)
-    cls.prepend(HardRPGEventScriptRepair::Interpreter)
-    changed = true
+    changed = true if HardRPGCompat.wrap(cls, :command_355) { |stock| HardRPGEventScriptRepair.command_355(stock) }
   end
   changed
 end
@@ -850,16 +867,139 @@ end
 # process_escape_character then stops on nil.upcase, on Windows as well.
 # An empty code matches no escape, so the backslash is dropped and the rest
 # of the line is drawn as text; codes the game knows are untouched.
-module HardRPGEscapeCode
-  def obtain_escape_code(*args)
-    super || ''
-  end
-end
-
+#
+# HardRPGCompat.wrap, not a prepend: Weird and Unfortunate Things (issue 66)
+# aliases obtain_escape_code in ATS: Formatting and wraps it again.
 HardRPGCompat.add('unreadable message escape') do
   next false unless Object.const_defined?(:Window_Base) && Window_Base.is_a?(Class) &&
                     Window_Base.method_defined?(:obtain_escape_code)
-  next false if Window_Base.ancestors.include?(HardRPGEscapeCode)
-  Window_Base.prepend(HardRPGEscapeCode)
-  true
+  HardRPGCompat.wrap(Window_Base, :obtain_escape_code) do |stock|
+    proc { |*args, &block| stock.bind_call(self, *args, &block) || '' }
+  end
+end
+
+# Libraries that desktop builds of the engine have and the Vita does not.
+# A script asking for one of them stops with LoadError, and the methods it
+# was going to define are then missing everywhere else: Pokemon Desolation
+# lost its whole last script to `require 'socket'`.
+#
+# socket: the classes exist and every connection fails with SocketError, as
+# on a PC without a network, which such scripts already handle.
+# rubygems: the full library manages installed gems and needs rbconfig, which
+# describes a Ruby installation. Games use it to compare version numbers, so
+# only Gem::Version is loaded, from the copy the game brings.
+# net/...: refused at once, as before; it would only load a lot of code first.
+module HardRPGLibraries
+  def self.provide(name)
+    case name
+    when 'socket', 'socket.so', 'socket.rb' then socket
+    when 'rubygems', 'rubygems.rb' then rubygems
+    when 'discord', 'discord.so' then discord
+    when 'pathname.so' then pathname
+    when %r{\Anet/} then raise LoadError, "cannot load such file -- #{name}"
+    end
+  end
+
+  def self.socket
+    return false if @socket
+    @socket = true
+    define(:SocketError, StandardError)
+    offline = Module.new do
+      %i[new open tcp udp getaddrinfo gethostbyname].each do |name|
+        define_method(name) { |*, **, &_block| raise SocketError, 'The PS Vita version of this game plays offline' }
+      end
+    end
+    define(:BasicSocket, IO)
+    define(:Socket, BasicSocket).define_singleton_method(:gethostname) { 'localhost' }
+    define(:IPSocket, BasicSocket)
+    { TCPSocket: IPSocket, UDPSocket: IPSocket }.each { |name, parent| define(name, parent) }
+    define(:TCPServer, TCPSocket)
+    [BasicSocket, Socket, IPSocket, TCPSocket, UDPSocket, TCPServer].each { |c| c.extend(offline) }
+    true
+  end
+
+  # gems/discord.so (Reborn, Rejuvenation) shows the game in Discord on a PC. Its library cannot be
+  # loaded here and stopped the start. This one is never connected and does nothing.
+  def self.discord
+    return false if defined?(::Discord)
+    Object.const_set(:Discord, Module.new do
+      def self.connected? = false
+      def self.method_missing(*, **) = nil
+      def self.respond_to_missing?(*) = true
+    end)
+    true
+  end
+
+  # The compiled half of Ruby's pathname library, for games that bring the other half (stdlib/pathname.rb):
+  # Rejuvenation's New Game looks for the saves of its sister games with it and stopped on a black screen.
+  def self.pathname
+    return false if defined?(::Pathname)
+    Object.const_set(:Pathname, Class.new do
+      def initialize(path)
+        path = path.to_path if path.respond_to?(:to_path)
+        raise TypeError, "no implicit conversion of #{path.class} into String" unless path.is_a?(String)
+        raise ArgumentError, 'pathname contains null byte' if path.include?("\0")
+        @path = path.dup
+      end
+      def to_s = @path.dup
+      alias_method :to_path, :to_s
+      def ==(other) = other.is_a?(Pathname) && @path == other.to_s
+      alias_method :===, :==
+      alias_method :eql?, :==
+      def hash = @path.hash
+      def <=>(other) = other.is_a?(Pathname) ? @path.tr('/', "\0") <=> other.to_s.tr('/', "\0") : nil
+      def inspect = "#<Pathname:#{@path}>"
+      def sub(*args, &block) = self.class.new(@path.sub(*args, &block))
+      def sub_ext(ext) = self.class.new(@path.delete_suffix(File.extname(@path)) + ext)
+      def split = File.split(@path).map { |part| self.class.new(part) }
+      def entries = Dir.entries(@path).map { |name| self.class.new(name) }
+      def each_entry(&block) = Dir.foreach(@path) { |name| block.call(self.class.new(name)) }
+      def mkdir(*args) = Dir.mkdir(@path, *args)
+      def rmdir = Dir.rmdir(@path)
+      def delete = File.directory?(@path) ? Dir.rmdir(@path) : File.delete(@path)
+      alias_method :unlink, :delete
+      def rename(to) = File.rename(@path, to)
+      def open(*args, &block) = File.open(@path, *args, &block)
+      def fnmatch?(pattern, *args) = File.fnmatch?(pattern, @path, *args)
+      %i[basename dirname expand_path realpath].each do |name|
+        define_method(name) { |*args| self.class.new(File.send(name, @path, *args)) }
+      end
+      %i[exist? file? directory? zero? size size? readable? writable? extname mtime atime ctime stat read
+         binread write binwrite readlines].each do |name|
+        define_method(name) { |*args, **options| File.send(name, @path, *args, **options) }
+      end
+      def self.glob(*args) = Dir.glob(*args).map { |path| new(path) }
+      def self.getwd = new(Dir.getwd)
+      singleton_class.alias_method :pwd, :getwd
+    end)
+    Kernel.send(:define_method, :Pathname) { |path| path.is_a?(::Pathname) ? path : ::Pathname.new(path) }
+    Kernel.send(:private, :Pathname)
+    true
+  end
+
+  # A class the game already wrote itself is left alone.
+  def self.define(name, parent)
+    return Object.const_get(name) if Object.const_defined?(name)
+    Object.const_set(name, Class.new(parent))
+  end
+
+  # nil when the game brings no copy: the engine's own answer stands.
+  def self.rubygems
+    return false if defined?(::Gem::Version)
+    file = $LOAD_PATH.map { |dir| File.expand_path('rubygems/version.rb', dir.to_s) }.find { |path| File.file?(path) }
+    return nil unless file
+    Object.const_set(:Gem, Module.new) unless defined?(::Gem)
+    require file
+  end
+end
+
+if defined?(System) && System.respond_to?(:vita_pad_script)
+  module Kernel
+    alias_method :__hardrpg_require, :require
+    def require(name)
+      answer = HardRPGLibraries.provide(name)
+      answer.nil? ? __hardrpg_require(name) : answer
+    end
+    module_function :require, :__hardrpg_require
+  end
 end

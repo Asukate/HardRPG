@@ -16,6 +16,8 @@
 #include <typeinfo>
 #include <sys/stat.h>
 #include <cxxabi.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/threadmgr.h>
 
 extern "C" void __real__exit(int status);
@@ -90,7 +92,46 @@ void writeReport(int status) {
         previousTerminate();
     std::abort();
 }
+
+/* Finding freezes: with ux0:/data/hardrpg/hang-dump.flag on the card, a game that has not drawn a
+ * frame for HANG_SECONDS is crashed on purpose, so that the system writes a dump with the stack of
+ * every thread. Without the file no thread is made. */
+constexpr unsigned HANG_SECONDS = 20;
+std::atomic<unsigned> frames{0};
+std::atomic<int> watching{0};
+
+int watchFrames(SceSize, void *) {
+    unsigned last = 0, still = 0;
+    for (;;) {
+        sceKernelDelayThread(1000 * 1000);
+        const unsigned now = frames.load(std::memory_order_relaxed);
+        still = (now == last || !armed.load()) ? (armed.load() ? still + 1 : 0) : 0;
+        last = now;
+        if (now < 120 || still < HANG_SECONDS)
+            continue;
+        char text[96];
+        const int n = snprintf(text, sizeof(text), "no frame for %u s after frame %u\n", still, now);
+        const SceUID f = sceIoOpen("ux0:/data/hardrpg/hang.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+        if (f >= 0) {
+            sceIoWrite(f, text, n);
+            sceIoClose(f);
+        }
+        *reinterpret_cast<volatile unsigned *>(4) = 0x48414E47; /* "HANG" */
+    }
+    return 0;
+}
+
+void watchStart() {
+    SceIoStat st;
+    if (watching.exchange(1) || sceIoGetstat("ux0:/data/hardrpg/hang-dump.flag", &st) < 0)
+        return;
+    const SceUID t = sceKernelCreateThread("hang watch", watchFrames, 64, 0x4000, 0, 0, nullptr);
+    if (t >= 0)
+        sceKernelStartThread(t, 0, nullptr);
+}
 } // namespace
+
+extern "C" void vitaHangTick(void) { frames.fetch_add(1, std::memory_order_relaxed); }
 
 extern "C" void __wrap__exit(int status) {
     writeReport(status);
@@ -104,6 +145,7 @@ void vitaExitGuardArm() {
     std::terminate_handler old = std::set_terminate(onTerminate);
     if (old != onTerminate)
         previousTerminate = old;
+    watchStart();
 }
 
 void vitaExitGuardDisarm() { armed.store(0); }

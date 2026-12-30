@@ -662,7 +662,11 @@ struct WindowVXPrivate
 		if (cursorVert.count() == 0)
 			return;
 
-		Vec4 color(1, 1, 1, cursorAlpha[cursorAlphaIdx] / 255.0f);
+		/* RGSS2 and RGSS3 subtract the missing contents opacity from the
+		 * cursor's own, so a window with contents_opacity 0 shows no cursor
+		 * (measured on Windows; opacity and back_opacity do not matter) */
+		const int alpha = std::max(0, cursorAlpha[cursorAlphaIdx] - (255 - contentsOpacity.unNorm));
+		Vec4 color(1, 1, 1, alpha / 255.0f);
 
 		for (size_t i = 0; i < cursorVert.count(); ++i)
 			Quad::setColor(&cursorVert.vertices[i*4], color);
@@ -1111,6 +1115,7 @@ void WindowVX::setContentsOpacity(int value)
 
 	p->contentsOpacity = value;
 	p->contentsQuad.setColor(Vec4(1, 1, 1, p->contentsOpacity.norm));
+	p->updateCursorAlpha();
 }
 
 void WindowVX::setOpenness(int value)

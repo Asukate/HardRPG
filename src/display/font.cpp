@@ -27,6 +27,7 @@
 #include "boost-hash.h"
 #include "util.h"
 #include "config.h"
+#include "mkxp_player.h"
 #include "encoding.h"
 #include "vita_diagnostic.h"
 #include "core-font-vdmx.h"
@@ -220,6 +221,7 @@ struct SharedFontStatePrivate
     std::string defaultFamily;
 
 	float fontScale;
+	int player; /* MkxpPlayer::Kind */
 	bool fontKerning;
 	int fontHinting;
 };
@@ -248,6 +250,10 @@ SharedFontState::SharedFontState(const Config &conf)
 	{
 		p->fontScale = 1.0f;
 	}
+	p->player = conf.fontPlayer;
+	/* mkxp-z before 2.4 opened every font at 0.9 of the asked size. */
+	if (p->player == MkxpPlayer::Old && conf.fontScale < 0.1f)
+		p->fontScale = 0.9f;
 	p->fontKerning = conf.fontKerning;
 	p->fontHinting = conf.fontHinting;
 }
@@ -995,11 +1001,10 @@ TTF_Font *SharedFontState::getFont(std::string family,
 {
 	vitaDiagLog("FONT", "get_begin family=%s size=%d hires=%.2f outline=%d",
 	            family.c_str(), size, hiresMult, outline_size);
-	std::transform(family.begin(), family.end(), family.begin(),
-		[](unsigned char c){ return std::tolower(c); });
-
 	if (family.empty())
 		family = p->defaultFamily;
+	std::transform(family.begin(), family.end(), family.begin(),
+		[](unsigned char c){ return std::tolower(c); });
 
 	/* Check for substitutions */
 	if (p->subs.contains(family))
@@ -1158,10 +1163,13 @@ TTF_Font *SharedFontState::getFont(std::string family,
 			double winCell = double(size) * p->fontScale * hiresMult;
 			Font_Container c = { 0 };
 			c.font = font;
-			c.ppem = load_VDMX(&c, size);
+			if (p->player == MkxpPlayer::Old)
+				c.ppem = size;
+			else
+				c.ppem = load_VDMX(&c, size);
 			if (c.ppem)
 				winCell = 0;
-			if (!c.ppem && (c.ppem = stand_in_VDMX(&c, size)))
+			if (!c.ppem && p->player == MkxpPlayer::None && (c.ppem = stand_in_VDMX(&c, size)))
 				winCell = -1;
 			if (!c.ppem)
 				c.ppem = calc_ppem_for_height( &c, size );
@@ -1184,7 +1192,9 @@ TTF_Font *SharedFontState::getFont(std::string family,
 #ifdef __vita__
 				/* Liberation stand-ins keep FreeType's widths: Windows takes
 				 * the real font's hdmx widths, which they do not have. */
-				if (winCell >= 0)
+				if (p->player != MkxpPlayer::None)
+					; /* mkxp-z takes the widths from FreeType */
+				else if (winCell >= 0)
 					vitaTtfUseWindowsAdvances(font, winCell);
 				else
 					useStandInWidths(font, ppemMult);
@@ -1541,7 +1551,18 @@ bool Font::doesExist(const char *name)
 	if (!name)
 		return false;
 
-	return shState->fontState().fontPresent(name);
+	if (shState->fontState().fontPresent(name))
+		return true;
+
+	/* The fonts RPG Maker installs with its RTP. The standard Japanese VX
+	 * start script quits when Font.exist?("UmePlus Gothic") is false (#107);
+	 * without the RTP the text is drawn with the default face. */
+	std::string family(name);
+	std::transform(family.begin(), family.end(), family.begin(),
+		[](unsigned char c){ return std::tolower(c); });
+	if (rgssVer == 2)
+		return family == "umeplus gothic" || family == "umeplus p gothic";
+	return rgssVer >= 3 && family == "vl gothic";
 }
 
 Font::Font(const std::vector<std::string> *names,

@@ -26,6 +26,7 @@
 #include "table.h"
 
 #include "sharedstate.h"
+#include "graphics.h"
 #include "config.h"
 #include "debugwriter.h"
 #include "glstate.h"
@@ -80,11 +81,17 @@ static const int atAreaW = autotileW * atFrames;
 
 static const int tsLaneW = tilesetW / 1;
 
-/* Map viewport size */
-static const int viewpW = 21;
-static const int viewpH = 16;
+/* Maximum map viewport size in tiles (covers up to 960x544+). Actual
+ * active bounds are derived from sceneGeo.rect in updateSceneGeometry. */
+bool g_tilemapScrollFast = true;
+uint64_t g_tmQuadRebuilds = 0;
+uint64_t g_tmVboUploads = 0;
 
-static const size_t zlayersMax = viewpH + 5;
+static const int tileMarginFast = 2;
+static const int maxViewpW = 36;
+static const int maxViewpH = 24;
+
+static const size_t zlayersMax = maxViewpH + 6;
 
 /* Vocabulary:
  *
@@ -242,6 +249,7 @@ struct ZLayer : public ViewportElement
 
 	void initUpdateZ();
 	void finiUpdateZ(ZLayer *prev);
+	void updateZFast();
 
 	ABOUT_TO_ACCESS_NOOP
 };
@@ -313,8 +321,14 @@ struct TilemapPrivate
 	FBO::ID vitaAtlasCallerFbo;
 #endif
 
-	/* Map viewport position */
+	/* Map viewport position and active tile span */
 	Vec2i viewpPos;
+	int baseViewpW;
+	int baseViewpH;
+	int tileMargin;
+	int viewpW;
+	int viewpH;
+	bool bufPosValid;
 
 	/* Ground layer vertices */
 	SVVector groundVert;
@@ -322,15 +336,21 @@ struct TilemapPrivate
 	/* ZLayer vertices */
 	SVVector zlayerVert[zlayersMax];
 
+	/* Single contiguous staging buffer for VBO upload */
+	SVVector uploadStaging;
+
 	/* Base quad indices of each zlayer
 	 * in the shared buffer */
 	size_t zlayerBases[zlayersMax+1];
 
-	/* Shared buffers for all tiles */
+	/* Shared buffers for all tiles (3-slot ring avoids updating an in-flight VBO) */
+	static const size_t vboRingSize = 3;
 	struct
 	{
-		GLMeta::VAO vao;
-		VBO::ID vbo;
+		GLMeta::VAO vaos[vboRingSize];
+		VBO::ID vbos[vboRingSize];
+		size_t vboCaps[vboRingSize];
+		size_t ringIdx;
 		bool animated;
 
 		/* Animation state */
@@ -396,6 +416,12 @@ struct TilemapPrivate
 	      mapData(0),
 	      priorities(0),
 	      visible(true),
+	      baseViewpW(21),
+	      baseViewpH(16),
+	      tileMargin(0),
+	      viewpW(21),
+	      viewpH(16),
+	      bufPosValid(false),
 	      flashAlphaIdx(0),
 	      atlasSizeDirty(false),
 	      atlasDirty(false),
@@ -417,16 +443,21 @@ struct TilemapPrivate
 		atlas.packed = false;
 
 		tiles.animated = false;
-		tiles.aniIdx = 0;
+		tiles.aniIdx = shState->graphics().getFrameCount() % (atFrameDur * 840);
 
 		/* Init tile buffers */
-		tiles.vbo = VBO::gen();
+		tiles.ringIdx = 0;
+		for (size_t i = 0; i < vboRingSize; ++i)
+		{
+			tiles.vbos[i] = VBO::gen();
+			tiles.vboCaps[i] = 0;
 
-		GLMeta::vaoFillInVertexData<SVertex>(tiles.vao);
-		tiles.vao.vbo = tiles.vbo;
-		tiles.vao.ibo = shState->globalIBO().ibo;
+			GLMeta::vaoFillInVertexData<SVertex>(tiles.vaos[i]);
+			tiles.vaos[i].vbo = tiles.vbos[i];
+			tiles.vaos[i].ibo = shState->globalIBO().ibo;
 
-		GLMeta::vaoInit(tiles.vao);
+			GLMeta::vaoInit(tiles.vaos[i]);
+		}
 
 		elem.ground = new GroundLayer(this, viewport);
 
@@ -449,8 +480,11 @@ struct TilemapPrivate
 		shState->releaseAtlasTex(atlas.gl);
 
 		/* Destroy tile buffers */
-		GLMeta::vaoFini(tiles.vao);
-		VBO::del(tiles.vbo);
+		for (size_t i = 0; i < vboRingSize; ++i)
+		{
+			GLMeta::vaoFini(tiles.vaos[i]);
+			VBO::del(tiles.vbos[i]);
+		}
 
 		/* Disconnect signal handlers */
 		tilesetCon.disconnect();
@@ -492,14 +526,15 @@ struct TilemapPrivate
 		                (size_t)atlas.size.x * atlas.size.y * 4 > packAtlasBytes))
 			packUsedRows();
 
-		if (atlas.size.x < 0)
+		if (mapData && atlas.size.x < 0)
 			throw Exception(Exception::MKXPError,
 		                    "Cannot allocate big enough texture for tileset atlas");
 	}
 
 	/* A whole-tileset atlas larger than this packs only the rows in use.
-	 * Exit Fate's world map tileset is 256x14784: a 1280x4096 atlas (20 MB)
-	 * for a map that uses 40 of its 462 rows (issue 31). */
+	 * Exit Fate's world map tileset is 256x14784, and Pokemon Essentials
+	 * outdoor tilesets reach 256x35616: packing only used rows keeps VRAM
+	 * usage to a couple megabytes per map. */
 	static const size_t packAtlasBytes = 8u * 1024 * 1024;
 
 	/* Lay out only the tileset rows the map data uses, in tileset order.
@@ -634,6 +669,22 @@ struct TilemapPrivate
 	void updateSceneGeometry(const Scene::Geometry &geo)
 	{
 		elem.sceneGeo = geo;
+		const int bw = geo.rect.w > 0 ? (geo.rect.w + 31) / 32 + 1 : 21;
+		const int bh = geo.rect.h > 0 ? (geo.rect.h + 31) / 32 + 1 : 16;
+		const int m = g_tilemapScrollFast ? tileMarginFast : 0;
+		const int nw = clamp(bw + 2 * m, 1, maxViewpW);
+		const int nh = clamp(bh + 2 * m, 1, maxViewpH);
+		baseViewpW = bw;
+		baseViewpH = bh;
+		if (nw != viewpW || nh != viewpH || m != tileMargin)
+		{
+			tileMargin = m;
+			viewpW = nw;
+			viewpH = nh;
+			bufPosValid = false;
+			buffersDirty = true;
+			updateFlashMapViewport();
+		}
 		mapViewportDirty = true;
 	}
 
@@ -1432,6 +1483,8 @@ struct TilemapPrivate
 
 	void uploadBuffers()
 	{
+		++g_tmQuadRebuilds;
+
 		/* Calculate total quad count */
 		size_t groundQuadCount = groundVert.size() / 4;
 		size_t quadCount = groundQuadCount;
@@ -1444,29 +1497,76 @@ struct TilemapPrivate
 
 		zlayerBases[zlayersMax] = quadCount;
 
-		VBO::bind(tiles.vbo);
-		VBO::allocEmpty(quadDataSize(quadCount));
-
-		VBO::uploadSubData(0, quadDataSize(groundQuadCount), dataPtr(groundVert));
-
-		for (size_t i = 0; i < zlayersMax; ++i)
+		const size_t totalBytes = quadDataSize(quadCount);
+		if (g_tilemapScrollFast)
 		{
-			if (zlayerVert[i].empty())
-				continue;
+			tiles.ringIdx = (tiles.ringIdx + 1) % vboRingSize;
+			VBO::ID &curVbo = tiles.vbos[tiles.ringIdx];
+			size_t &curCap = tiles.vboCaps[tiles.ringIdx];
 
-			VBO::uploadSubData(quadDataSize(zlayerBases[i]),
-			                   quadDataSize(zlayerSize(i)), dataPtr(zlayerVert[i]));
+			if (quadCount > 0)
+			{
+				uploadStaging.resize(quadCount * 4);
+				SVertex *dst = dataPtr(uploadStaging);
+				if (!groundVert.empty())
+				{
+					memcpy(dst, dataPtr(groundVert), groundVert.size() * sizeof(SVertex));
+					dst += groundVert.size();
+				}
+				for (size_t i = 0; i < zlayersMax; ++i)
+				{
+					if (!zlayerVert[i].empty())
+					{
+						memcpy(dst, dataPtr(zlayerVert[i]), zlayerVert[i].size() * sizeof(SVertex));
+						dst += zlayerVert[i].size();
+					}
+				}
+
+				VBO::bind(curVbo);
+				if (totalBytes > curCap)
+				{
+					VBO::uploadData(totalBytes, dataPtr(uploadStaging), GL_DYNAMIC_DRAW);
+					curCap = totalBytes;
+				}
+				else
+				{
+					VBO::uploadSubData(0, totalBytes, dataPtr(uploadStaging));
+				}
+				VBO::unbind();
+				++g_tmVboUploads;
+			}
 		}
+		else
+		{
+			tiles.ringIdx = 0;
+			VBO::bind(tiles.vbos[0]);
+			VBO::allocEmpty(totalBytes);
+			tiles.vboCaps[0] = totalBytes;
 
-		VBO::unbind();
+			VBO::uploadSubData(0, quadDataSize(groundQuadCount), dataPtr(groundVert));
+			++g_tmVboUploads;
+
+			for (size_t i = 0; i < zlayersMax; ++i)
+			{
+				if (zlayerVert[i].empty())
+					continue;
+
+				VBO::uploadSubData(quadDataSize(zlayerBases[i]),
+				                   quadDataSize(zlayerSize(i)), dataPtr(zlayerVert[i]));
+				++g_tmVboUploads;
+			}
+
+			VBO::unbind();
+		}
 
 		/* Ensure global IBO size */
 		shState->ensureQuadIBO(quadCount);
 
 		vitaDiagLog("TMXP", "quads ground=%u total=%u vbo=%u",
 		            (unsigned)groundQuadCount, (unsigned)quadCount,
-		            (unsigned)quadDataSize(quadCount));
+		            (unsigned)totalBytes);
 
+#ifdef MKXPZ_VITA_DIAGNOSTICS
 		/* TMXP: vertex ground truth. Rug quads have UV-Y in atlas row 2
 		 * (256-384); the Map006 hole sits at map pixels x 320-512, y 224-352. */
 		{
@@ -1495,6 +1595,7 @@ struct TilemapPrivate
 			vitaDiagLog("TMXP", "vertfnv=%08x rugquads=%u holequads=%u",
 			            h, (unsigned)rugQuads, (unsigned)holeQuads);
 		}
+#endif
 	}
 
 	void bindShader(ShaderBase *&shaderVar)
@@ -1585,6 +1686,13 @@ struct TilemapPrivate
 		if (elem.activeLayers == 0)
 			return;
 
+		if (g_tilemapScrollFast)
+		{
+			for (size_t i = 0; i < elem.activeLayers; ++i)
+				elem.zlayers[i]->updateZFast();
+			return;
+		}
+
 		for (size_t i = 0; i < elem.activeLayers; ++i)
 			elem.zlayers[i]->initUpdateZ();
 
@@ -1642,17 +1750,30 @@ struct TilemapPrivate
 
 	void updateMapViewport()
 	{
+		const int wantMargin = g_tilemapScrollFast ? tileMarginFast : 0;
+		if (wantMargin != tileMargin)
+		{
+			tileMargin = wantMargin;
+			viewpW = clamp(baseViewpW + 2 * tileMargin, 1, maxViewpW);
+			viewpH = clamp(baseViewpH + 2 * tileMargin, 1, maxViewpH);
+			bufPosValid = false;
+			buffersDirty = true;
+		}
+
 		const Vec2i combOrigin = origin + elem.sceneGeo.orig;
 		const Vec2i mvpPos = getTilePos(combOrigin);
 
-		if (mvpPos != viewpPos)
+		if (!bufPosValid ||
+		    mvpPos.x < viewpPos.x || mvpPos.x > viewpPos.x + 2 * tileMargin ||
+		    mvpPos.y < viewpPos.y || mvpPos.y > viewpPos.y + 2 * tileMargin)
 		{
-			viewpPos = mvpPos;
+			viewpPos = mvpPos - Vec2i(tileMargin, tileMargin);
+			bufPosValid = true;
 			buffersDirty = true;
 			updateFlashMapViewport();
 		}
 
-		dispPos = elem.sceneGeo.rect.pos() - wrap(combOrigin, 32);
+		dispPos = elem.sceneGeo.rect.pos() - (combOrigin - viewpPos * 32);
 	}
 
 	static bool graphicsOutOfMemory(const Exception &e)
@@ -1791,12 +1912,12 @@ void GroundLayer::draw()
 
 	glState.blendMode.pushSet(p->blendType);
 
-	GLMeta::vaoBind(p->tiles.vao);
+	GLMeta::vaoBind(p->tiles.vaos[p->tiles.ringIdx]);
 
 	shader->setTranslation(p->dispPos);
 	drawInt();
 
-	GLMeta::vaoUnbind(p->tiles.vao);
+	GLMeta::vaoUnbind(p->tiles.vaos[p->tiles.ringIdx]);
 
 	p->flashMap.draw(flashAlpha[p->flashAlphaIdx] / 255.f, p->dispPos);
 
@@ -1845,12 +1966,12 @@ void ZLayer::draw()
 
 	glState.blendMode.pushSet(p->blendType);
 
-	GLMeta::vaoBind(p->tiles.vao);
+	GLMeta::vaoBind(p->tiles.vaos[p->tiles.ringIdx]);
 
 	shader->setTranslation(p->dispPos);
 	drawInt();
 
-	GLMeta::vaoUnbind(p->tiles.vao);
+	GLMeta::vaoUnbind(p->tiles.vaos[p->tiles.ringIdx]);
 
 	glState.blendMode.pop();
 }
@@ -1878,6 +1999,15 @@ void ZLayer::finiUpdateZ(ZLayer *prev)
 		scene->insertAfter(*this, *prev);
 	else
 		scene->insert(*this);
+}
+
+void ZLayer::updateZFast()
+{
+	int nz = calculateZ(p, index);
+	if (nz == z)
+		return;
+	z = nz;
+	scene->reinsert(*this);
 }
 
 void Tilemap::Autotiles::set(int i, Bitmap *bitmap)
@@ -2013,6 +2143,10 @@ void Tilemap::setMapData(Table *value)
 
 	if (!value)
 		return;
+
+	if (p->tileset && (p->atlas.packed || p->atlas.size.x < 0 ||
+	                   (size_t)p->atlas.size.x * p->atlas.size.y * 4 > TilemapPrivate::packAtlasBytes))
+		p->invalidateAtlasSize();
 
 	p->invalidateBuffers();
 	p->mapDataCon.disconnect();

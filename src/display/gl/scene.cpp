@@ -74,10 +74,50 @@ void Scene::insertAfter(SceneElement &element, SceneElement &after)
 	elements.append(element.link);
 }
 
+extern bool g_tilemapScrollFast;
+
 void Scene::reinsert(SceneElement &element)
 {
+	if (!g_tilemapScrollFast || !element.link.next || !element.link.prev)
+	{
+		elements.remove(element.link);
+		insert(element);
+		return;
+	}
+
+	IntruListLink<SceneElement> *sentinel = elements.end();
+	IntruListLink<SceneElement> *prev = element.link.prev;
+	IntruListLink<SceneElement> *next = element.link.next;
+	const bool afterPrev = (prev == sentinel) || (*prev->data < element);
+	const bool beforeNext = (next == sentinel) || (element < *next->data);
+	if (afterPrev && beforeNext)
+		return;
+
 	elements.remove(element.link);
-	insert(element);
+	if (!beforeNext)
+	{
+		for (IntruListLink<SceneElement> *iter = next; iter != sentinel; iter = iter->next)
+		{
+			if (element < *iter->data)
+			{
+				elements.insertBefore(element.link, *iter);
+				return;
+			}
+		}
+		elements.append(element.link);
+	}
+	else
+	{
+		for (IntruListLink<SceneElement> *iter = prev; iter != sentinel; iter = iter->prev)
+		{
+			if (*iter->data < element)
+			{
+				elements.insertBefore(element.link, *iter->next);
+				return;
+			}
+		}
+		elements.prepend(element.link);
+	}
 }
 
 void Scene::notifyGeometryChange()

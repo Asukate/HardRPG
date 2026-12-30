@@ -314,6 +314,9 @@ static void setupWindowIcon(const Config &conf, SDL_Window *win) {
   }
 }
 
+#ifdef __vita__
+#include "vita_deep_paths.h"
+#endif
 int main(int argc, char *argv[]) {
 #ifdef __vita__
     /*
@@ -322,6 +325,8 @@ int main(int argc, char *argv[]) {
      */
     if (vitaHandleLiveAreaLaunch())
         return 0;
+    /* A game folder a crashed run left at its short path goes back first. */
+    vitaDeepPathsRecover();
     vitaStartupTimerInit();
     /* The launcher and every game run at the Vita's full clocks, whether or
      * not the system has an overclocking plugin (EasyRPG asks for the same). */
@@ -784,6 +789,7 @@ int main(int argc, char *argv[]) {
             const bool returningToPicker = playingGame || eventThread.returnToLauncherRequested();
             vitaStartupTimerMark("shutdown_restart");
             vitaStartupTimerKeep();
+            vitaDeepPathsRestore();
             sceAppMgrLoadExec("app0:/eboot.bin", returningToPicker ? returnArgs : nullptr, nullptr);
         }
         else if (protoPick)

@@ -13,16 +13,38 @@
 #
 # Set $hardrpg_xp_tile_keep = false or $hardrpg_xp_weather_cache = false in a per-game shim to
 # turn either off.
+# alias_method that skips methods a game prepended (module + super): aliasing a prepended method
+# and redefining it in the class makes the two call each other until the stack runs out.
+unless defined?(HardRPGAlias)
+  module HardRPGAlias
+    def self.own(klass, new_name, name)
+      prepended = klass.ancestors.take_while { |m| !m.equal?(klass) }
+      m = klass.instance_method(name)
+      m = m.super_method while m && prepended.include?(m.owner)
+      return klass.send(:alias_method, new_name, name) if m.nil? || m.owner.equal?(klass) && prepended.empty?
+      klass.send(:define_method, new_name, m)
+    end
+  end
+end
+
 module HardRPGXPTileKeep
   @held = []
   @deferring = false
+  @multi_map = false
+  @in_transfer = 0
+  @creating = 0
 
   # Extended onto a tileset or autotile image: while a Spriteset_Map is being disposed, its
-  # dispose only marks the image as held.
+  # dispose only records the image as held. Refcounted BitmapWrapper objects (Essentials'
+  # BitmapCache) may be disposed once per connected map, so every deferred dispose is recorded.
   module Hold
     def dispose
       return super unless HardRPGXPTileKeep.deferring
-      HardRPGXPTileKeep.held << self unless HardRPGXPTileKeep.held.any? { |b| b.equal?(self) }
+      if respond_to?(:addRef)
+        HardRPGXPTileKeep.held << self
+      else
+        HardRPGXPTileKeep.held << self unless HardRPGXPTileKeep.held.any? { |b| b.equal?(self) }
+      end
     end
   end
 
@@ -31,25 +53,131 @@ module HardRPGXPTileKeep
     attr_reader :held, :status
 
     def images(tilemap)
-      return [] unless tilemap.is_a?(Tilemap) && !tilemap.disposed?
-      [tilemap.tileset, *(0..6).map { |i| tilemap.autotiles[i] }].select do |b|
-        b.is_a?(Bitmap) && !b.disposed?
+      # Only Essentials wraps its tilemap in a class of its own (TilemapLoader); elsewhere another
+      # class's images are its own business.
+      return [] unless tilemap.is_a?(Tilemap) ||
+                       @multi_map && tilemap.respond_to?(:tileset) && tilemap.respond_to?(:autotiles)
+      return [] if tilemap.respond_to?(:disposed?) && tilemap.disposed?
+      ts = (tilemap.tileset rescue nil)
+      at = (tilemap.autotiles rescue nil)
+      list = [ts]
+      if at
+        (0..6).each { |i| list << (at[i] rescue nil) }
       end
+      list.select { |b| b.is_a?(Bitmap) && !b.disposed? }
     end
 
-    # Disposes the held images the new spriteset does not use.
+    def defer_dispose?
+      !@multi_map || @in_transfer > 0
+    end
+
+    def enter_transfer
+      @in_transfer += 1
+      yield
+    ensure
+      @in_transfer -= 1
+      release([]) if @in_transfer == 0 && !@held.empty?
+    end
+
+    # Before the maps of a transfer are drawn: held images they will not take from the game's image
+    # cache go now, as without this script, so old and new tilesets are not in memory together.
+    # Reborn, Rejuvenation and Desolation empty the cache at each transfer: nothing is kept there.
+    def release_unneeded
+      return if @held.empty?
+      wanted = wanted_names
+      keep = []
+      caches = [(RPG::Cache if defined?(RPG::Cache)), (BitmapCache if defined?(BitmapCache))].compact
+      caches.map { |c| c.instance_variable_get(:@cache) }.uniq(&:__id__).each do |cache|
+        next unless cache.respond_to?(:keys)
+        cache.keys.each do |key|
+          path = key.is_a?(Array) ? key.find { |k| k.is_a?(String) } : key
+          next unless path.is_a?(String) && wanted.include?(plain_name(path))
+          image = cache[key]
+          keep << image if image && @held.any? { |b| b.equal?(image) }
+        end
+      end
+      kept, gone = @held.partition { |b| keep.any? { |k| k.equal?(b) } }
+      @held = kept
+      gone.each { |b| b.dispose unless b.disposed? }
+    rescue StandardError
+      release([])
+    end
+
+    def wanted_names
+      names = {}
+      ($MapFactory.maps rescue []).each do |map|
+        [map.tileset_name, *map.autotile_names].each { |n| names[plain_name(n)] = true if n.is_a?(String) && !n.empty? }
+      end
+      names
+    end
+
+    def plain_name(path)
+      path.tr('\\', '/').split('/').last.to_s.sub(/\.(?:png|gif|jpe?g|bmp)\z/, '')
+    end
+
+    def enter_create
+      release_unneeded if @creating == 0
+      @creating += 1
+      yield
+    ensure
+      @creating -= 1
+      release(all_scene_images) if @creating == 0 && !@held.empty?
+    end
+
+    def all_scene_images
+      return [] unless defined?($scene) && $scene
+      sets = ($scene.instance_variable_get(:@spritesets) rescue nil)
+      return [] unless sets.is_a?(Hash)
+      out = []
+      sets.each_value do |ss|
+        tm = (ss.instance_variable_get(:@tilemap) rescue nil)
+        out.concat(images(tm)) if tm
+      end
+      out
+    end
+
+    # Disposes the held images. For refcounted BitmapCache wrappers, every deferred dispose
+    # must be replayed once (reused bitmaps already had addRef called by the new spriteset,
+    # so refcount returns cleanly to its live count; unused ones drop to 0 and free).
     def release(keep)
+      return if @creating > 0
       held, @held = @held, []
-      held.each { |b| b.dispose unless b.disposed? || keep.any? { |k| k.equal?(b) } }
+      held.each do |b|
+        next if b.disposed?
+        if b.respond_to?(:addRef)
+          b.dispose
+        else
+          b.dispose unless keep.any? { |k| k.equal?(b) }
+        end
+      end
     end
 
     def install
       return @status = 'off (disabled)' if $hardrpg_xp_tile_keep == false
       return @status = 'off (not XP)' unless defined?(RPG::Cache) && defined?(Spriteset_Map) && defined?(Tilemap)
+      # Multi-map Essentials games (Scene_Map#disposeSpritesets / createSpritesets / transfer_player)
+      # dispose map spritesets both on map transfer and before battles; only defer across immediate
+      # map transfers so battles keep the full pixel-block budget.
+      if defined?(Scene_Map) &&
+         (Scene_Map.method_defined?(:disposeSpritesets) || Scene_Map.private_method_defined?(:disposeSpritesets)) &&
+         (Scene_Map.method_defined?(:createSpritesets) || Scene_Map.private_method_defined?(:createSpritesets)) &&
+         (Scene_Map.method_defined?(:transfer_player) || Scene_Map.private_method_defined?(:transfer_player))
+        @multi_map = true
+        Scene_Map.class_eval do
+          HardRPGAlias.own(self, :hardrpg_tile_keep_transfer_player, :transfer_player)
+          HardRPGAlias.own(self, :hardrpg_tile_keep_create_spritesets, :createSpritesets)
+          def transfer_player(*args, &block)
+            HardRPGXPTileKeep.enter_transfer { hardrpg_tile_keep_transfer_player(*args, &block) }
+          end
+          def createSpritesets(*args, &block)
+            HardRPGXPTileKeep.enter_create { hardrpg_tile_keep_create_spritesets(*args, &block) }
+          end
+        end
+      end
       # alias_method like the other preloads: mixing prepend with their aliases loops forever.
       Spriteset_Map.class_eval do
-        alias_method :hardrpg_tile_keep_initialize, :initialize
-        alias_method :hardrpg_tile_keep_dispose, :dispose
+        HardRPGAlias.own(self, :hardrpg_tile_keep_initialize, :initialize)
+        HardRPGAlias.own(self, :hardrpg_tile_keep_dispose, :dispose)
         def initialize(*args)
           hardrpg_tile_keep_initialize(*args)
         ensure
@@ -57,15 +185,17 @@ module HardRPGXPTileKeep
         end
 
         def dispose
-          images = HardRPGXPTileKeep.images(@tilemap)
-          images.each { |b| b.extend(HardRPGXPTileKeep::Hold) unless b.is_a?(HardRPGXPTileKeep::Hold) }
-          HardRPGXPTileKeep.deferring = !images.empty?
+          if HardRPGXPTileKeep.defer_dispose?
+            images = HardRPGXPTileKeep.images(@tilemap)
+            images.each { |b| b.extend(HardRPGXPTileKeep::Hold) unless b.is_a?(HardRPGXPTileKeep::Hold) }
+            HardRPGXPTileKeep.deferring = !images.empty?
+          end
           hardrpg_tile_keep_dispose
         ensure
           HardRPGXPTileKeep.deferring = false
         end
       end
-      @status = 'on'
+      @status = @multi_map ? 'on (multi-map)' : 'on'
     end
   end
 end

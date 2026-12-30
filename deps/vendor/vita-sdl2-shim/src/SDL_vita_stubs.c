@@ -27,12 +27,20 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <png.h>
+#include <webp/decode.h>
+#include "hpic.h"
 
 /* JPEG and BMP decode via stb_image, vendored above.
  * Only those decoders are compiled in to keep the stub small; PNG keeps
  * its libpng fast path. */
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_BMP
+/* stb only uses its NEON code when asked. The pixels are the same as without it
+ * (compared on ARM over 1,121 JPEGs from games). The PC's vector code is 2.5 times as fast as
+ * the plain code; the Vita's gain is not measured yet. */
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#define STBI_NEON
+#endif
 /* The Vita toolchain implements stb's TLS through libgcc emutls. On-device
  * JPEG decoding faults in pthread_mutex_unlock on its null emutls_mutex.
  * This shim uses no thread-local flip setters or stb failure-reason API;
@@ -66,6 +74,8 @@
 extern void *vglMalloc(uint32_t size) __attribute__((weak));
 extern void *vglForceAlloc(uint32_t size) __attribute__((weak));
 extern void vglFree(void *addr) __attribute__((weak));
+/* The engine: frees memory set aside for graphics and unused. Non-zero if it did. */
+extern int vitaKernelMakeRoom(void) __attribute__((weak));
 static struct {
     void *ptr;
     int uid; /* kernel block, -1 vitaGL pool, -2 mapped newlib heap */
@@ -279,6 +289,8 @@ static void *vita_big_alloc(size_t size, int zero, int *outside, int reclaim_gpu
         if (vita_block_bytes + whole <= VITA_BLOCK_BUDGET) {
             void *base = NULL;
             int uid = sceKernelAllocMemBlock("hardrpg_pixels", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, whole, NULL);
+            if (uid < 0 && vitaKernelMakeRoom && vitaKernelMakeRoom())
+                uid = sceKernelAllocMemBlock("hardrpg_pixels", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, whole, NULL);
             if (uid >= 0 && sceKernelGetMemBlockBase(uid, &base) >= 0 && base &&
                 vita_block_register(base, uid, whole) >= 0) {
                 vita_blocks_leave();
@@ -950,6 +962,7 @@ static int vita_png_scan_crop(png_structp png, unsigned width, unsigned height,
 }
 
 #define VITA_BAND_ROWS 128
+#define VITA_MAX_TEXTURE 4096 /* a crop or a band becomes one texture */
 
 /* Bands built so far, freed if libpng bails out mid-image. */
 static SDL_VitaImageBands *vita_bands_pending;
@@ -1031,7 +1044,8 @@ static SDL_Surface *vita_png_decode_bands(png_structp png, unsigned width, unsig
             band->height = bottom - top;
             band->ownTop = ownTop;
             band->ownBottom = ownBottom;
-            band->pixels = vita_alloc_pixels((size_t)band->height, (size_t)band->width * 4u,
+            band->pixels = band->width > VITA_MAX_TEXTURE ? NULL :
+                           vita_alloc_pixels((size_t)band->height, (size_t)band->width * 4u,
                                              &band->fromPool, 1);
             if (!band->pixels) {
                 vita_bands_pending = NULL;
@@ -1092,7 +1106,7 @@ static SDL_Surface *vita_png_decode(SDL_RWops *source, size_t size,
     }
     if (setjmp(png_jmpbuf(png))) {
         vita_img_set_error(reader.failed ? "incomplete image stream read" : "PNG decode failed");
-        free(rows); free(scratch);
+        free(rows); vita_big_free(scratch);
         vita_free_bands(vita_bands_pending);
         vita_bands_pending = NULL;
         if (surface) SDL_FreeSurface(surface);
@@ -1131,14 +1145,16 @@ static SDL_Surface *vita_png_decode(SDL_RWops *source, size_t size,
             png_destroy_read_struct(&png, &info, NULL);
             return NULL;
         }
-        scratch = (png_bytep)malloc((size_t)rowbytes * (VITA_BAND_ROWS + 2));
+        /* 1.7 MB for a 3200-wide image: not from the C heap alone, which is
+         * full or in small pieces when an image comes this way. */
+        scratch = (png_bytep)vita_big_alloc((size_t)rowbytes * (VITA_BAND_ROWS + 2), 0, NULL, 1);
         if (!scratch) {
             vita_img_set_error("out of memory allocating PNG bands");
             png_destroy_read_struct(&png, &info, NULL);
             return NULL;
         }
         result = vita_png_decode_bands(png, width, height, scratch);
-        free(scratch); scratch = NULL;
+        vita_big_free(scratch); scratch = NULL;
         if (result)
             png_read_end(png, NULL);
         else
@@ -1149,7 +1165,10 @@ static SDL_Surface *vita_png_decode(SDL_RWops *source, size_t size,
     surface = vita_make_surface(requested ? requested->width : (int)width,
                                 requested ? requested->height : (int)height,
                                 allow_sparse || requested);
-    if (!surface && !requested && allow_sparse && width <= 4096 && height <= 4096 &&
+    /* The image itself may be larger than a texture (Jimmy and the Pulsating
+     * Mass's 6528x2816 character sheet, issue 87): what counts is the size of
+     * the pieces kept. */
+    if (!surface && !requested && allow_sparse && width <= 16384 && height <= 16384 &&
         (size_t)width * height >= 1024u * 1024u && interlace == PNG_INTERLACE_NONE && origin >= 0) {
         SDL_VitaImageCrop crop;
         int found = 0;
@@ -1157,6 +1176,7 @@ static SDL_Surface *vita_png_decode(SDL_RWops *source, size_t size,
         if (scratch) {
             found = vita_png_scan_crop(png, width, height, scratch, &crop);
             if (found) png_read_end(png, NULL);
+            if (found && (crop.width > VITA_MAX_TEXTURE || crop.height > VITA_MAX_TEXTURE)) found = 0;
         }
         free(scratch); scratch = NULL;
         png_destroy_read_struct(&png, &info, NULL);
@@ -1264,6 +1284,63 @@ static SDL_Surface *vita_stb_decode(const unsigned char *data, size_t size, cons
 }
 
 
+/* WebP and the game packer's ready-made pictures (hpic.h), both kept under
+ * their old .png names. They decode straight into the surface. */
+static int vita_is_webp(const unsigned char *data, size_t size) {
+    return size >= 16 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4);
+}
+
+static uint8_t *vita_hpic_rows(void *ctx, int y, int n) {
+    SDL_Surface *surface = (SDL_Surface *)ctx;
+    (void)n;
+    return (uint8_t *)surface->pixels + (size_t)y * surface->pitch;
+}
+
+/* 1 done, 0 damaged, -1 out of memory: WebP needs as much again as the picture to decode. */
+static int vita_webp_decode(const unsigned char *data, size_t size, SDL_Surface *surface) {
+    WebPDecoderConfig config;
+    VP8StatusCode status;
+    if (!WebPInitDecoderConfig(&config)) return 0;
+    config.output.colorspace = MODE_RGBA;
+    config.output.is_external_memory = 1;
+    config.output.u.RGBA.rgba = (uint8_t *)surface->pixels;
+    config.output.u.RGBA.stride = surface->pitch;
+    config.output.u.RGBA.size = (size_t)surface->pitch * surface->h;
+    status = WebPDecode(data, size, &config);
+    WebPFreeDecBuffer(&config.output);
+    return status == VP8_STATUS_OK ? 1 : status == VP8_STATUS_OUT_OF_MEMORY ? -1 : 0;
+}
+
+static SDL_Surface *vita_packed_decode(const unsigned char *data, size_t size) {
+    SDL_Surface *surface;
+    HpicInfo info = {0, 0, 0, 0, 0};
+    const int webp = vita_is_webp(data, size);
+    int ok;
+    if (webp ? !WebPGetInfo(data, size, &info.width, &info.height) : !hpic_info(data, size, &info)) {
+        vita_img_set_error("damaged packed picture");
+        return NULL;
+    }
+    surface = vita_make_surface(info.width, info.height, 0);
+    if (!surface) {
+        vita_image_failure("packed picture", (png_uint_32)info.width, (png_uint_32)info.height, size);
+        vita_img_set_error("out of memory allocating packed picture");
+        return NULL;
+    }
+    if (webp)
+        ok = vita_webp_decode(data, size, surface);
+    else
+        ok = surface->pitch == info.width * 4 && hpic_decode(data, size, 64, vita_hpic_rows, NULL, surface);
+    if (ok <= 0) {
+        /* The engine frees memory and tries again when it reads "out of memory". */
+        if (ok < 0) vita_image_failure("packed picture", (png_uint_32)info.width, (png_uint_32)info.height, size);
+        vita_img_set_error(ok < 0 ? "out of memory decoding packed picture" : webp ? "damaged packed picture" :
+                           "damaged packed picture, or out of memory");
+        SDL_FreeSurface(surface);
+        return NULL;
+    }
+    return surface;
+}
+
 int IMG_Init(int flags) { return flags & (IMG_INIT_PNG | IMG_INIT_JPG); }
 void IMG_Quit(void) {}
 SDL_Surface *IMG_Load(const char *file) {
@@ -1312,6 +1389,8 @@ SDL_Surface *IMG_LoadTyped_RW(SDL_RWops *src, int freesrc, const char *type) {
         surface = vita_stb_decode(data, size, "JPEG");
     else if (vita_is_bmp(data, size))
         surface = vita_stb_decode(data, size, "BMP");
+    else if (vita_is_webp(data, size) || hpic_is(data, size))
+        surface = vita_packed_decode(data, size);
     else {
         vita_img_set_error("not a PNG, JPEG or BMP");
         surface = NULL;

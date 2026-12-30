@@ -83,13 +83,14 @@ if host_system == 'vita'
     vita_threadmgr = compilers['cpp'].find_library('SceKernelThreadMgr_stub', dirs: vita_libdir, static: true, required: true)
     global_dependencies += [vita_gl, vita_mathneon, vita_appmgr, vita_apputil, vita_ctrl, vita_common_dialog, vita_dmac, vita_modulemgr, vita_shacc, vita_shark, vita_threadmgr]
     global_dependencies += compilers['cpp'].find_library('SceTouch_stub', dirs: vita_libdir, static: true, required: true)
+    global_dependencies += compilers['cpp'].find_library('SceMotion_stub', dirs: vita_libdir, static: true, required: true)
     # sceAvPlayer: hardware MP4 playback for RPGXPVideoDecoder.dll games.
     foreach lib : ['SceAvPlayer_stub', 'SceSysmodule_stub']
         global_dependencies += compilers['cpp'].find_library(lib, dirs: vita_libdir, static: true, required: true)
     endforeach
     if get_option('proto_launcher')
         global_dependencies += compilers['cpp'].find_library('curl', dirs: get_option('vita_network_libdir'), static: true, required: true)
-        foreach lib : ['turbojpeg', 'webp', 'sharpyuv', 'mbedtls', 'mbedx509', 'mbedcrypto', 'SceNet_stub', 'SceNetCtl_stub', 'SceRtc_stub', 'ScePower_stub']
+        foreach lib : ['turbojpeg', 'webp', 'sharpyuv', 'zstd', 'mbedtls', 'mbedx509', 'mbedcrypto', 'SceNet_stub', 'SceNetCtl_stub', 'SceRtc_stub', 'ScePower_stub']
             global_dependencies += compilers['cpp'].find_library(lib, dirs: vita_libdir, static: true, required: true)
         endforeach
         global_link_args += '-Wl,--wrap=sceCommonDialogUpdate'
@@ -142,6 +143,7 @@ main_source = files(
     'display/plane.cpp',
     'display/sprite.cpp',
     'display/tilemap.cpp',
+    'display/batched_tilemap.cpp',
     'display/tilemapvx.cpp',
     'display/viewport.cpp',
     'display/window.cpp',
@@ -183,19 +185,25 @@ main_source = files(
 
 if host_system == 'vita'
     main_source += files('vita_video_decoder.cpp')
-    main_source += files('vita_stubs.cpp', 'vita_posix_compat.c', 'vita_pthread_once.c', 'vita_livearea.cpp', 'input/vita_input.cpp', 'vita_error_report.cpp', 'vita_exit_guard.cpp', 'vita_resume.cpp', 'vita_runtime_log.c', 'vita_file_writes.c', 'vita_stat_cache.c', 'vita_boot_pack.c', 'asset_prefetch.cpp')
+    main_source += files('vita_stubs.cpp', 'vita_posix_compat.c', 'vita_pthread_once.c', 'vita_livearea.cpp', 'input/vita_input.cpp', 'vita_error_report.cpp', 'vita_exit_guard.cpp', 'vita_resume.cpp', 'vita_runtime_log.c', 'vita_file_writes.c', 'vita_stat_cache.c', 'vita_boot_pack.c', 'vita_deep_paths.c', 'vita_packed_files.cpp', 'asset_prefetch.cpp')
     global_link_args += '-Wl,--wrap=_write_r'
-    global_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=memalign', '-Wl,--wrap=free', '-Wl,--wrap=malloc_usable_size']
+    global_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=memalign', '-Wl,--wrap=free', '-Wl,--wrap=malloc_usable_size', '-Wl,--wrap=_calloc_r']
     global_link_args += '-Wl,--wrap=select'
     # Every process exit (exit, abort, Ruby exit!) goes through _exit; see vita_exit_guard.cpp.
     global_link_args += '-Wl,--wrap=_exit'
     # File writes, counted so cached folder listings know when to refresh.
     global_link_args += ['-Wl,--wrap=_open_r', '-Wl,--wrap=_rename_r', '-Wl,--wrap=_mkdir_r']
     # stat answered from folder listings held in memory (vita_stat_cache.c).
-    global_link_args += ['-Wl,--wrap=_stat_r', '-Wl,--wrap=_close_r', '-Wl,--wrap=_unlink_r', '-Wl,--wrap=rmdir',
+    global_link_args += ['-Wl,--wrap=_stat_r', '-Wl,--wrap=_close_r', '-Wl,--wrap=_unlink_r', '-Wl,--wrap=rmdir', '-Wl,--wrap=truncate',
                          '-Wl,--wrap=utimes', '-Wl,--wrap=opendir', '-Wl,--wrap=readdir', '-Wl,--wrap=closedir']
+    # Packed games (vita_packed_files.cpp), with the wrappers above and below.
+    global_link_args += ['-Wl,--wrap=rewinddir', '-Wl,--wrap=pread']
     # Boot pack reads (vita_boot_pack.c).
     global_link_args += ['-Wl,--wrap=_read_r', '-Wl,--wrap=_lseek_r', '-Wl,--wrap=_fstat_r']
+    # Deep folder workaround (vita_deep_paths.c).
+    global_link_args += ['-Wl,--wrap=sceIoOpen', '-Wl,--wrap=sceIoDopen', '-Wl,--wrap=sceIoGetstat',
+                         '-Wl,--wrap=sceIoChstat', '-Wl,--wrap=sceIoRename', '-Wl,--wrap=sceIoMkdir',
+                         '-Wl,--wrap=sceIoRmdir', '-Wl,--wrap=sceIoRemove']
     # libstdc++ decides whether threads exist by the address of
     # pthread_cancel, which nothing else links in. Without it std::mutex
     # never locks and shared_ptr and locale counts are not atomic, so the
@@ -204,7 +212,7 @@ if host_system == 'vita'
     if get_option('proto_launcher')
         main_source += files('vita_proto_launcher.cpp')
         global_args += '-DMKXPZ_PROTO_LAUNCHER'
-        main_source += files('native_launcher/model.cpp', 'native_launcher/ui.cpp', 'native_launcher/save_backups.cpp', 'native_launcher/achievements.cpp', 'native_launcher/achievement_fetch.cpp', 'native_launcher/view.cpp', 'native_launcher/home.cpp', 'native_launcher/home_view.cpp', 'native_launcher/image.cpp', 'native_launcher/art_loader.cpp', 'native_launcher/art_fetch.cpp', 'native_launcher/sheet_view.cpp', 'native_launcher/welcome.cpp', 'native_launcher/welcome_view.cpp', 'native_launcher/i18n.cpp', 'native_launcher/runtime.cpp', 'native_launcher/text_input.cpp', 'native_launcher/update_check.cpp', 'native_launcher/theme.cpp', 'native_launcher/launcher_audio.cpp', 'native_launcher/game_menu.cpp', 'native_launcher/keyboard_view.cpp', 'display/vita-stats.cpp')
+        main_source += files('native_launcher/model.cpp', 'native_launcher/ui.cpp', 'native_launcher/save_backups.cpp', 'native_launcher/achievements.cpp', 'native_launcher/achievement_fetch.cpp', 'native_launcher/view.cpp', 'native_launcher/home.cpp', 'native_launcher/storage.cpp', 'native_launcher/storage_view.cpp', 'native_launcher/game_sizes.cpp', 'native_launcher/home_view.cpp', 'native_launcher/image.cpp', 'native_launcher/art_loader.cpp', 'native_launcher/art_fetch.cpp', 'native_launcher/sheet_view.cpp', 'native_launcher/welcome.cpp', 'native_launcher/welcome_view.cpp', 'native_launcher/i18n.cpp', 'native_launcher/runtime.cpp', 'native_launcher/text_input.cpp', 'native_launcher/update_check.cpp', 'native_launcher/theme.cpp', 'native_launcher/launcher_audio.cpp', 'native_launcher/game_menu.cpp', 'native_launcher/keyboard_view.cpp', 'display/vita-stats.cpp')
         global_args += '-DMKXPZ_NATIVE_LAUNCHER'
     endif
     if get_option('vita_diagnostics')

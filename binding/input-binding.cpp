@@ -586,11 +586,24 @@ RB_METHOD(inputVitaControls) {
     rb_ary_push(out,rb_bool_new(p.tapToWalk));
     return out;
 }
+RB_METHOD(inputVitaTapInput) {
+    RB_UNUSED_PARAM;
+    auto &in = shState->input();
+    VALUE out = rb_ary_new_capa(6);
+    rb_ary_push(out, rb_bool_new(in.isTriggered(Input::MouseLeft)));
+    rb_ary_push(out, rb_bool_new(in.isTriggered(Input::MouseRight)));
+    rb_ary_push(out, rb_bool_new(in.isTriggered(Input::B)));
+    rb_ary_push(out, rb_bool_new(in.mouseInWindow()));
+    rb_ary_push(out, INT2FIX(in.mouseX()));
+    rb_ary_push(out, INT2FIX(in.mouseY()));
+    return out;
+}
 #endif
 void inputBindingInit() {
     VALUE module = rb_define_module("Input");
 #ifdef __vita__
     _rb_define_module_function(module,"vita_controls",inputVitaControls);
+    _rb_define_module_function(module,"vita_tap_input",inputVitaTapInput);
 #endif
     
     _rb_define_module_function(module, "delta", inputDelta);

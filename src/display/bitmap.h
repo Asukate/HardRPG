@@ -85,6 +85,7 @@ public:
 	                const Bitmap &source, IntRect sourceRect,
 	                int opacity = 255, bool smooth = false,
 			enum BitmapBltMode mode = NORMAL);
+	void skewRows(const Bitmap &source, double tanAngle);
 
 	void fillRect(int x, int y,
 	              int width, int height,
@@ -146,6 +147,13 @@ public:
 	void drawText(const IntRect &rect,
 	              const char *str, int align = Left);
 
+	bool drawStyledText(const IntRect &rect,
+	                    const char *str, int align,
+	                    const Color *baseColor,
+	                    const Color *shadowColor,
+	                    const int8_t *shadowOffsets,
+	                    int shadowCount);
+
 	IntRect textSize(const char *str);
 
 	DECL_ATTR(Font, Font&)
@@ -174,6 +182,12 @@ public:
 	 * when the sizes differ. False when either side doesn't qualify; the
 	 * caller then uses blt. */
 	bool uploadMemoryRegion(const Bitmap &source, const IntRect &region);
+	/* Shared GPU-backed page cache for sprites sampling from a megaSurface
+	 * (tall tilesets, wide animated battler strips). Returns a cached page
+	 * Bitmap covering `selected` and writes its source-pixel bounds into
+	 * `pageRect`, or nullptr when the selection does not fit in one page. */
+	Bitmap *getMegaPage(const IntRect &selected, IntRect &pageRect);
+	uint32_t megaPageEpoch() const;
 	void ensureNonMega() const;
     void ensureNonAnimated() const;
     void ensureAnimated() const;
@@ -217,6 +231,14 @@ public:
 	int imageBandCount() const;
 	void imageBandRows(int index, int &ownTop, int &ownBottom) const;
 	void bindImageBand(ShaderBase &shader, int index);
+	/* A bitmap stored as a crop or as bands, for drawing without the crop
+	 * uniform: after bindTex with allowImageCrop, bind each piece and draw
+	 * the area it shows with texture coordinates relative to `origin`. All
+	 * other pixels are the background, which is transparent. 0 for a bitmap
+	 * stored whole. */
+	int imagePieceCount() const;
+	void imagePiece(int index, IntRect &shows, Vec2i &origin) const;
+	void bindImagePiece(ShaderBase &shader, int index);
 	/* Draw the visible part of oversized CPU contents with bounded textures.
 	 * Returns false when the ordinary texture path should be used. */
 	bool drawCpuWindow(ShaderBase &shader, const IntRect &visible, float opacity);
@@ -245,6 +267,28 @@ public:
 	/* Parks idle file images (kept in RAM, restored on next use) until this
 	 * much graphics memory is free; returns the bytes parked. Under GFX_LOCK. */
 	static size_t parkForRoom(size_t wantFree, unsigned minIdleFrames);
+	/* Clears TexPool's cache and drains vitaGL's deferred purge ring so
+	 * storage freed by finalizers shows up in vglMemFree() immediately.
+	 * Under GFX_LOCK. */
+	static void drainFreedGpuStorage();
+	/* Off with "gpu-drain" in rgss-off.txt: freed storage then comes back
+	 * over the next frames. */
+	static void setDrainFreedGpu(bool on);
+	/* Off with "blt-no-shown" in rgss-off.txt. */
+	static void setBltNoShown(bool on);
+	/* CPU-side sparse layer compositor: decodes PNGs straight to compact
+	 * non-transparent spans in RAM, composes on CPU, and uploads only the
+	 * finished sheet. Off with "cpu-sheet-compose" in rgss-off.txt. */
+	struct ComposeLayer {
+		std::string filename;
+		Bitmap *bitmap = nullptr;
+		int opacity = 255;
+	};
+	static Bitmap *composeLayers(int width, int height, const std::vector<ComposeLayer> &layers);
+	static bool hasComposePart(const char *filename);
+	static void releaseComposePartCache();
+	static void setCpuSheetCompose(bool on);
+	static bool cpuSheetComposeEnabled();
 	/* Lets go of kept images of 8 MB or more while kernel memory is short (Vita). */
 	static void trimReusedForKernel();
 	static void frameTick();
@@ -260,6 +304,7 @@ public:
     void assumeRubyGC();
 
 private:
+	Bitmap(TEXFBO owned, bool takeOwnership);
 	void releaseResources();
 	sigslot::connection loresDispCon;
 	const char *klassName() const { return "bitmap"; }

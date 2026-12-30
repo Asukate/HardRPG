@@ -45,10 +45,18 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
+#include "vita_packed_files.h"
+
+/* vita_stat_cache.c */
+extern int vitaStatCacheCardStat(struct _reent *, const char *, struct stat *);
+
 extern char *__realpath(const char *path);
 extern int __real__read_r(struct _reent *, int, void *, size_t);
 extern _off_t __real__lseek_r(struct _reent *, int, _off_t, int);
 extern int __real__fstat_r(struct _reent *, int, struct stat *);
+
+/* vita_stat_cache.c: what newlib makes of the card's answer. */
+void vitaStatCacheToStat(const SceIoStat *in, struct stat *out);
 
 #define PACK_DIR "ux0:/data/hardrpg/cache/bootpack-v1"
 #define MEMBER_MAX (256 * 1024)
@@ -771,7 +779,8 @@ int vitaBootPackOpen(struct _reent *r, const char *path, int flags)
     if (m)
     {
         struct stat st;
-        if (stat(path, &st) == 0 && (uint32_t)st.st_size == msize && (int32_t)st.st_mtime == mmtime)
+        /* The size it has now, not the one a packed game is told: fstat gave the other. */
+        if (vitaStatCacheCardStat(r, path, &st) == 0 && (uint32_t)st.st_size == msize && (int32_t)st.st_mtime == mmtime)
         {
             fd = dup(mlate ? lateFd : packFd);
             if (fd >= 0 && fd < MAX_FDS)
@@ -879,6 +888,8 @@ static int copyFromPack(uint32_t off, uint8_t *dst, uint32_t n)
 
 int __wrap__read_r(struct _reent *r, int fd, void *buf, size_t n)
 {
+    if (vitaPackedHas(fd))
+        return vitaPackedRead(r, fd, buf, n);
     if (fd >= 0 && fd < MAX_FDS && fds[fd].kind != FD_NONE)
     {
         lock();
@@ -934,6 +945,8 @@ int __wrap__read_r(struct _reent *r, int fd, void *buf, size_t n)
 
 _off_t __wrap__lseek_r(struct _reent *r, int fd, _off_t off, int whence)
 {
+    if (vitaPackedHas(fd))
+        return (_off_t)vitaPackedSeek(r, fd, off, whence);
     if (fd >= 0 && fd < MAX_FDS && fds[fd].kind == FD_SERVED)
     {
         lock();
@@ -969,6 +982,14 @@ _off_t __wrap__lseek_r(struct _reent *r, int fd, _off_t off, int whence)
 
 int __wrap__fstat_r(struct _reent *r, int fd, struct stat *st)
 {
+    if (vitaPackedHas(fd))
+    {
+        SceIoStat packed;
+        vitaPackedFileSize(fd, &packed);
+        vitaStatCacheToStat(&packed, st);
+        r->_errno = 0;
+        return 0;
+    }
     if (fd >= 0 && fd < MAX_FDS && fds[fd].kind == FD_SERVED)
     {
         lock();

@@ -47,6 +47,8 @@ struct Config {
     bool crashRescue;
     /* CPU speed: the Vita's default clocks instead of full speed (vita-clocks.h). */
     bool powerSaving;
+    /* Compiles busy Ruby methods to machine code (hrpg_sljit.c in the Ruby patch). Off unless switched on. */
+    bool rubyJit;
     /* Power log (ux0:/data/hardrpg/power-log.txt), off unless switched on. */
     bool powerLog;
     /* HardRPG volume boost for this game, in percent (100 = off): the mixer's
@@ -155,6 +157,7 @@ struct Config {
     bool fontKerning;
     int fontHinting;
     int fontHeightReporting;
+    int fontPlayer; /* MkxpPlayer::Kind: whose text sizes the game was made with */
     bool fontOutlineCrop;
     
     std::vector<std::string> rubyLoadpaths;

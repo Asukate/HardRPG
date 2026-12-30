@@ -619,9 +619,9 @@ public:
     py = std::max(0.f, std::min(y, 1.f));
   }
   void reset(unsigned reason = 1) {
-    (void)reason;
     armed = false;
-    run = false;
+    if (reason != 4)
+      run = false;
     previous = 0;
     last = 0;
     rearId = -1;
@@ -640,11 +640,14 @@ public:
       reset();
       return finish();
     }
-    // A gap this long is a load, a menu or a pause: buttons held across it
-    // wait for a release. Shorter gaps are slow frames (battle effects take
-    // 100-450 ms on the Vita) and a press made during one must count.
-    if (last && (s.milliseconds < last || s.milliseconds - last > 600))
-      reset(s.milliseconds < last ? 8 : 4);
+    // A gap this long is a load, a menu or a pause: new presses made across it
+    // wait for a release. Buttons that were already held before a slow frame
+    // or stall (e.g. holding Run across a >600 ms hitch) stay held, and
+    // toggleRun is preserved across slow-frame gaps.
+    if (last && s.milliseconds < last)
+      reset(8);
+    else if (last && s.milliseconds - last > 600 && (s.buttons & ~previous) != 0)
+      reset(4);
     float dt =
         last ? std::min(0.05f, float(s.milliseconds - last) / 1000.f) : 0;
     last = s.milliseconds;

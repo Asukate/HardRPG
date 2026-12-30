@@ -43,5 +43,7 @@ void vitaSetFastForwardHeld(bool held);
 extern unsigned int vitaGameInputTicks;
 extern bool vitaInputAutoUpdate;
 bool vitaFastForwardHeld();
+// Tap-to-walk runtime status: 0 idle/not tried, 1 active, -1 unsupported by game.
+int vitaTapToWalkStatus();
 
 #endif

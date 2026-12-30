@@ -15,6 +15,9 @@ module HardRPGJsonNatives
   METHODS = %i[decode parse next_token parse_object parse_array parse_string parse_number].freeze
   CHECK_CALLS = 6
   CHECK_MAX_BYTES = 8192
+  # Module#name itself: a game module may define its own self.name (The Deed's
+  # Achievements.name(symbol) takes an argument), and mod.name would call that.
+  MODULE_NAME = ::Module.instance_method(:name)
 
   PROBES = [
     '{"a":1,"b":[1,2,3],"c":{"d":"e"}}',
@@ -138,7 +141,7 @@ module HardRPGJsonNatives
   if defined?(TracePoint)
     @trace = TracePoint.new(:class) do |tp|
       mod = tp.self
-      next unless mod.is_a?(Module) && mod.name == 'JSON'
+      next unless ::Module === mod && MODULE_NAME.bind_call(mod) == 'JSON'
       HardRPGJsonNatives.install(mod)
     end
     @trace.enable
