@@ -21,7 +21,28 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
+extern "C" int v8_vita_code_write_pause();
+extern "C" void v8_vita_code_write_resume(int depth);
+
 namespace {
+
+// A thread that has to sleep here must not keep V8's code window to itself:
+// the thread it waits for may need it (v8/vita-src/code_write_lock.h). Write
+// access comes back when the wait is over.
+class SleepWithoutCodeWrite {
+public:
+    ~SleepWithoutCodeWrite() { if (depth_ > 0) v8_vita_code_write_resume(depth_); }
+    void sleep(unsigned us) {
+        if (!checked_) {
+            checked_ = true;
+            depth_ = v8_vita_code_write_pause();
+        }
+        sceKernelDelayThread(us);
+    }
+private:
+    bool checked_ = false;
+    int depth_ = 0;
+};
 
 inline uint32_t currentThreadTag16() {
     uint32_t tag = (uint32_t)(sceKernelGetThreadId() & 0xFFFFu);
@@ -33,8 +54,9 @@ inline void lockWord(uint32_t *w) {
         if (__atomic_exchange_n(w, 1u, __ATOMIC_ACQUIRE) == 0u) return;
         __asm__ volatile("yield" ::: "memory");
     }
+    SleepWithoutCodeWrite nap;
     while (__atomic_exchange_n(w, 1u, __ATOMIC_ACQUIRE) != 0u) {
-        sceKernelDelayThread(50);
+        nap.sleep(50);
     }
 }
 
@@ -88,6 +110,7 @@ void __wrap__ZN2v84base14RecursiveMutex4LockEv(void *self) {
     uint32_t *w = static_cast<uint32_t *>(self);
     const uint32_t me = currentThreadTag16();
     int spin = 0;
+    SleepWithoutCodeWrite nap;
     for (;;) {
         uint32_t cur = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (cur == 0u) {
@@ -103,7 +126,7 @@ void __wrap__ZN2v84base14RecursiveMutex4LockEv(void *self) {
             ++spin;
             __asm__ volatile("yield" ::: "memory");
         } else {
-            sceKernelDelayThread(50);
+            nap.sleep(50);
         }
     }
 }
@@ -151,6 +174,7 @@ void *__wrap__ZN2v84base11SharedMutexD2Ev(void *self) { return self; }
 void __wrap__ZN2v84base11SharedMutex10LockSharedEv(void *self) {
     int32_t *w = static_cast<int32_t *>(self);
     int spin = 0;
+    SleepWithoutCodeWrite nap;
     for (;;) {
         int32_t cur = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (cur >= 0) {
@@ -162,7 +186,7 @@ void __wrap__ZN2v84base11SharedMutex10LockSharedEv(void *self) {
             ++spin;
             __asm__ volatile("yield" ::: "memory");
         } else {
-            sceKernelDelayThread(50);
+            nap.sleep(50);
         }
     }
 }
@@ -186,6 +210,7 @@ bool __wrap__ZN2v84base11SharedMutex13TryLockSharedEv(void *self) {
 void __wrap__ZN2v84base11SharedMutex13LockExclusiveEv(void *self) {
     int32_t *w = static_cast<int32_t *>(self);
     int spin = 0;
+    SleepWithoutCodeWrite nap;
     for (;;) {
         int32_t expected = 0;
         if (__atomic_compare_exchange_n(w, &expected, -1, false,
@@ -196,7 +221,7 @@ void __wrap__ZN2v84base11SharedMutex13LockExclusiveEv(void *self) {
             ++spin;
             __asm__ volatile("yield" ::: "memory");
         } else {
-            sceKernelDelayThread(50);
+            nap.sleep(50);
         }
     }
 }
@@ -238,15 +263,18 @@ void __wrap__ZN2v84base17ConditionVariable4WaitEPNS0_5MutexE(void *self, void *m
     uint32_t *mu = static_cast<uint32_t *>(mutex);
     const uint32_t snap = __atomic_load_n(gen, __ATOMIC_ACQUIRE);
     unlockWord(mu);
-    for (int spin = 0; spin < 8; ++spin) {
+    for (int spin = 0; spin < 16; ++spin) {
         if (__atomic_load_n(gen, __ATOMIC_ACQUIRE) != snap) {
             lockWord(mu);
             return;
         }
         __asm__ volatile("yield" ::: "memory");
     }
+    int waits = 0;
+    SleepWithoutCodeWrite nap;
     while (__atomic_load_n(gen, __ATOMIC_ACQUIRE) == snap) {
-        sceKernelDelayThread(250);
+        nap.sleep(waits < 20 ? 50 : 250);
+        if (waits < 20) ++waits;
     }
     lockWord(mu);
 }
@@ -260,6 +288,8 @@ bool __wrap__ZN2v84base17ConditionVariable7WaitForEPNS0_5MutexERKNS0_9TimeDeltaE
     const uint64_t start = sceKernelGetProcessTimeWide();
     unlockWord(mu);
     bool signaled = false;
+    int spin = 0, waits = 0;
+    SleepWithoutCodeWrite nap;
     for (;;) {
         if (__atomic_load_n(gen, __ATOMIC_ACQUIRE) != snap) {
             signaled = true;
@@ -268,7 +298,13 @@ bool __wrap__ZN2v84base17ConditionVariable7WaitForEPNS0_5MutexERKNS0_9TimeDeltaE
         if (relUs <= 0 || (int64_t)(sceKernelGetProcessTimeWide() - start) >= relUs) {
             break;
         }
-        sceKernelDelayThread(500);
+        if (spin < 16) {
+            ++spin;
+            __asm__ volatile("yield" ::: "memory");
+        } else {
+            nap.sleep(waits < 20 ? 50 : 250);
+            if (waits < 20) ++waits;
+        }
     }
     lockWord(mu);
     return signaled;
@@ -293,7 +329,8 @@ void __wrap__ZN2v84base9Semaphore6SignalEv(void *self) {
 
 void __wrap__ZN2v84base9Semaphore4WaitEv(void *self) {
     int32_t *w = static_cast<int32_t *>(self);
-    int spin = 0;
+    int spin = 0, waits = 0;
+    SleepWithoutCodeWrite nap;
     for (;;) {
         int32_t cur = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (cur > 0) {
@@ -301,11 +338,12 @@ void __wrap__ZN2v84base9Semaphore4WaitEv(void *self) {
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 return;
             }
-        } else if (spin < 8) {
+        } else if (spin < 16) {
             ++spin;
             __asm__ volatile("yield" ::: "memory");
         } else {
-            sceKernelDelayThread(250);
+            nap.sleep(waits < 20 ? 50 : 250);
+            if (waits < 20) ++waits;
         }
     }
 }
@@ -315,7 +353,8 @@ bool __wrap__ZN2v84base9Semaphore7WaitForERKNS0_9TimeDeltaE(
     int32_t *w = static_cast<int32_t *>(self);
     const int64_t relUs = relTimeDelta ? *static_cast<const int64_t *>(relTimeDelta) : 0;
     const uint64_t start = sceKernelGetProcessTimeWide();
-    int spin = 0;
+    int spin = 0, waits = 0;
+    SleepWithoutCodeWrite nap;
     for (;;) {
         int32_t cur = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (cur > 0) {
@@ -328,11 +367,12 @@ bool __wrap__ZN2v84base9Semaphore7WaitForERKNS0_9TimeDeltaE(
         if (relUs <= 0 || (int64_t)(sceKernelGetProcessTimeWide() - start) >= relUs) {
             return false;
         }
-        if (spin < 8) {
+        if (spin < 16) {
             ++spin;
             __asm__ volatile("yield" ::: "memory");
         } else {
-            sceKernelDelayThread(250);
+            nap.sleep(waits < 20 ? 50 : 250);
+            if (waits < 20) ++waits;
         }
     }
 }

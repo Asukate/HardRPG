@@ -65,12 +65,15 @@ diff --git a/src/base/platform/platform-posix.cc b/src/base/platform/platform-po
 index 529a073..5b315bc 100644
 --- a/src/base/platform/platform-posix.cc
 +++ b/src/base/platform/platform-posix.cc
-@@ -17,7 +17,9 @@
+@@ -17,7 +17,11 @@
  #include <fcntl.h>
  #include <sched.h>  // for sched_yield
  #include <stdio.h>
+-#include <sys/mman.h>
 +#if !V8_OS_VITA
- #include <sys/mman.h>
++#include <sys/mman.h>
++#else
++#include <psp2/kernel/threadmgr.h>
 +#endif
  #include <sys/stat.h>
  #include <sys/time.h>
@@ -186,7 +189,7 @@ index 529a073..5b315bc 100644
  
  Optional<AddressSpaceReservation> AddressSpaceReservation::CreateSubReservation(
      void* address, size_t size, OS::MemoryPermission max_permission) {
-@@ -1151,6 +1163,7 @@ static void SetThreadName(const char* name) {
+@@ -1151,6 +1165,7 @@ static void SetThreadName(const char* name) {
  
  static void* ThreadEntry(void* arg) {
    Thread* thread = reinterpret_cast<Thread*>(arg);
@@ -194,7 +197,19 @@ index 529a073..5b315bc 100644
    // We take the lock here to make sure that pthread_create finished first since
    // we don't know which thread will run first (the original thread or the new
    // one).
-@@ -1210,6 +1223,9 @@ bool Thread::Start() {
+@@ -1185,6 +1200,11 @@ static void* ThreadEntry(void* arg) {
+     case Thread::Priority::kDefault:
+       break;
+   }
++#elif V8_OS_VITA
++  // Keep V8 background workers off Core 0 (main JS thread) and below render/audio.
++  sceKernelChangeThreadCpuAffinityMask(
++      0, SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
++  sceKernelChangeThreadPriority(0, 170);
+ #endif
+   DCHECK_NE(thread->data()->thread_, kNoThread);
+   thread->NotifyStartedAndRun();
+@@ -1210,6 +1230,9 @@ bool Thread::Start() {
  #elif V8_OS_AIX
      // Default on AIX is 96kB -- bump up to 2MB
      stack_size = 2 * 1024 * 1024;
@@ -300,3 +315,642 @@ index 98c0606..3d155d5 100644
  #define USE_SIGNALS
  #endif
  
+--- a/src/heap/code-stats.cc
++++ b/src/heap/code-stats.cc
+@@ -4,8 +4,12 @@
+ 
+ #include "src/heap/code-stats.h"
+ 
++#include <map>
++#include <vector>
++
+ #include "src/codegen/code-comments.h"
+ #include "src/codegen/reloc-info.h"
++#include "src/heap/combined-heap.h"
+ #include "src/heap/heap-inl.h"
+ #include "src/heap/large-spaces.h"
+ #include "src/heap/paged-spaces-inl.h"  // For PagedSpaceObjectIterator.
+@@ -14,6 +18,87 @@
+ namespace v8 {
+ namespace internal {
+ 
++// Vita: compiled code by kind, for the runtime's log. Walks the code pages, so
++// only for diagnostics. bytes and counts have kCodeKindCount (at most 16) slots.
++extern "C" V8_EXPORT_PRIVATE void hrpg_v8_code_census(void* heap_ptr,
++                                                      unsigned* bytes,
++                                                      unsigned* counts,
++                                                      unsigned* deoptimized) {
++  Heap* heap = static_cast<Heap*>(heap_ptr);
++  *deoptimized = 0;
++  auto add = [&](Tagged<HeapObject> obj) {
++    if (!IsInstructionStream(obj)) return;
++    Tagged<Code> code;
++    if (!InstructionStream::cast(obj)->TryGetCode(&code, kAcquireLoad)) return;
++    const int kind = static_cast<int>(code->kind());
++    bytes[kind] += obj->Size();
++    ++counts[kind];
++    if (CodeKindIsOptimizedJSFunction(code->kind()) &&
++        code->marked_for_deoptimization()) {
++      *deoptimized += obj->Size();
++    }
++  };
++  PagedSpaceObjectIterator it(heap, heap->code_space());
++  for (Tagged<HeapObject> o = it.Next(); !o.is_null(); o = it.Next()) add(o);
++  LargeObjectSpaceObjectIterator large(heap->code_lo_space());
++  for (Tagged<HeapObject> o = large.Next(); !o.is_null(); o = large.Next())
++    add(o);
++}
++// Who keeps optimized code alive. Walks the whole heap: diagnostics only.
++// out[holder] KB and out[8 + holder] count, holder: 0 only other references,
++// 1 a function runs it, 2 a function runs it and the vector links it,
++// 3 only the vector's weak link, 4 only a loop's weak link; +0. out[5]/[13]:
++// deoptimized and still set on a function; out[6]/[14]: deoptimized, rest.
++// out[7]: functions that run optimized code, out[15]: those without a vector.
++extern "C" V8_EXPORT_PRIVATE void hrpg_v8_code_holders(void* heap_ptr,
++                                                       unsigned* out) {
++  Heap* heap = static_cast<Heap*>(heap_ptr);
++  Isolate* isolate = heap->isolate();
++  std::map<Address, unsigned> held;
++  std::vector<std::pair<Address, unsigned>> all;
++  CombinedHeapObjectIterator it(heap);
++  for (Tagged<HeapObject> o = it.Next(); !o.is_null(); o = it.Next()) {
++    if (IsJSFunction(o)) {
++      Tagged<JSFunction> f = JSFunction::cast(o);
++      Tagged<Code> code = f->code(isolate);
++      if (!CodeKindIsOptimizedJSFunction(code->kind())) continue;
++      held[code.ptr()] |= 1;
++      ++out[7];
++      if (!f->has_feedback_vector()) ++out[15];
++    } else if (IsFeedbackVector(o)) {
++      Tagged<FeedbackVector> v = FeedbackVector::cast(o);
++      Tagged<HeapObject> w;
++      if (v->maybe_optimized_code().GetHeapObjectIfWeak(&w))
++        held[CodeWrapper::cast(w)->code(isolate).ptr()] |= 2;
++      for (int i = 0; i < v->length(); ++i) {
++        Tagged<HeapObject> h;
++        if (v->Get(FeedbackSlot(i)).GetHeapObjectIfWeak(&h) &&
++            IsCodeWrapper(h)) {
++          held[CodeWrapper::cast(h)->code(isolate).ptr()] |= 4;
++        }
++      }
++    } else if (IsCode(o)) {
++      Tagged<Code> code = Code::cast(o);
++      if (CodeKindIsOptimizedJSFunction(code->kind()) &&
++          code->has_instruction_stream()) {
++        all.push_back({code.ptr(), code->instruction_stream()->Size() |
++                                       (code->marked_for_deoptimization() ? 1u : 0u)});
++      }
++    }
++  }
++  for (auto& c : all) {
++    const unsigned h = held.count(c.first) ? held[c.first] : 0;
++    int k = (h & 1) ? ((h & 2) ? 2 : 1) : (h & 2) ? 3 : (h & 4) ? 4 : 0;
++    if (c.second & 1) k = (h & 1) ? 5 : 6;
++    out[k] += c.second & ~1u;
++    ++out[8 + k == 15 ? 14 : 8 + k];
++  }
++}
++extern "C" V8_EXPORT_PRIVATE const char* hrpg_v8_code_kind(int kind) {
++  return kind < kCodeKindCount ? CodeKindToString(static_cast<CodeKind>(kind))
++                               : nullptr;
++}
++
+ // Record code statistics.
+ void CodeStatistics::RecordCodeAndMetadataStatistics(Tagged<HeapObject> object,
+                                                      Isolate* isolate) {
+--- a/src/heap/incremental-marking.cc
++++ b/src/heap/incremental-marking.cc
+@@ -465,6 +465,23 @@
+ #endif  // V8_ENABLE_SANDBOX
+ }
+ 
++// Vita: set by the runtime before V8 starts, to compare on one build.
++// 1: the queue update below reads every object, as V8 does.
++// 2: the megamorphic stub cache behaves like V8's size (stub-cache.cc).
++extern "C" {
++unsigned hrpg_v8_switches = 0;
++unsigned hrpg_v8_code_trial = 0, hrpg_v8_trial_functions = 0,
++         hrpg_v8_trial_returned = 0;
++}
++constexpr unsigned kHrpgSlowQueueUpdate = 1;
++// Time marking on allocation may still take in this frame (-1: no limit), and
++// when that limit ends (CLOCK_MONOTONIC, microseconds).
++extern "C" {
++V8_EXPORT_PRIVATE int hrpg_v8_alloc_mark_left_us = -1;
++V8_EXPORT_PRIVATE int64_t hrpg_v8_alloc_mark_until_us = 0;
++bool hrpg_v8_mark_in_script = false;
++}
++
+ void IncrementalMarking::UpdateMarkingWorklistAfterScavenge() {
+   if (!IsMajorMarking()) return;
+   DCHECK(!v8_flags.separate_gc_phases);
+@@ -479,14 +496,34 @@
+   major_collector_->local_marking_worklists()->Publish();
+   MarkingBarrier::PublishAll(heap());
+   PtrComprCageBase cage_base(isolate());
++  // Vita: the queue holds tens of thousands of objects, nearly all of them old.
++  // Remember per page whether it is a from page instead of reading every page
++  // header, and leave the objects themselves unread: marking skips fillers.
++  const bool fast = (hrpg_v8_switches & kHrpgSlowQueueUpdate) == 0;
++  constexpr uint32_t kSeenPages = 256;
++  uintptr_t seen[kSeenPages] = {};  // page number * 2 + 1 (old), 0: empty
+   major_collector_->marking_worklists()->Update([this, marking_state, cage_base,
+-                                                 filler_map](
++                                                 filler_map, fast, &seen](
+                                                     Tagged<HeapObject> obj,
+                                                     Tagged<HeapObject>* out)
+                                                     -> bool {
+     DCHECK(IsHeapObject(obj));
+     USE(marking_state);
+ 
++    if (fast) {
++      const uintptr_t page = obj.ptr() >> kPageSizeBits;
++      uintptr_t& entry = seen[page % kSeenPages];
++      if (entry == page * 2 + 1) {
++        *out = obj;
++        return true;
++      }
++      if (!Heap::InFromPage(obj)) {
++        entry = page * 2 + 1;
++        *out = obj;
++        return true;
++      }
++    }
++
+     // Only pointers to from space have to be updated.
+     if (Heap::InFromPage(obj)) {
+       MapWord map_word = obj->map_word(cage_base, kRelaxedLoad);
+@@ -786,8 +823,30 @@
+   DCHECK(v8_flags.incremental_marking);
+   DCHECK(IsMajorMarking());
+ 
++  // Vita: V8 marks for up to 5 ms at every 64 KB the script allocates. A frame
++  // that makes a scene allocates megabytes and took 0.5 s longer for it, and a
++  // game with much garbage ran at half its speed. So this has a share of each
++  // frame, set by the runtime; the steps between frames do the rest. In a frame
++  // of over 2 s (loading) it goes on as in V8, or marking would never end there.
++  const auto start = v8::base::TimeTicks::Now();
++  auto max_duration = GetMaxDuration(StepOrigin::kV8);
++  const bool limited =
++      hrpg_v8_alloc_mark_left_us >= 0 &&
++      (start - v8::base::TimeTicks()).InMicroseconds() < hrpg_v8_alloc_mark_until_us;
++  if (limited) {
++    if (hrpg_v8_alloc_mark_left_us == 0) return;
++    max_duration = std::min(max_duration, v8::base::TimeDelta::FromMicroseconds(
++                                              hrpg_v8_alloc_mark_left_us));
++  }
+   const size_t max_bytes_to_process = GetScheduledBytes(StepOrigin::kV8);
+-  Step(GetMaxDuration(StepOrigin::kV8), max_bytes_to_process, StepOrigin::kV8);
++  hrpg_v8_mark_in_script = true;
++  Step(max_duration, max_bytes_to_process, StepOrigin::kV8);
++  hrpg_v8_mark_in_script = false;
++  if (limited) {
++    const int64_t took = (v8::base::TimeTicks::Now() - start).InMicroseconds();
++    hrpg_v8_alloc_mark_left_us = static_cast<int>(
++        std::max<int64_t>(hrpg_v8_alloc_mark_left_us - took, 0));
++  }
+ 
+   // Bail out when an AlwaysAllocateScope is active as the assumption is that
+   // there's no GC being triggered. Check this condition at last position to
+--- a/src/heap/mark-compact.cc
++++ b/src/heap/mark-compact.cc
+@@ -339,8 +339,14 @@
+ 
+   CollectEvacuationCandidates(heap_->trusted_space());
+ 
++  // Vita: marking in steps may pick code pages even with JavaScript running;
++  // EvacuatePagesInParallel drops them if a frame is still there at the end.
++  // Only the main thread counts: V8 says "with stack" for every compiler
++  // thread at work too, and those run no JavaScript.
+   if (heap_->isolate()->AllowsCodeCompaction() &&
+-      (!heap_->IsGCWithStack() || v8_flags.compact_code_space_with_stack)) {
++      (mode == StartCompactionMode::kIncremental ||
++       !heap_->IsGCWithMainThreadStack() ||
++       v8_flags.compact_code_space_with_stack)) {
+     CollectEvacuationCandidates(heap_->code_space());
+   } else if (v8_flags.trace_fragmentation) {
+     TraceFragmentation(heap_->code_space());
+@@ -535,6 +541,11 @@
+     //   compacted.
+     ComputeEvacuationHeuristics(area_size, &target_fragmentation_percent,
+                                 &max_evacuated_bytes);
++    // Vita: the code window is a few megabytes and never grows, so half-empty
++    // code pages are compacted in ordinary collections too.
++    if (space->identity() == CODE_SPACE && target_fragmentation_percent > 25) {
++      target_fragmentation_percent = 25;
++    }
+     free_bytes_threshold = target_fragmentation_percent * (area_size / 100);
+   }
+ 
+@@ -2150,8 +2161,18 @@
+   cpp_heap->AdvanceTracing(v8::base::TimeDelta::Max());
+ }
+ 
++// Vita: for the runtime's log, and the switch to compare (incremental-marking.cc).
++extern "C" {
++extern unsigned hrpg_v8_switches;
++extern bool hrpg_v8_mark_in_script;
++// 0: steps run as tasks, 1: steps on allocation, 2: marking while the game stops
++V8_EXPORT_PRIVATE uint64_t hrpg_v8_mark_us[3] = {}, hrpg_v8_mark_bytes[3] = {};
++V8_EXPORT_PRIVATE unsigned hrpg_v8_mark_objects[3] = {}, hrpg_v8_mark_steps[3] = {};
++}
++
+ namespace {
+ 
++constexpr unsigned kHrpgClockPerObject = 4;
+ constexpr size_t kDeadlineCheckInterval = 128u;
+ 
+ }  // namespace
+@@ -2165,6 +2186,12 @@
+   bool is_per_context_mode = local_marking_worklists_->IsPerContextMode();
+   Isolate* const isolate = heap_->isolate();
+   const auto start = v8::base::TimeTicks::Now();
++  // Vita: V8 tests "objects & 128", which is 0 for 128 objects in a row, then
++  // not for 128: it read the clock for every second object. That call costs
++  // about as much there as marking the object does.
++  const size_t deadline_mask = (hrpg_v8_switches & kHrpgClockPerObject)
++                                   ? kDeadlineCheckInterval
++                                   : kDeadlineCheckInterval - 1;
+   PtrComprCageBase cage_base(isolate);
+   CodePageHeaderModificationScope rwx_write_scope(
+       "Marking of InstructionStream objects require write access to "
+@@ -2176,7 +2203,12 @@
+ 
+   while (local_marking_worklists_->Pop(&object) ||
+          local_marking_worklists_->PopOnHold(&object)) {
+-    // The marking worklist should never contain filler objects.
++    // Vita: UpdateMarkingWorklistAfterScavenge leaves one-word fillers in.
++    if (V8_UNLIKELY(object->map(cage_base) ==
++                    ReadOnlyRoots(isolate).one_pointer_filler_map())) {
++      continue;
++    }
++    // The marking worklist should never contain other filler objects.
+     CHECK(!IsFreeSpaceOrFiller(object, cage_base));
+     DCHECK(IsHeapObject(object));
+     DCHECK(!InReadOnlySpace(object));
+@@ -2207,7 +2239,7 @@
+     objects_processed++;
+     static_assert(base::bits::IsPowerOfTwo(kDeadlineCheckInterval),
+                   "kDeadlineCheckInterval must be power of 2");
+-    if ((objects_processed & kDeadlineCheckInterval) == 0 &&
++    if ((objects_processed & deadline_mask) == 0 &&
+         ((v8::base::TimeTicks::Now() - start) > max_duration)) {
+       break;
+     }
+@@ -2215,6 +2247,11 @@
+       break;
+     }
+   }
++  const int kind = max_duration.IsMax() ? 2 : hrpg_v8_mark_in_script ? 1 : 0;
++  hrpg_v8_mark_us[kind] += (v8::base::TimeTicks::Now() - start).InMicroseconds();
++  hrpg_v8_mark_bytes[kind] += bytes_processed;
++  hrpg_v8_mark_objects[kind] += static_cast<unsigned>(objects_processed);
++  ++hrpg_v8_mark_steps[kind];
+   return std::make_pair(bytes_processed, objects_processed);
+ }
+ 
+@@ -2425,7 +2462,12 @@
+   }
+ 
+   {
++    // Vita: a hidden class is kept for a few collections while its constructor
++    // is alive. Mark first: in a collection that starts here, or is finished
++    // early, no constructor is marked yet, so every hidden class without an
++    // object died, and with it the inline caches and optimized code using it.
+     TRACE_GC(heap_->tracer(), GCTracer::Scope::MC_MARK_RETAIN_MAPS);
++    if (!heap_->ShouldReduceMemory()) MarkTransitiveClosure();
+     RetainMaps();
+   }
+ 
+@@ -4442,7 +4484,8 @@
+       for (PageMetadata* page : old_space_evacuation_pages_) {
+         ReportAbortedEvacuationCandidateDueToFlags(page->area_start(), page);
+       }
+-    } else if (!v8_flags.compact_code_space_with_stack ||
++    } else if ((!v8_flags.compact_code_space_with_stack &&
++                heap_->IsGCWithMainThreadStack()) ||
+                heap_->isolate()->InFastCCall()) {
+       // For fast C calls we cannot patch the return address in the native stack
+       // frame if we would relocate InstructionStream objects.
+--- a/src/heap/marking-visitor-inl.h
++++ b/src/heap/marking-visitor-inl.h
+@@ -225,10 +225,78 @@
+   return size;
+ }
+ 
++// Vita: how this collection treats optimized code, see VisitJSFunction. Set by
++// the runtime before marking starts; needs marking on the main thread only.
++// 0: V8's way. 1: on trial. 2: also keep code that is still on trial.
++extern "C" unsigned hrpg_v8_code_trial, hrpg_v8_trial_functions;
++
++// V8 keeps optimized code as long as its function lives, even when it never runs
++// again, and keeps discarded (deoptimized) code until the function's next call.
++// In mode 1 every function goes back to its interpreter entry and only a weak
++// link in its feedback vector still leads to the code. The next call takes the
++// code back without compiling. This collection keeps the code; the next one in
++// mode 1 frees what was not called in between.
++template <typename ConcreteVisitor>
++void MarkingVisitorBase<ConcreteVisitor>::OptimizedCodeTrial(
++    Tagged<JSFunction> function) {
++  if (v8_flags.concurrent_marking || v8_flags.parallel_marking) return;
++  if (!function->has_feedback_vector()) return;
++  Isolate* isolate = heap_->isolate();
++  Tagged<FeedbackVector> vector = function->feedback_vector();
++  Tagged<Code> code = function->code(isolate);
++  const bool runs = CodeKindIsOptimizedJSFunction(code->kind());
++  if (runs && code->marked_for_deoptimization() &&
++      function->shared()->HasBytecodeArray()) {
++    function->set_code(*BUILTIN_CODE(isolate, InterpreterEntryTrampoline),
++                       SKIP_WRITE_BARRIER);
++    return;
++  }
++  if (hrpg_v8_code_trial == 2) {
++    Tagged<HeapObject> wrapper;
++    if ((vector->code_on_trial() || vector->has_optimized_code()) &&
++        vector->maybe_optimized_code().GetHeapObjectIfWeak(&wrapper) &&
++        !CodeWrapper::cast(wrapper)->code(isolate)->marked_for_deoptimization()) {
++      MarkObject(vector, wrapper);
++    }
++    return;
++  }
++  if (!runs || code->marked_for_deoptimization()) return;
++  if (vector->has_optimized_code()) {
++    if (vector->optimized_code(isolate) != code) return;
++  } else {
++    // Code for the one closure there is: link it for that closure only.
++    if (!IsNone(vector->tiering_state()) || vector->code_on_trial() ||
++        !function->shared()->HasBytecodeArray() ||
++        function->raw_feedback_cell()->map() !=
++            ReadOnlyRoots(isolate).one_closure_cell_map()) {
++      return;
++    }
++    vector->set_maybe_has_maglev_code(false);
++    vector->set_maybe_has_turbofan_code(false);
++    vector->set_maybe_optimized_code(MakeWeak(code->wrapper()),
++                                     SKIP_WRITE_BARRIER);
++    vector->set_code_on_trial(true);
++    vector->set_tiering_state(TieringState::kRequestTurbofan_Synchronous);
++  }
++  MarkObject(vector, code->wrapper());
++  // No write barriers here: in the final pause their lists are already handed
++  // over. The wrapper and the builtin are never young; the caller visits the
++  // function's code field. The vector may have been visited before: note the
++  // slot, so that it follows when the wrapper moves.
++  VisitPointer(vector, vector->RawMaybeWeakField(
++                           FeedbackVector::kMaybeOptimizedCodeOffset));
++  function->set_code(*BUILTIN_CODE(isolate, InterpreterEntryTrampoline),
++                       SKIP_WRITE_BARRIER);
++  ++hrpg_v8_trial_functions;
++}
++
+ template <typename ConcreteVisitor>
+ int MarkingVisitorBase<ConcreteVisitor>::VisitJSFunction(
+     Tagged<Map> map, Tagged<JSFunction> js_function) {
+   int size = concrete_visitor()->VisitJSObjectSubclass(map, js_function);
++#ifndef V8_ENABLE_SANDBOX
++  if (hrpg_v8_code_trial) OptimizedCodeTrial(js_function);
++#endif
+   if (ShouldFlushBaselineCode(js_function)) {
+     DCHECK(IsBaselineCodeFlushingEnabled(code_flush_mode_));
+     local_weak_objects_->baseline_flushing_candidates_local.Push(js_function);
+@@ -341,7 +409,10 @@
+     return isolate_in_background_ ||
+            V8_UNLIKELY(sfi->age() == SharedFunctionInfo::kMaxAge);
+   } else {
+-    return sfi->age() >= v8_flags.bytecode_old_age;
++    // Mode 1: also drop code that did not run since the last collection.
++    return sfi->age() >= (hrpg_v8_code_trial == 1
++                              ? std::min(2, v8_flags.bytecode_old_age.value())
++                              : v8_flags.bytecode_old_age.value());
+   }
+ }
+ 
+--- a/src/heap/marking-visitor.h
++++ b/src/heap/marking-visitor.h
+@@ -165,6 +165,7 @@
+   }
+ 
+   // Marks the object grey and pushes it on the marking work list.
++  void OptimizedCodeTrial(Tagged<JSFunction> function);
+   V8_INLINE void MarkObject(Tagged<HeapObject> host, Tagged<HeapObject> obj);
+ 
+   V8_INLINE static constexpr bool ShouldVisitReadOnlyMapPointer() {
+--- a/src/heap/sweeper.cc
++++ b/src/heap/sweeper.cc
+@@ -1085,6 +1085,33 @@
+   return count;
+ }
+ 
++// Vita: sweeps up to `pages` pages left by the last full collection, on the main
++// thread. Marking in steps may only start once every page is swept; without
++// sweeper threads that used to happen all at once (0.6 s). Returns the number
++// of pages swept: 0 when none are left.
++extern "C" V8_EXPORT_PRIVATE int hrpg_v8_sweep_pages(void* heap_ptr, int pages) {
++  Heap* heap = static_cast<Heap*>(heap_ptr);
++  Sweeper* sweeper = heap->sweeper();
++  if (!sweeper->major_sweeping_in_progress()) return 0;
++  VMState<GC> state(heap->isolate());
++  return sweeper->SweepSomePages(pages);
++}
++
++int Sweeper::SweepSomePages(int pages) {
++  int swept = 0;
++  ForAllSweepingSpaces([this, pages, &swept](AllocationSpace space) {
++    if (space == NEW_SPACE) return;
++    while (swept < pages) {
++      PageMetadata* page = GetSweepingPageSafe(space);
++      if (page == nullptr) return;
++      main_thread_local_sweeper_.ParallelSweepPage(
++          page, space, SweepingMode::kLazyOrConcurrent);
++      ++swept;
++    }
++  });
++  return swept;
++}
++
+ bool Sweeper::ParallelSweepSpace(AllocationSpace identity,
+                                  SweepingMode sweeping_mode,
+                                  uint32_t max_pages) {
+--- a/src/heap/sweeper.h
++++ b/src/heap/sweeper.h
+@@ -134,6 +134,8 @@
+ 
+   // Finishes all major sweeping tasks/work without changing the sweeping state.
+   void FinishMajorJobs();
++
++  int SweepSomePages(int pages);  // Vita, see sweeper.cc
+   // Finishes all major sweeping tasks/work and resets sweeping state to NOT in
+   // progress.
+   void EnsureMajorCompleted();
+--- a/src/ic/stub-cache.cc
++++ b/src/ic/stub-cache.cc
+@@ -80,15 +80,22 @@
+ }  // namespace
+ #endif
+ 
++extern "C" unsigned hrpg_v8_switches;  // incremental-marking.cc
++extern "C" {
++unsigned hrpg_v8_stub_sets = 0;  // misses so far, for the runtime's log
++}
++
+ void StubCache::Set(Tagged<Name> name, Tagged<Map> map,
+                     Tagged<MaybeObject> handler) {
+   DCHECK(CommonStubCacheChecks(this, name, map, handler));
+ 
++  ++hrpg_v8_stub_sets;
+   // Compute the primary entry.
+   int primary_offset = PrimaryOffset(name, map);
+   Entry* primary = entry(primary_, primary_offset);
+   Tagged<MaybeObject> old_handler(
+       TaggedValue::ToMaybeObject(isolate(), primary->value));
++  Entry* retired = nullptr;
+   // If the primary entry has useful data in it, we retire it to the
+   // secondary cache before overwriting it.
+   // We need SafeEquals here while Builtin Code objects still live in the RO
+@@ -103,6 +110,26 @@
+     int secondary_offset = SecondaryOffset(old_name, old_map);
+     Entry* secondary = entry(secondary_, secondary_offset);
+     *secondary = *primary;
++    retired = secondary;
++  }
++
++  if (hrpg_v8_switches & 2) {
++    // V8's own size for a comparison: entries that shared a slot in the small
++    // tables push each other out here too.
++    constexpr int kOldPrimary = 1 << 11, kOldSecondary = 1 << 9;
++    const Tagged<Name> empty = ReadOnlyRoots(isolate()).empty_string();
++    const Tagged<MaybeObject> none = isolate()->builtins()->code(Builtin::kIllegal);
++    auto drop = [&](Entry* table, int size, int old_size, Entry* keep) {
++      for (int i = static_cast<int>(keep - table) % old_size; i < size;
++           i += old_size) {
++        if (&table[i] == keep) continue;
++        table[i].key = StrongTaggedValue(empty);
++        table[i].map = StrongTaggedValue(Smi::zero());
++        table[i].value = TaggedValue(none);
++      }
++    };
++    drop(primary_, kPrimaryTableSize, kOldPrimary, primary);
++    if (retired) drop(secondary_, kSecondaryTableSize, kOldSecondary, retired);
+   }
+ 
+   // Update primary cache.
+--- a/src/ic/stub-cache.h
++++ b/src/ic/stub-cache.h
+@@ -85,9 +85,11 @@
+   // the static_assert below, in {entry(...)}).
+   static const int kCacheIndexShift = Name::HashBits::kShift;
+ 
+-  static const int kPrimaryTableBits = 11;
++  // Vita: 8192 + 2048 entries instead of 2048 + 512. Big RPG Maker games use
++  // more (object layout, property) pairs in one frame than the old table held.
++  static const int kPrimaryTableBits = 13;
+   static const int kPrimaryTableSize = (1 << kPrimaryTableBits);
+-  static const int kSecondaryTableBits = 9;
++  static const int kSecondaryTableBits = 11;
+   static const int kSecondaryTableSize = (1 << kSecondaryTableBits);
+ 
+   static int PrimaryOffsetForTesting(Tagged<Name> name, Tagged<Map> map);
+--- a/src/objects/feedback-vector-inl.h
++++ b/src/objects/feedback-vector-inl.h
+@@ -161,6 +161,7 @@
+ }
+ 
+ Tagged<Code> FeedbackVector::optimized_code(IsolateForSandbox isolate) const {
++  if (V8_UNLIKELY(code_on_trial())) return Tagged<Code>();
+   Tagged<MaybeObject> slot = maybe_optimized_code();
+   DCHECK(slot.IsWeakOrCleared());
+   Tagged<HeapObject> heap_object;
+@@ -184,7 +185,16 @@
+   return TieringStateBits::decode(flags());
+ }
+ 
++bool FeedbackVector::code_on_trial() const {
++  return (flags() & kCodeOnTrial) != 0;
++}
++
++void FeedbackVector::set_code_on_trial(bool value) {
++  set_flags(value ? flags() | kCodeOnTrial : flags() & ~kCodeOnTrial);
++}
++
+ bool FeedbackVector::has_optimized_code() const {
++  if (V8_UNLIKELY(code_on_trial())) return false;
+   bool is_cleared = maybe_optimized_code().IsCleared();
+   DCHECK_IMPLIES(!is_cleared,
+                  maybe_has_maglev_code() || maybe_has_turbofan_code());
+--- a/src/objects/feedback-vector.cc
++++ b/src/objects/feedback-vector.cc
+@@ -356,6 +356,10 @@
+ void FeedbackVector::SetOptimizedCode(IsolateForSandbox isolate,
+                                       Tagged<Code> code) {
+   DCHECK(CodeKindIsOptimizedJSFunction(code->kind()));
++  if (code_on_trial()) {
++    set_code_on_trial(false);
++    set_maybe_optimized_code(ClearedValue(GetIsolate()));
++  }
+   int32_t state = flags();
+   // Skip setting optimized code if it would cause us to tier down.
+   if (!has_optimized_code()) {
+@@ -446,6 +450,7 @@
+ 
+ void FeedbackVector::EvictOptimizedCodeMarkedForDeoptimization(
+     Isolate* isolate, Tagged<SharedFunctionInfo> shared, const char* reason) {
++  if (code_on_trial()) return;
+   Tagged<MaybeObject> slot = maybe_optimized_code();
+   if (slot.IsCleared()) {
+     set_maybe_has_maglev_code(false);
+--- a/src/objects/feedback-vector.h
++++ b/src/objects/feedback-vector.h
+@@ -280,6 +280,14 @@
+   // Whether maybe_optimized_code contains a cached Code object.
+   inline bool has_optimized_code() const;
+ 
++  // Vita: optimized code on trial (marking-visitor-inl.h). The code was compiled
++  // for the one closure there is, so V8 leaves maybe_optimized_code empty. While
++  // this bit is set, the slot holds a weak link to that code, for that closure
++  // only; Runtime_CompileOptimized takes it back. Everyone else sees no code.
++  static constexpr uint16_t kCodeOnTrial = 1u << 15;
++  inline bool code_on_trial() const;
++  inline void set_code_on_trial(bool value);
++
+   inline bool log_next_execution() const;
+   inline void set_log_next_execution(bool value = true);
+   // Similar to above, but represented internally as a bit that can be
+--- a/src/runtime/runtime-compiler.cc
++++ b/src/runtime/runtime-compiler.cc
+@@ -16,6 +16,8 @@
+ #include "src/objects/objects-inl.h"
+ #include "src/objects/shared-function-info.h"
+ 
++extern "C" unsigned hrpg_v8_trial_returned;
++
+ namespace v8 {
+ namespace internal {
+ 
+@@ -103,6 +105,27 @@
+   CodeKind target_kind;
+   ConcurrencyMode mode;
+   DCHECK(function->has_feedback_vector());
++  if (function->feedback_vector()->code_on_trial()) {
++    // Vita: called while its code was on trial (marking-visitor-inl.h): put the
++    // code back. Only for the closure it was made for; a second closure of the
++    // same function changes the cell's map and starts without it.
++    Tagged<FeedbackVector> vector = function->feedback_vector();
++    Tagged<HeapObject> wrapper;
++    Tagged<Code> code;
++    if (vector->maybe_optimized_code().GetHeapObjectIfWeak(&wrapper)) {
++      code = CodeWrapper::cast(wrapper)->code(isolate);
++    }
++    vector->set_code_on_trial(false);
++    vector->set_maybe_optimized_code(ClearedValue(isolate));
++    vector->reset_tiering_state();
++    if (!code.is_null() && !code->marked_for_deoptimization() &&
++        function->raw_feedback_cell()->map() ==
++            ReadOnlyRoots(isolate).one_closure_cell_map()) {
++      function->set_code(code);
++      ++hrpg_v8_trial_returned;
++    }
++    return function->code(isolate);
++  }
+   switch (function->tiering_state()) {
+     case TieringState::kRequestMaglev_Synchronous:
+       target_kind = CodeKind::MAGLEV;

@@ -19,7 +19,7 @@ struct AdditiveLayer {
     static bool same(const DrawItem &a, const DrawItem &b) {
         return a.sx == b.sx && a.sy == b.sy && a.sw == b.sw && a.sh == b.sh &&
                a.dx == b.dx && a.dy == b.dy && a.dw == b.dw && a.dh == b.dh &&
-               a.alpha == b.alpha && std::equal(a.m, a.m + 6, b.m);
+               a.alpha == b.alpha && a.tint == b.tint && a.smooth == b.smooth && std::equal(a.m, a.m + 6, b.m);
     }
 
     bool observe(const DrawItem *items, size_t n, int w, int h, uint32_t frame,

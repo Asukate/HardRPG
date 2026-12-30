@@ -30,7 +30,7 @@ inline void drawBitmapText(dom::Canvas *c, const std::string &text, float x, flo
     s.font = font;
     s.textAlign = align;
     s.textBaseline = "alphabetic";
-    s.lineWidth = thickness;
+    if (thickness > 0.f) s.lineWidth = thickness;    // a canvas ignores 0
     s.lineJoin = "round";
     s.strokeStyle = outline;
     parseColor(s.strokeStyle, s.strokeR, s.strokeG, s.strokeB, s.strokeA);

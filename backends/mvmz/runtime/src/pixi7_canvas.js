@@ -37,25 +37,16 @@
         };
     }
 
+    // Pixi's WebGL blend table, which these games use on a PC: modes 4-16
+    // (overlay, darken, soft light, hue ...) are the normal blend there, not
+    // the canvas modes of the same names (see pixi_walk_fast.js).
     var BLEND_TO_GCO = [
         'source-over', // 0 NORMAL
         'lighter',     // 1 ADD
         'multiply',    // 2 MULTIPLY
-        'screen',      // 3 SCREEN
-        'overlay',     // 4 OVERLAY
-        'darken',      // 5 DARKEN
-        'lighten',     // 6 LIGHTEN
-        'color-dodge', // 7 COLOR_DODGE
-        'color-burn',  // 8 COLOR_BURN
-        'hard-light',  // 9 HARD_LIGHT
-        'soft-light',  // 10 SOFT_LIGHT
-        'difference',  // 11 DIFFERENCE
-        'exclusion',   // 12 EXCLUSION
-        'hue',         // 13 HUE
-        'saturation',  // 14 SATURATION
-        'color',       // 15 COLOR
-        'luminosity'   // 16 LUMINOSITY
+        'screen'       // 3 SCREEN
     ];
+    while (BLEND_TO_GCO.length <= 16) BLEND_TO_GCO.push('source-over');
 
     function hexColor(num) {
         var n = (num | 0) & 0xffffff;
@@ -246,6 +237,7 @@
         ctx.globalAlpha = sprite.worldAlpha;
         ctx.globalCompositeOperation = BLEND_TO_GCO[sprite.blendMode | 0] || 'source-over';
         ctx.setTransform(wt.a * res, wt.b * res, wt.c * res, wt.d * res, wt.tx * res, wt.ty * res);
+        ctx.imageSmoothingEnabled = tex.baseTexture.scaleMode !== PIXI.SCALE_MODES.NEAREST;
         ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
     }
 
@@ -257,11 +249,107 @@
 
     // ---- Text._renderCanvas ------------------------------------------------
     if (PIXI.Text && PIXI.Text.prototype) {
+        // The picture is made at resolution 1 and then shrunk to the Vita's
+        // screen: a text texture made at 2 would only take four times the memory.
+        var textRes = Object.getOwnPropertyDescriptor(PIXI.Text.prototype, 'resolution');
+        if (textRes && textRes.set) {
+            Object.defineProperty(PIXI.Text.prototype, 'resolution', {
+                get: textRes.get,
+                set: function (v) { textRes.set.call(this, Math.min(v, 1)); },
+                configurable: true
+            });
+        }
         PIXI.Text.prototype._renderCanvas = function (renderer) {
             if (this.dirty && typeof this.updateText === 'function') {
                 this.updateText(true);
             }
             renderSpriteCanvas(this, renderer);
+        };
+    }
+
+    // ---- Text pictures kept for the next window ----------------------------
+    //
+    // A game that writes with PIXI.Text makes a canvas, measures and draws for
+    // every piece of text each time a window is drawn (Karryn's Prison: about
+    // 150 per menu change), and destroys them all with the window. The picture
+    // of a destroyed text waits here for the next text with the same words,
+    // style and resolution. Off: window.__hrpgNoKeptText = true.
+    if (PIXI.Text && PIXI.Text.prototype && PIXI.TextStyle && PIXI.TextStyle.defaultStyle &&
+        typeof PIXI.Text.prototype.updateTexture === 'function' &&
+        PIXI.settings && PIXI.settings.ADAPTER && typeof PIXI.settings.ADAPTER.createCanvas === 'function') {
+        var kKeptPixels = 600000, kKeptOne = 60000, kBlanks = 64;
+        var textProto = PIXI.Text.prototype;
+        var stockUpdateText = textProto.updateText, stockDestroyText = textProto.destroy;
+        var stockCreateCanvas = PIXI.settings.ADAPTER.createCanvas;
+        var styleKeys = Object.keys(PIXI.TextStyle.defaultStyle);
+        var kept = new Map(), keptPixels = 0, blanks = [];
+        var textStats = G.__hrpgKeptText = { hits: 0, misses: 0, kept: 0, dropped: 0 };
+
+        var textKey = function (t) {
+            var st = t._style, k = t._resolution + '\u0001' + t._text;
+            for (var i = 0; i < styleKeys.length; i++) k += '\u0001' + st[styleKeys[i]];
+            return k;
+        };
+        var dropOldest = function () {
+            var first = kept.entries().next().value, e = first[1].shift();
+            if (!first[1].length) kept.delete(first[0]);
+            keptPixels -= e.px;
+            textStats.dropped++;
+            e.canvas.width = e.canvas.height = 0;
+        };
+        G.__hrpgDropKeptText = function () { while (kept.size) dropOldest(); blanks.length = 0; };
+
+        PIXI.settings.ADAPTER.createCanvas = function () {
+            if (arguments.length === 0 && blanks.length) return blanks.pop();
+            return stockCreateCanvas.apply(this, arguments);
+        };
+        textProto.updateText = function (respectDirty) {
+            var st = this._style;
+            if (this.__hrpgDrawn || !this._ownCanvas || !st || st.trim || G.__hrpgNoKeptText)
+                return stockUpdateText.apply(this, arguments);
+            this.__hrpgDrawn = true;
+            var bt = this._texture && this._texture.baseTexture, res = bt && bt.resource;
+            if (kept.size && res && res.source === this.canvas) {
+                var key = textKey(this), list = kept.get(key);
+                if (list) {
+                    var e = list.pop(), blank = this.canvas;
+                    if (!list.length) kept.delete(key);
+                    keptPixels -= e.px;
+                    textStats.hits++;
+                    res.source = this.canvas = e.canvas;
+                    this.context = e.context;
+                    this._font = st.toFontString();
+                    this.localStyleID = st.styleID;
+                    this.updateTexture();
+                    // Pixi finds a canvas's texture by this name.
+                    blank._pixiId = undefined;
+                    if (blanks.length < kBlanks) blanks.push(blank);
+                    return;
+                }
+            }
+            textStats.misses++;
+            return stockUpdateText.apply(this, arguments);
+        };
+        textProto.destroy = function (options) {
+            var c = this.canvas, st = this._style;
+            var whole = !options || typeof options !== 'object' ||
+                        (options.texture !== false && options.baseTexture !== false);
+            if (whole && this.__hrpgDrawn && this._ownCanvas && c && st && !st.trim && !this.dirty &&
+                this.localStyleID === st.styleID && !G.__hrpgNoKeptText) {
+                var px = c.width * c.height;
+                if (px > 0 && px <= kKeptOne) {
+                    var key = textKey(this), list = kept.get(key);
+                    // Newest last: the list moves to the end with it.
+                    if (list) kept.delete(key); else list = [];
+                    list.push({ canvas: c, context: this.context, px: px });
+                    kept.set(key, list);
+                    keptPixels += px;
+                    textStats.kept++;
+                    this._ownCanvas = false;   // so that Pixi does not empty it
+                    while (keptPixels > kKeptPixels) dropOldest();
+                }
+            }
+            return stockDestroyText.apply(this, arguments);
         };
     }
 
@@ -356,12 +444,18 @@
                 var hasFill = !!(fill && fill.visible && fill.alpha > 0);
                 var hasLine = !!(line && line.visible && line.width > 0 && line.alpha > 0);
                 if (!hasFill && !hasLine) continue;
-                ctx.beginPath();
-                traceShape(ctx, d.shape);
+                // A rectangle is filled without a path, as Pixi 4 does: the Vita
+                // queues that, and waits for a filled path to be drawn.
+                var rect = d.shape && d.shape.type === 1;
+                if (!rect || hasLine) {
+                    ctx.beginPath();
+                    traceShape(ctx, d.shape);
+                }
                 if (hasFill) {
                     ctx.globalAlpha = fill.alpha * this.worldAlpha;
                     ctx.fillStyle = hexColor(fill.color);
-                    ctx.fill();
+                    if (rect) ctx.fillRect(d.shape.x, d.shape.y, d.shape.width, d.shape.height);
+                    else ctx.fill();
                 }
                 if (hasLine) {
                     ctx.globalAlpha = line.alpha * this.worldAlpha;
@@ -465,6 +559,7 @@
                 bt.valid = true;
             }
             this.context = rtCanvas.getContext('2d');
+            if (rtCanvas.__hrpgDrawnInto) rtCanvas.__hrpgDrawnInto();   // see pixi_walk_fast.js
             this.renderingToScreen = false;
             targetW = rtCanvas.width;
             targetH = rtCanvas.height;

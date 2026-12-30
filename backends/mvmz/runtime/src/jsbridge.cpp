@@ -1,3 +1,4 @@
+#define ZSTD_STATIC_LINKING_ONLY   // its memory from decode_memory.h (hpic.h)
 // jsbridge.cpp - QuickJS bindings for the DOM/Canvas shim layer.
 //
 // Design (spike phase): the game engine runs on QuickJS with real DOM/Canvas
@@ -5,8 +6,18 @@
 // drives the GameCanvas 2D context; WebGL is made unavailable so the engine
 // auto-selects canvas mode. Host renders the GameCanvas pixels via GLES2.
 
+#include "object_room.h"
+#include "string_lookup_flat.h"
+#include "svg_image.h"
+#include "gc_rules.h"
+#include "picture_room.h"
+#include "hue_rotate.h"
+#include "shared_bytes.h"
 #include "jsbridge.h"
 #include "canvas2d.h"
+#include "canvas_encode.h"
+#include "canvas_args.h"
+#include "image_coverage.h"
 #include "mv_bitmap_text.h"
 #include "apng_player.h"
 #ifdef VITA
@@ -14,7 +25,6 @@
 #include "video.h"   // native HTML <video> -> SceAvPlayer
 #include "vita_canvas_backend.h"
 #include "vita_effekseer.h"
-#include "vita_mem.h"
 #include "vita_rescue.h"
 #if defined(VITA) && defined(QUICKJS_ON_V8)
 extern "C" bool vita_mem_take_emergency();
@@ -24,13 +34,23 @@ extern "C" bool vita_mem_has_waiters();
 #endif
 #endif
 #include "host_iface.h"
+#include "decode_memory.h"
+#include "picture_rescue.h"
+#include "hpic.h"
+#include "vita_mem.h"
+#include "vita_hurry.h"
 #include "lazy_json.h"
 #include "lz_string_native.h"
 #include "mv_natives.h"
 #ifdef QUICKJS_ON_V8
 #include "v8_fast_runtime.h"
 #endif
+#include "picture_queue.h"
+#include "png_pack16.h"
 #include "tex16.h"
+#include "gpu_blocks.h"
+#include "tile_backup.h"
+#include "tile_boxes.h"
 #include "upscale.h"
 #include "aes_ctr.h"
 #include <zlib.h>
@@ -43,6 +63,7 @@ extern "C" bool vita_mem_has_waiters();
 #include <vector>
 #include <deque>
 #include <cmath>
+#include <memory>
 #include <new>
 #include <map>
 #include <unordered_map>
@@ -99,6 +120,16 @@ static std::string toStr(JSContext *ctx, JSValueConst v) {
     return out;
 }
 
+// string_lookup_flat.h. Off with ux0:/data/runtime_no_flat_lookup.flag.
+static bool flatLookupEnabled() {
+#ifdef VITA
+    return !(vita_mem::ux0DataMayExist("ux0:/data/runtime_no_flat_lookup.flag") &&
+             host::fileExists("ux0:/data/runtime_no_flat_lookup.flag"));
+#else
+    return !getenv("FH_NO_FLAT_LOOKUP");
+#endif
+}
+
 // ---- class IDs --------------------------------------------------------------
 
 static JSClassID g_canvasClassId;
@@ -130,7 +161,7 @@ static std::vector<JSValue> g_activeAudioElements;
 #endif
 
 // blob store for createObjectURL (decrypted image bytes)
-static std::unordered_map<std::string, std::vector<uint8_t>> g_blobs;
+static std::unordered_map<std::string, SharedBytes> g_blobs;
 static int g_blobCounter = 0;
 
 // document.currentScript: the <script> element synchronously evaluating, or
@@ -161,6 +192,22 @@ static JSValue js_canvas_getContext(JSContext *ctx, JSValueConst this_val,
     JS_SetPropertyStr(ctx, obj, "__patternOwnerStack", JS_NewArray(ctx));
     JS_SetPropertyStr(ctx, obj, "__fillPatternOwner", JS_UNDEFINED);
     return obj;
+}
+
+// canvas.toDataURL(type, quality)
+static JSValue js_canvas_toDataURL(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    dom::Canvas *c = getCanvas(ctx, this_val);
+    if (!c) return JS_ThrowTypeError(ctx, "invalid canvas");
+    if (c->width <= 0 || c->height <= 0) return JS_NewString(ctx, "data:,");
+    const std::string type = argc > 0 && JS_IsString(argv[0]) ? toStr(ctx, argv[0]) : std::string();
+    double quality = -1.0;
+    if (argc > 1 && JS_IsNumber(argv[1])) JS_ToFloat64(ctx, &quality, argv[1]);
+    std::unique_ptr<uint8_t[]> px(new (std::nothrow) uint8_t[(size_t)c->width * (size_t)c->height * 4u]);
+    if (!px) return JS_ThrowOutOfMemory(ctx);
+    canvas2d::getImageData(c, 0, 0, c->width, c->height, px.get());
+    const std::string url = canvas_encode::toDataUrl(px.get(), c->width, c->height, type, quality);
+    if (url.empty()) return JS_ThrowOutOfMemory(ctx);
+    return JS_NewStringLen(ctx, url.data(), url.size());
 }
 
 static JSValue js_canvas_get_width(JSContext *ctx, JSValueConst this_val) {
@@ -324,6 +371,7 @@ CTX_IMPL(drawImage)
 
 // ECMAScript ToInt32, as JS_ToInt32 applies to a drawImage argument.
 static int32_t ecmaToInt32(double d) {
+    if (d >= -2147483648.0 && d <= 2147483647.0) return (int32_t)d;
     if (!std::isfinite(d)) return 0;
     d = std::trunc(d);
     double m = std::fmod(d, 4294967296.0);
@@ -331,7 +379,7 @@ static int32_t ecmaToInt32(double d) {
     return (int32_t)(uint32_t)m;
 }
 
-// ctx.__hrpgDrawBatch(sources, records, count): count queued sprite draws.
+// ctx.__hrpgDrawBatch(sources, records, count, inOrder): count queued sprite draws.
 // records is a Float64Array of 16 values per draw: sx sy sw sh dx dy dw dh,
 // the setTransform a b c d e f, globalAlpha, composite code. Each draw is
 // exactly ctx.setTransform(...); ctx.globalAlpha = ...; the composite; and
@@ -363,24 +411,151 @@ CTX_IMPL(__hrpgDrawBatch)
     for (int32_t i = 0; i < count; ++i) {
         canvas2d::DrawItem &it = items[(size_t)i];
         const double *r = rec + (size_t)i * 16;
-        JSValue sv = JS_GetPropertyUint32(ctx, argv[0], (uint32_t)i);
-        dom::Canvas *src = nullptr;
-        if (!resolveSource(ctx, sv, src)) src = nullptr;
-        JS_FreeValue(ctx, sv);
+        const dom::Canvas *src = nullptr;
+        if (const int32_t back = canvas_args::batchSameAs(r, i)) {
+            src = items[(size_t)(i - back)].src;
+        } else {
+            JSValue sv = JS_GetPropertyUint32(ctx, argv[0], (uint32_t)i);
+            dom::Canvas *c = nullptr;
+            if (resolveSource(ctx, sv, c)) src = c;
+            JS_FreeValue(ctx, sv);
+        }
         it.src = src;
         it.sx = ecmaToInt32(r[0]); it.sy = ecmaToInt32(r[1]);
         it.sw = ecmaToInt32(r[2]); it.sh = ecmaToInt32(r[3]);
         it.dx = ecmaToInt32(r[4]); it.dy = ecmaToInt32(r[5]);
         it.dw = ecmaToInt32(r[6]); it.dh = ecmaToInt32(r[7]);
-        for (int k = 0; k < 6; ++k) it.m[k] = (float)r[8 + k];
-        it.alpha = (float)r[14];
-        const int g = (int)r[15];
+        canvas_args::batchPlacement(dst, r, i ? &items[(size_t)i - 1] : nullptr, it, [](const char *l) { vlogf("%s", l); });
+        const int g = canvas_args::batchBlend(r);
         it.gco = kGco[g >= 0 && g <= 9 ? g : 9];
         if (src) g_ctxDrawCount++;
     }
     JS_FreeValue(ctx, backing);
+    const bool inOrder = argc > 3 && JS_ToBool(ctx, argv[3]) > 0;   // window.__hrpgNoAdditiveGroups
+    if (inOrder) canvas2d::setGroupAdditive(false);
     canvas2d::drawImageBatch(dst, items.data(), items.size());
+    if (inOrder) canvas2d::setGroupAdditive(true);
     return JS_UNDEFINED;
+}
+
+// ctx.__hrpgDrawTileQuads(sources, quadsI32, count, animX, animY, m0..m5, alpha, gco)
+CTX_IMPL(__hrpgDrawTileQuads)
+    dom::Canvas *dst = getCanvas(ctx, this_val);
+    if (!dst || argc < 13) return JS_UNDEFINED;
+    int32_t count = 0;
+    if (JS_ToInt32(ctx, &count, argv[2]) || count <= 0) return JS_UNDEFINED;
+    size_t off = 0, len = 0, bpe = 0;
+    JSValue backing = JS_GetTypedArrayBuffer(ctx, argv[1], &off, &len, &bpe);
+    if (JS_IsException(backing)) return JS_EXCEPTION;
+    const int32_t *q = nullptr;
+    if (bpe == sizeof(int32_t)) {
+        size_t abLen = 0;
+        uint8_t *base = JS_GetArrayBuffer(ctx, &abLen, backing);
+        if (base && off + len <= abLen) q = (const int32_t *)(base + off);
+    }
+    if (!q || len / sizeof(int32_t) < (size_t)count * 9) {
+        JS_FreeValue(ctx, backing);
+        return JS_ThrowTypeError(ctx, "__hrpgDrawTileQuads: quads too short");
+    }
+    int32_t animX = 0, animY = 0, g = 0;
+    double m0 = 1, m1 = 0, m2 = 0, m3 = 1, m4 = 0, m5 = 0, alpha = 1;
+    JS_ToInt32(ctx, &animX, argv[3]);
+    JS_ToInt32(ctx, &animY, argv[4]);
+    JS_ToFloat64(ctx, &m0, argv[5]);
+    JS_ToFloat64(ctx, &m1, argv[6]);
+    JS_ToFloat64(ctx, &m2, argv[7]);
+    JS_ToFloat64(ctx, &m3, argv[8]);
+    JS_ToFloat64(ctx, &m4, argv[9]);
+    JS_ToFloat64(ctx, &m5, argv[10]);
+    JS_ToFloat64(ctx, &alpha, argv[11]);
+    JS_ToInt32(ctx, &g, argv[12]);
+
+    int32_t nSrc32 = 0;
+    JSValue lenVal = JS_GetPropertyStr(ctx, argv[0], "length");
+    JS_ToInt32(ctx, &nSrc32, lenVal);
+    JS_FreeValue(ctx, lenVal);
+    const uint32_t nSrc = (nSrc32 > 0 && nSrc32 < 65536) ? (uint32_t)nSrc32 : 0u;
+    static std::vector<dom::Canvas *> srcTbl;
+    srcTbl.resize(nSrc);
+    for (uint32_t k = 0; k < nSrc; ++k) {
+        JSValue sv = JS_GetPropertyUint32(ctx, argv[0], k);
+        dom::Canvas *c = nullptr;
+        if (!resolveSource(ctx, sv, c)) c = nullptr;
+        JS_FreeValue(ctx, sv);
+        srcTbl[k] = c;
+    }
+
+    static const dom::Gco kGcoQ[] = {
+        dom::Gco::SOURCE_OVER, dom::Gco::LIGHTER, dom::Gco::MULTIPLY, dom::Gco::SCREEN,
+        dom::Gco::DIFFERENCE, dom::Gco::DARKEN, dom::Gco::COPY, dom::Gco::SOURCE_ATOP,
+        dom::Gco::DESTINATION_IN, dom::Gco::OTHER};
+    const float fm0 = (float)m0, fm1 = (float)m1, fm2 = (float)m2;
+    const float fm3 = (float)m3, fm4 = (float)m4, fm5 = (float)m5;
+    const float falpha = (float)alpha;
+    const dom::Gco gco = kGcoQ[g >= 0 && g <= 9 ? g : 9];
+    const bool canCull = (fm1 == 0.0f && fm2 == 0.0f && dst->width > 0 && dst->height > 0);
+    const float dstW = (float)dst->width;
+    const float dstH = (float)dst->height;
+
+    static std::vector<canvas2d::DrawItem> items;
+    items.clear();
+    items.reserve((size_t)count);
+    for (int32_t i = 0; i < count; ++i) {
+        const int32_t *r = q + (size_t)i * 9;
+        const uint32_t tid = (uint32_t)r[8];
+        dom::Canvas *src = (tid < nSrc) ? srcTbl[tid] : nullptr;
+        if (!src) continue;
+        const int32_t dx = r[2], dy = r[3], w = r[4], h = r[5];
+        if (w <= 0 || h <= 0) continue;
+        if (canCull) {
+            const float x0 = fm0 * (float)dx + fm4;
+            const float x1 = fm0 * (float)(dx + w) + fm4;
+            if ((x0 < -1.0f && x1 < -1.0f) || (x0 > dstW + 1.0f && x1 > dstW + 1.0f)) continue;
+            const float y0 = fm3 * (float)dy + fm5;
+            const float y1 = fm3 * (float)(dy + h) + fm5;
+            if ((y0 < -1.0f && y1 < -1.0f) || (y0 > dstH + 1.0f && y1 > dstH + 1.0f)) continue;
+        }
+        canvas2d::DrawItem it;
+        it.src = src;
+        it.sx = r[0] + r[6] * animX;
+        it.sy = r[1] + r[7] * animY;
+        it.sw = w;
+        it.sh = h;
+        it.dx = dx;
+        it.dy = dy;
+        it.dw = w;
+        it.dh = h;
+        it.m[0] = fm0; it.m[1] = fm1; it.m[2] = fm2;
+        it.m[3] = fm3; it.m[4] = fm4; it.m[5] = fm5;
+        it.alpha = falpha;
+        it.gco = gco;
+        items.push_back(it);
+        g_ctxDrawCount++;
+    }
+    JS_FreeValue(ctx, backing);
+    if (!items.empty()) {
+        canvas2d::drawImageBatch(dst, items.data(), items.size());
+    }
+    return JS_UNDEFINED;
+}
+
+// ctx.__hrpgDrawTriangles(source, xyuvFloat32, vertexCount): textured triangles
+// under the current transform; u and v in source pixels. False: not drawn.
+CTX_IMPL(__hrpgDrawTriangles)
+    dom::Canvas *dst = getCanvas(ctx, this_val), *src = nullptr;
+    int32_t count = 0;
+    if (!dst || argc < 3 || JS_ToInt32(ctx, &count, argv[2])) return JS_FALSE;
+    if (!resolveSource(ctx, argv[0], src) || !src) return JS_FALSE;
+    if (count < 3) return JS_TRUE;
+    size_t off = 0, len = 0, bpe = 0, abLen = 0;
+    JSValue backing = JS_GetTypedArrayBuffer(ctx, argv[1], &off, &len, &bpe);
+    if (JS_IsException(backing)) return JS_EXCEPTION;
+    uint8_t *base = bpe == sizeof(float) ? JS_GetArrayBuffer(ctx, &abLen, backing) : nullptr;
+    const bool ok = base && off + len <= abLen && len / (4 * sizeof(float)) >= (size_t)count &&
+                    canvas2d::drawTriangles(dst, src, (const float *)(base + off), (size_t)count);
+    JS_FreeValue(ctx, backing);
+    if (ok) g_ctxDrawCount++;
+    return ok ? JS_TRUE : JS_FALSE;
 }
 
 // ctx.__hrpgClearAndDrawBatch(clearRectsInt32, clearCount, sources, recordsFloat64, drawCount):
@@ -452,9 +627,8 @@ CTX_IMPL(__hrpgClearAndDrawBatch)
             it.sw = ecmaToInt32(r[2]); it.sh = ecmaToInt32(r[3]);
             it.dx = ecmaToInt32(r[4]); it.dy = ecmaToInt32(r[5]);
             it.dw = ecmaToInt32(r[6]); it.dh = ecmaToInt32(r[7]);
-            for (int k = 0; k < 6; ++k) it.m[k] = (float)r[8 + k];
-            it.alpha = (float)r[14];
-            const int g = (int)r[15];
+            canvas_args::batchPlacement(dst, r, i ? &items[(size_t)i - 1] : nullptr, it, [](const char *l) { vlogf("%s", l); });
+            const int g = (int)r[15] & 15;
             it.gco = kGco[g >= 0 && g <= 9 ? g : 9];
             if (src) g_ctxDrawCount++;
         }
@@ -580,6 +754,28 @@ CTX_IMPL(__hrpgAdjustTone)
     return JS_UNDEFINED;
 }
 
+// (windowskin, side of the gradient, r, g, b): true when the background was drawn.
+CTX_IMPL(__hrpgWindowBack)
+    dom::Canvas *c = getCanvas(ctx, this_val);
+    dom::Canvas *skin = nullptr;
+    int32_t q = 0;
+    double r = 0, g = 0, b = 0;
+    if (!c || argc < 5 || !resolveSource(ctx, argv[0], skin)) return JS_FALSE;
+    if (JS_ToInt32(ctx, &q, argv[1]) || JS_ToFloat64(ctx, &r, argv[2]) ||
+        JS_ToFloat64(ctx, &g, argv[3]) || JS_ToFloat64(ctx, &b, argv[4]))
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, canvas2d::windowBack(c, skin, q, r, g, b));
+}
+
+CTX_IMPL(__hrpgCutAlpha)
+    dom::Canvas *c = getCanvas(ctx, this_val);
+    int32_t cut = 0;
+    if (!c || argc < 1) return JS_UNDEFINED;
+    if (JS_ToInt32(ctx, &cut, argv[0])) return JS_EXCEPTION;
+    canvas2d::cutAlpha(c, cut);
+    return JS_UNDEFINED;
+}
+
 CTX_IMPL(__hrpgRotateHue)
     dom::Canvas *c = getCanvas(ctx, this_val);
     if (!c || argc < 1) return JS_UNDEFINED;
@@ -587,6 +783,44 @@ CTX_IMPL(__hrpgRotateHue)
     if (JS_ToFloat64(ctx, &offset, argv[0]))
         return JS_EXCEPTION;
     canvas2d::rotateHue(c, offset);
+    return JS_UNDEFINED;
+}
+
+// ctx.__hrpgMatrixBlit(source, sx, sy, sw, sh, dx, dy, dw, dh, m): draws an area
+// recoloured by m, 13 numbers (see canvas2d::Backend::matrixBlit).
+CTX_IMPL(__hrpgMatrixBlit)
+    dom::Canvas *c = getCanvas(ctx, this_val), *src = nullptr;
+    if (!c || argc < 10 || !resolveSource(ctx, argv[0], src)) return JS_UNDEFINED;
+    float from[4];
+    int to[4];
+    for (int i = 0; i < 4; i++) {
+        double d = 0;
+        if (JS_ToFloat64(ctx, &d, argv[i + 1]) || JS_ToInt32(ctx, &to[i], argv[i + 5])) return JS_EXCEPTION;
+        from[i] = (float)d;
+    }
+    float m[13];
+    for (uint32_t i = 0; i < 13; i++) {
+        JSValue e = JS_GetPropertyUint32(ctx, argv[9], i);
+        double d = 0;
+        const int bad = JS_ToFloat64(ctx, &d, e);
+        JS_FreeValue(ctx, e);
+        if (bad) return JS_EXCEPTION;
+        m[i] = (float)d;
+    }
+    canvas2d::matrixBlit(c, src, from, to, m);
+    g_ctxDrawCount++;
+    return JS_UNDEFINED;
+}
+
+// The V8 build has its own direct binding of this (v8_fast_runtime.cc).
+CTX_IMPL(__hrpgTintBlit)
+    dom::Canvas *c = getCanvas(ctx, this_val), *src = nullptr;
+    if (!c || argc < 13 || !resolveSource(ctx, argv[0], src)) return JS_UNDEFINED;
+    int v[12];
+    for (int i = 0; i < 12; i++)
+        if (JS_ToInt32(ctx, &v[i], argv[i + 1])) return JS_EXCEPTION;
+    canvas2d::tintBlit(c, src, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                       v[8], v[9], v[10], v[11]);
     return JS_UNDEFINED;
 }
 
@@ -1331,22 +1565,7 @@ static JSValue js_ctx_set_gco(JSContext *ctx, JSValueConst this_val, JSValueCons
     dom::Canvas *c = getCanvas(ctx, this_val);
     if (!c) return JS_UNDEFINED;
     c->state.globalCompositeOperation = toStr(ctx, val);
-    const std::string &op = c->state.globalCompositeOperation;
-    if (op == "source-over")        c->state.gco = dom::Gco::SOURCE_OVER;
-    else if (op == "lighter")       c->state.gco = dom::Gco::LIGHTER;
-    else if (op == "multiply")      c->state.gco = dom::Gco::MULTIPLY;
-    else if (op == "screen")        c->state.gco = dom::Gco::SCREEN;
-    else if (op == "difference")    c->state.gco = dom::Gco::DIFFERENCE;
-    else if (op == "darken" || op == "darker")
-                                    c->state.gco = dom::Gco::DARKEN;
-    else if (op == "copy")          c->state.gco = dom::Gco::COPY;
-    else if (op == "source-atop")   c->state.gco = dom::Gco::SOURCE_ATOP;
-    else if (op == "destination-in")
-                                    c->state.gco = dom::Gco::DESTINATION_IN;
-    else if (op == "__hrpg-subtract")
-                                    c->state.gco = dom::Gco::SUBTRACT;
-    else if (op == "saturation")    c->state.gco = dom::Gco::SATURATION;
-    else                            c->state.gco = dom::Gco::OTHER;
+    c->state.gco = canvas_args::gcoByName(c->state.globalCompositeOperation);
     return JS_UNDEFINED;
 }
 static JSValue js_ctx_get_font(JSContext *ctx, JSValueConst this_val) {
@@ -2701,13 +2920,20 @@ static JSValue js_media_load(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+static uint32_t g_canvasesMade = 0;   // since the start, for gc_rules.h
+static dom::Canvas *newCanvas() { ++g_canvasesMade; return new dom::Canvas(); }
+
 static JSValue js_doc_createElement(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     std::string tag = toStr(ctx, argv[0]);
     if (tag == "canvas") {
-        dom::Canvas *c = new dom::Canvas();
+        dom::Canvas *c = newCanvas();
         c->width = 1;
         c->height = 1;
-        c->pixels.assign(4, dom::RGBA{0, 0, 0, 0});
+        if (canvas2d::lazyBlankAll()) {
+            c->blank = true;
+        } else {
+            c->pixels.assign(4, dom::RGBA{0, 0, 0, 0});
+        }
         // Do not retain every temporary canvas in Document. Pixi creates many
         // short-lived offscreen canvases; their JS wrappers are collectible and
         // the Canvas finalizer deletes the native object. Keeping those raw
@@ -2945,6 +3171,33 @@ static JSValue js_doc_getElementsByTagName(JSContext *ctx, JSValueConst, int arg
     return arr;
 }
 
+// A canvas taken off the page is no longer drawn, and goes when the script lets
+// go of it. It used to stay on the screen list, with its picture, until the
+// game was closed. Off: ux0:/data/runtime_keep_removed_canvases.flag, on the
+// PC FH_KEEP_REMOVED=1.
+static JSValue js_doc_bodyRemoveChild(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+#ifdef VITA
+    static const bool off = vita_mem::ux0DataMayExist("ux0:/data/runtime_keep_removed_canvases.flag") &&
+                            host::fileExists("ux0:/data/runtime_keep_removed_canvases.flag");
+#else
+    static const bool off = getenv("FH_KEEP_REMOVED") != nullptr;
+#endif
+    if (argc < 1) return JS_UNDEFINED;
+    dom::Canvas *c = JS_IsObject(argv[0]) ? (dom::Canvas *)JS_GetOpaque(argv[0], g_canvasClassId) : nullptr;
+    dom::Window *win = (dom::Window *)JS_GetContextOpaque(ctx);
+    if (!off && c && c->attachedToDOM && win && c != win->doc.gameCanvas) {
+        auto &list = win->doc.allCanvases;
+        list.erase(std::remove(list.begin(), list.end(), c), list.end());
+        c->attachedToDOM = false;
+        vlogf("[canvas] %dx%d taken off the page, %u left\n", c->width, c->height, (unsigned)list.size());
+    }
+    return JS_DupValue(ctx, argv[0]);
+}
+
+static void releaseInlineScriptDomProp(JSContext *ctx, JSValueConst scriptObj,
+                                       const char *prop, const char *codePtr,
+                                       size_t codeLen);
+
 static JSValue js_doc_bodyAppendChild(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc >= 1 && JS_IsObject(argv[0])) {
         // canvas elements appended to <body> become the visible output
@@ -3088,12 +3341,14 @@ static JSValue js_doc_bodyAppendChild(JSContext *ctx, JSValueConst, int argc, JS
             // Inline <script> element (textContent or innerHTML): used by
             // unmodified Steam TCOAAL (zlib.inflateSync) and OMORI (AES-256-CTR).
             {
+                const char *srcProp = "textContent";
                 JSValue codeV = JS_GetPropertyStr(ctx, argv[0], "textContent");
                 size_t codeLen = 0;
                 const char *codePtr = JS_IsString(codeV) ? JS_ToCStringLen(ctx, &codeLen, codeV) : nullptr;
                 if (!codePtr || codeLen == 0) {
                     if (codePtr) JS_FreeCString(ctx, codePtr);
                     JS_FreeValue(ctx, codeV);
+                    srcProp = "innerHTML";
                     codeV = JS_GetPropertyStr(ctx, argv[0], "innerHTML");
                     codeLen = 0;
                     codePtr = JS_IsString(codeV) ? JS_ToCStringLen(ctx, &codeLen, codeV) : nullptr;
@@ -3154,6 +3409,16 @@ static JSValue js_doc_bodyAppendChild(JSContext *ctx, JSValueConst, int argc, JS
                                 JS_FreeValue(ctx, fn);
                             }
                             JS_FreeValue(ctx, global);
+                            if (flatLookupEnabled() && evalLen >= 64) {
+                                std::string text(evalPtr, evalLen);
+                                const int n = string_lookup_flat::flatten(text, fname);
+                                if (n) {
+                                    rewrittenBuf = std::move(text);
+                                    evalPtr = rewrittenBuf.c_str();
+                                    evalLen = rewrittenBuf.size();
+                                    vlogf("[flat-lookup] inline %s: %d decoder(s)\n", fname.c_str(), n);
+                                }
+                            }
                         }
                         JSValue prevScript = g_currentScript;
                         g_currentScript = JS_DupValue(ctx, argv[0]);
@@ -3175,6 +3440,7 @@ static JSValue js_doc_bodyAppendChild(JSContext *ctx, JSValueConst, int argc, JS
                             JS_Call(ctx, onload, JS_UNDEFINED, 0, nullptr);
                         }
                         JS_FreeValue(ctx, onload);
+                        releaseInlineScriptDomProp(ctx, argv[0], srcProp, codePtr, codeLen);
                     }
                 }
                 if (codePtr) JS_FreeCString(ctx, codePtr);
@@ -3185,6 +3451,143 @@ static JSValue js_doc_bodyAppendChild(JSContext *ctx, JSValueConst, int argc, JS
     }
     // appendChild returns the appended node (borrowed reference -> dup)
     return argc >= 1 ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED;
+}
+
+// Executed inline <script> DOM textContent/innerHTML release:
+// Encrypted/inline plugin loaders (e.g. OMORI's .OMORI AES loader, TCOAAL's
+// zlib loader) attach multi-hundred-KB source strings to <script>.innerHTML
+// and keep those DOM nodes in document.body forever (~6.8 MB in OMORI).
+// After JS_Eval + onload finish, deflate the text into C memory (capped at
+// 4 MB compressed) and replace the property with a lazy getter/setter so any
+// later read still returns the exact original string.
+// Off-switch: ux0:/data/runtime_keep_script_dom.flag (PC: FH_KEEP_SCRIPT_DOM).
+struct ReleasedScriptDom {
+    uint32_t rawLen = 0;
+    std::vector<uint8_t> packed;
+};
+static std::vector<ReleasedScriptDom> g_releasedScriptDom;
+static size_t g_releasedScriptDomBytes = 0;
+static constexpr size_t kReleasedScriptDomBudget = 4u << 20;
+
+static bool keepScriptDom() {
+#if defined(VITA) || defined(__vita__)
+    static const bool keep = vita_mem::ux0DataMayExist("ux0:/data/runtime_keep_script_dom.flag") &&
+                             host::fileExists("ux0:/data/runtime_keep_script_dom.flag");
+#else
+    static const bool keep = std::getenv("FH_KEEP_SCRIPT_DOM") != nullptr;
+#endif
+    return keep;
+}
+
+static JSValue js_read_released_script_dom(JSContext *ctx, JSValueConst,
+                                           int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NewString(ctx, "");
+    uint32_t id = 0;
+    if (JS_ToUint32(ctx, &id, argv[0]) < 0 || id >= g_releasedScriptDom.size())
+        return JS_NewString(ctx, "");
+    ReleasedScriptDom &rec = g_releasedScriptDom[id];
+    if (rec.packed.empty()) return JS_NewString(ctx, "");
+    std::string out(rec.rawLen, '\0');
+    uLongf got = rec.rawLen;
+    if (uncompress(reinterpret_cast<Bytef *>(&out[0]), &got,
+                   rec.packed.data(), (uLong)rec.packed.size()) != Z_OK ||
+        got != rec.rawLen) {
+        return JS_ThrowInternalError(ctx, "script dom: inflate failed");
+    }
+    return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+static JSValue js_free_released_script_dom(JSContext *ctx, JSValueConst,
+                                           int argc, JSValueConst *argv) {
+    uint32_t id = 0;
+    if (argc >= 1 && JS_ToUint32(ctx, &id, argv[0]) == 0 && id < g_releasedScriptDom.size()) {
+        ReleasedScriptDom &rec = g_releasedScriptDom[id];
+        if (g_releasedScriptDomBytes >= rec.packed.size())
+            g_releasedScriptDomBytes -= rec.packed.size();
+        else
+            g_releasedScriptDomBytes = 0;
+        std::vector<uint8_t>().swap(rec.packed);
+        rec.rawLen = 0;
+    }
+    return JS_UNDEFINED;
+}
+
+static void releaseInlineScriptDomProp(JSContext *ctx, JSValueConst scriptObj,
+                                       const char *prop, const char *codePtr,
+                                       size_t codeLen) {
+    if (!codePtr || codeLen < 4096 || keepScriptDom()) return;
+    if (g_releasedScriptDomBytes >= kReleasedScriptDomBudget) return;
+    // Do not overwrite if the script itself or onload modified/cleared the property,
+    // or if the JS string contains unpaired UTF-16 surrogates.
+    JSValue curV = JS_GetPropertyStr(ctx, scriptObj, prop);
+    bool unchanged = false;
+    if (JS_IsString(curV)) {
+#ifdef QUICKJS_ON_V8
+        const bool hasLone = JS_V8_HasLoneSurrogate(ctx, curV);
+#else
+        const bool hasLone = false;
+#endif
+        if (!hasLone) {
+            size_t curLen = 0;
+            const char *curPtr = JS_ToCStringLen(ctx, &curLen, curV);
+            if (curPtr) {
+                unchanged = (curLen == codeLen && std::memcmp(curPtr, codePtr, codeLen) == 0);
+                JS_FreeCString(ctx, curPtr);
+            }
+        }
+    }
+    JS_FreeValue(ctx, curV);
+    if (!unchanged) return;
+
+    uLongf bound = compressBound((uLong)codeLen);
+    std::vector<uint8_t> packed(bound);
+    if (compress2(packed.data(), &bound, reinterpret_cast<const Bytef *>(codePtr),
+                  (uLong)codeLen, Z_BEST_SPEED) != Z_OK)
+        return;
+    if (g_releasedScriptDomBytes + bound > kReleasedScriptDomBudget) return;
+    packed.resize(bound);
+    packed.shrink_to_fit();
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fn = JS_GetPropertyStr(ctx, global, "__hrpgDeferScriptDom");
+    if (!JS_IsFunction(ctx, fn)) {
+        JS_FreeValue(ctx, fn);
+        JS_SetPropertyStr(ctx, global, "__hrpgReadScriptDom",
+                          JS_NewCFunction(ctx, js_read_released_script_dom,
+                                          "__hrpgReadScriptDom", 1));
+        JS_SetPropertyStr(ctx, global, "__hrpgFreeScriptDom",
+                          JS_NewCFunction(ctx, js_free_released_script_dom,
+                                          "__hrpgFreeScriptDom", 1));
+        static const char kHelper[] =
+            "(function(g){g.__hrpgDeferScriptDom=function(el,prop,id){"
+            "var cached,has=false;"
+            "Object.defineProperty(el,prop,{enumerable:true,configurable:true,"
+            "get:function(){if(has)return cached;var v=g.__hrpgReadScriptDom(id);"
+            "cached=v;has=true;g.__hrpgFreeScriptDom(id);"
+            "var d=Object.getOwnPropertyDescriptor(this,prop);"
+            "if(d&&d.configurable)Object.defineProperty(this,prop,{value:v,writable:true,enumerable:true,configurable:true});"
+            "return v;},"
+            "set:function(v){cached=v;has=true;g.__hrpgFreeScriptDom(id);"
+            "Object.defineProperty(this,prop,{value:v,writable:true,enumerable:true,configurable:true});"
+            "}});};})(globalThis);";
+        JSValue r = JS_Eval(ctx, kHelper, sizeof(kHelper) - 1, "<script-dom>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, r);
+        fn = JS_GetPropertyStr(ctx, global, "__hrpgDeferScriptDom");
+    }
+    if (JS_IsFunction(ctx, fn)) {
+        const uint32_t id = (uint32_t)g_releasedScriptDom.size();
+        g_releasedScriptDomBytes += packed.size();
+        g_releasedScriptDom.push_back({(uint32_t)codeLen, std::move(packed)});
+        JSValue args[3] = {JS_DupValue(ctx, scriptObj), JS_NewString(ctx, prop),
+                           JS_NewUint32(ctx, id)};
+        JSValue r = JS_Call(ctx, fn, global, 3, args);
+        if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, r);
+        for (JSValue &a : args) JS_FreeValue(ctx, a);
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
 }
 
 static JSValue js_doc_createTextNode(JSContext *ctx, JSValueConst, int, JSValueConst *) {
@@ -3740,6 +4143,27 @@ static bool xhrWantsDeferredText(JSContext *ctx, JSValueConst xhr, const std::st
     return rt.empty() || rt == "text";
 }
 
+// The full response text of a big .json XHR is a two-byte external V8 string
+// (2 bytes per char). Cap at 8 MB UTF-8 (16 MB UTF-16) and require ample
+// unified headroom so huge databases (e.g. Violated Princess 54 MB
+// CommonEvents.json) always use the compact cut text.
+static bool xhrFullTextFits(size_t tn) {
+#ifdef VITA
+    if (tn > (8u << 20)) return false;
+    const size_t need = tn * 2 + (8u << 20);
+    if (tn * 2 >= vita_mem::kLargeThreshold) {
+        return vita_mem::kernelUserHeadroomBytes() >= need;
+    }
+    const struct mallinfo mi = mallinfo();
+    const size_t used = (size_t)mi.uordblks;
+    const size_t total = (size_t)_newlib_heap_size_user;
+    return total > used && need <= total - used;
+#else
+    (void)tn;
+    return false;   // host: no newlib heap; exercise the cut text
+#endif
+}
+
 static void js_xhr_finish_deferred_text(JSContext *ctx, JSValueConst xhr,
                                         const std::string &url) {
     const uint64_t readStart = splitNowUs();
@@ -3755,16 +4179,22 @@ static void js_xhr_finish_deferred_text(JSContext *ctx, JSValueConst xhr,
             tp += 3; tn -= 3;
         }
         // Big texts live outside the JS heap: Look Outside's 11 MB
-        // CommonEvents.json alone is 22 MB as a two-byte V8 string.
+        // CommonEvents.json alone is 22 MB as a two-byte V8 string. When the
+        // lazy JSON pass defers its command lists, the response text can be
+        // the small cut copy instead (see lazy_json::commitPreparedXhr).
+        lazy_json::PreparedXhr *prep =
+            lazy_json::prepareXhrText(host::resolvePath(url), (const uint8_t *)r->data, r->size);
+        JSValue text = lazy_json::commitPreparedXhr(ctx, prep, tp, tn, xhrFullTextFits(tn));
+        if (JS_IsUndefined(text)) {
 #ifdef QUICKJS_ON_V8
-        JSValue text = tn >= 256 * 1024
-            ? JS_V8_NewExternalStringUtf8(ctx, tp, tn)
-            : JS_NewStringLen(ctx, tp, tn);
+            text = tn >= 256 * 1024
+                ? JS_V8_NewExternalStringUtf8(ctx, tp, tn)
+                : JS_NewStringLen(ctx, tp, tn);
 #else
-        JSValue text = JS_NewStringLen(ctx, tp, tn);
+            text = JS_NewStringLen(ctx, tp, tn);
 #endif
+        }
         const uint64_t textUs = splitNowUs() - textStart;
-        lazy_json::registerXhrText(ctx, host::resolvePath(url), (const uint8_t *)tp, tn, text);
         if (readUs + textUs >= 50000)
             vlogf("[xhr-time] %s read_ms=%.1f text_ms=%.1f bytes=%d\n", url.c_str(),
                   readUs / 1000.0, textUs / 1000.0, (int)r->size);
@@ -3795,6 +4225,29 @@ static bool isAudioAssetUrl(const std::string &url) {
            hasExt(".ogg_") || hasExt(".m4a_");
 }
 
+// Where the time from asking for a picture to having it goes. Game thread only.
+static struct LoadSteps {
+    struct Step { uint64_t sum = 0, max = 0; unsigned n = 0;
+        void add(uint64_t us) { sum += us; max = std::max(max, us); ++n; }
+    } readWait, read, handWait, script, decodeWait, decode, uploadWait, upload;
+    // Once per 32 pictures: average/worst of each step.
+    void log() {
+        if (upload.n < 32) return;
+        std::string line;
+        char part[64];
+        auto put = [&](const char *name, const Step &st) {
+            std::snprintf(part, sizeof(part), " %s=%.1f/%.0f", name,
+                          st.n ? st.sum / 1000.0 / st.n : 0.0, st.max / 1000.0);
+            line += part;
+        };
+        put("read-wait", readWait); put("read", read); put("hand-over", handWait);
+        put("script", script); put("decode-wait", decodeWait); put("decode", decode);
+        put("upload-wait", uploadWait); put("upload", upload);
+        vlogf("[img-steps] pictures=%u encrypted=%u avg/max ms:%s\n", upload.n, read.n, line.c_str());
+        *this = LoadSteps();
+    }
+} g_loadSteps;
+
 enum class BgFileXhrKind : uint8_t { Audio, EncryptedImage, DeferredJson };
 
 struct BgAudioXhrJob {
@@ -3803,7 +4256,7 @@ struct BgAudioXhrJob {
     JSValue xhr = JS_UNDEFINED;
     host::XhrResult *result = nullptr;
     lazy_json::PreparedXhr *lazyPrep = nullptr;
-    uint64_t readUs = 0;
+    uint64_t askedUs = 0, startUs = 0, readUs = 0;
 };
 static SceUID g_bgAudXhrMu = -1;
 static SceUID g_bgAudXhrSema = -1;
@@ -3816,38 +4269,79 @@ static size_t g_bgJsonDoneBytes = 0;
 static bool g_bgAudXhrStarted = false;
 
 // Main-thread-only staging queues for memory-bounded off-thread XHR I/O.
-static std::deque<std::pair<std::string, JSValue>> g_bgEncImgWaiting;
-static std::deque<std::pair<std::string, JSValue>> g_bgJsonWaiting;
+struct WaitingImage { std::string first; JSValue second; uint64_t askedUs; };
+static std::deque<WaitingImage> g_bgEncImgWaiting;
+struct WaitingData { JSValue xhr; uint64_t askedUs; };
+static std::deque<std::pair<std::string, WaitingData>> g_bgJsonWaiting;
 static size_t g_bgEncImgInFlight = 0;
+static size_t g_encImgExpected = 0;   // bytes, see picture_queue.h
+// Off with ux0:/data/runtime_no_picture_queue.flag: 4 ahead, 4 or 6 ms a frame.
+static bool pictureQueueEnabled() {
+    static const bool on = !(vita_mem::ux0DataMayExist("ux0:/data/runtime_no_picture_queue.flag") &&
+                             host::fileExists("ux0:/data/runtime_no_picture_queue.flag"));
+    return on;
+}
 static size_t g_bgJsonInFlight = 0;
+// Off with ux0:/data/runtime_no_data_first.flag: data files wait behind the
+// pictures already in line.
+static bool dataFirst() {
+    static const bool on = !(vita_mem::ux0DataMayExist("ux0:/data/runtime_no_data_first.flag") &&
+                             host::fileExists("ux0:/data/runtime_no_data_first.flag"));
+    return on;
+}
+
+// Threads that read and decode keep to one core each. On cores 1 and 2 with
+// ux0:/data/runtime_two_core_loading.flag, or when V8's slowest compiler takes
+// one core at a time (v8shim/turbofan_turns.h): they then find the free one.
+static void onLoadingCores(int usual) {
+#ifdef QUICKJS_ON_V8
+    static const bool two = host::fileExists("ux0:/data/runtime_two_core_loading.flag") ||
+                            !host::fileExists("ux0:/data/v8runtime_two_turbofans.flag");
+#else
+    static const bool two = host::fileExists("ux0:/data/runtime_two_core_loading.flag");
+#endif
+    sceKernelChangeThreadCpuAffinityMask(0, !two ? usual : SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
+}
 
 static void *bgAudioXhrWorkerEntry(void *) {
-    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_2);
-    sceKernelChangeThreadPriority(0, 175);
+    onLoadingCores(SCE_KERNEL_CPU_MASK_USER_2);
+    // On Core 2, below V8's clean-ups (170): at 165 reads made those take
+    // 787-911 ms. Above the decoders (175):
+    // a read needs little of the core, and everything after it waits. Level with
+    // them with ux0:/data/runtime_xhr_level.flag.
+    const bool level = vita_mem::ux0DataMayExist("ux0:/data/runtime_xhr_level.flag");
+    const int usual = level ? 175 : 172;
+    int rank = usual;
+    sceKernelChangeThreadPriority(0, usual);
     for (;;) {
         if (g_bgAudXhrSema >= 0) sceKernelWaitSema(g_bgAudXhrSema, 1, nullptr);
         else sceKernelDelayThread(5000);
         BgAudioXhrJob *job = nullptr;
+        int own = vita_hurry::begin();
         sceKernelLockMutex(g_bgAudXhrMu, 1, nullptr);
         if (!g_bgAudXhrPending.empty()) {
             job = g_bgAudXhrPending.front();
             g_bgAudXhrPending.pop_front();
         }
         sceKernelUnlockMutex(g_bgAudXhrMu, 1);
+        vita_hurry::end(own);
         if (!job) continue;
+        // The game stands still until a map's data is there. V8 optimizing on
+        // this core at 170 stretched that read from 143 to 262-654 ms.
+        const int want = !level && job->kind == BgFileXhrKind::DeferredJson &&
+                         job->url.find("data/Map") != std::string::npos ? 165 : usual;
+        if (want != rank) sceKernelChangeThreadPriority(0, rank = want);
         const uint64_t t0 = splitNowUs();
+        job->startUs = t0;
         job->result = host::xhrGet(job->url);
         job->readUs = splitNowUs() - t0;
         if (job->kind == BgFileXhrKind::DeferredJson &&
             job->result && job->result->status < 400 && job->result->data &&
-            job->result->size >= 256u * 1024u) {
-            const uint8_t *tp = job->result->data;
-            size_t tn = job->result->size;
-            if (tn >= 3 && tp[0] == 0xEF && tp[1] == 0xBB && tp[2] == 0xBF) {
-                tp += 3; tn -= 3;
-            }
-            job->lazyPrep = lazy_json::prepareXhrText(host::resolvePath(job->url), tp, tn);
+            job->result->size >= 64u * 1024u) {
+            job->lazyPrep = lazy_json::prepareXhrText(
+                host::resolvePath(job->url), job->result->data, job->result->size);
         }
+        own = vita_hurry::begin();
         sceKernelLockMutex(g_bgAudXhrMu, 1, nullptr);
         if (job->kind == BgFileXhrKind::Audio) {
             g_bgAudXhrDone.push_back(job);
@@ -3861,6 +4355,7 @@ static void *bgAudioXhrWorkerEntry(void *) {
             g_bgJsonDone.push_back(job);
         }
         sceKernelUnlockMutex(g_bgAudXhrMu, 1);
+        vita_hurry::end(own);
     }
     return nullptr;
 }
@@ -3891,17 +4386,19 @@ static void kickBgFileXhrQueues() {
     if (!g_bgAudXhrStarted) return;
     int pushed = 0;
     size_t doneBytes = 0;
+    const size_t ahead = picture_queue::readAhead(pictureQueueEnabled() ? g_encImgExpected : 0);
     sceKernelLockMutex(g_bgAudXhrMu, 1, nullptr);
     doneBytes = g_bgEncImgDoneBytes;
-    while (!g_bgEncImgWaiting.empty() && g_bgEncImgInFlight < 4u &&
+    while (!g_bgEncImgWaiting.empty() && g_bgEncImgInFlight < ahead &&
            doneBytes < (4u << 20) &&
-           (g_blobs.size() + g_bgEncImgInFlight) < 8u) {
+           (g_blobs.size() + g_bgEncImgInFlight) < picture_queue::inPipeline(ahead)) {
         auto item = std::move(g_bgEncImgWaiting.front());
         g_bgEncImgWaiting.pop_front();
         BgAudioXhrJob *job = new BgAudioXhrJob();
         job->kind = BgFileXhrKind::EncryptedImage;
         job->url = std::move(item.first);
         job->xhr = item.second;
+        job->askedUs = item.askedUs;
         g_bgAudXhrPending.push_back(job);
         ++g_bgEncImgInFlight;
         ++pushed;
@@ -3914,8 +4411,14 @@ static void kickBgFileXhrQueues() {
         BgAudioXhrJob *job = new BgAudioXhrJob();
         job->kind = BgFileXhrKind::DeferredJson;
         job->url = std::move(item.first);
-        job->xhr = item.second;
-        g_bgAudXhrPending.push_back(job);
+        job->xhr = item.second.xhr;
+        job->askedUs = item.second.askedUs;
+        // Before the pictures in line, behind sounds and other data files.
+        auto at = g_bgAudXhrPending.end();
+        if (dataFirst())
+            at = std::find_if(g_bgAudXhrPending.begin(), g_bgAudXhrPending.end(),
+                              [](const BgAudioXhrJob *j) { return j->kind == BgFileXhrKind::EncryptedImage; });
+        g_bgAudXhrPending.insert(at, job);
         ++g_bgJsonInFlight;
         ++pushed;
     }
@@ -3970,7 +4473,7 @@ static JSValue js_xhr_send(JSContext *ctx, JSValueConst this_val, int argc, JSVa
     if (isEncryptedImageUrl(url)) {
         ensureBgAudioXhrWorker();
         if (g_bgAudXhrStarted) {
-            g_bgEncImgWaiting.emplace_back(url, JS_DupValue(ctx, this_val));
+            g_bgEncImgWaiting.push_back({url, JS_DupValue(ctx, this_val), splitNowUs()});
             kickBgFileXhrQueues();
             return JS_UNDEFINED;
         }
@@ -4005,7 +4508,7 @@ static JSValue js_xhr_send(JSContext *ctx, JSValueConst this_val, int argc, JSVa
 #ifdef VITA
         ensureBgAudioXhrWorker();
         if (g_bgAudXhrStarted) {
-            g_bgJsonWaiting.emplace_back(url, JS_DupValue(ctx, this_val));
+            g_bgJsonWaiting.emplace_back(url, WaitingData{JS_DupValue(ctx, this_val), splitNowUs()});
             kickBgFileXhrQueues();
             return JS_UNDEFINED;
         }
@@ -4084,10 +4587,22 @@ static JSValue js_xhr_send(JSContext *ctx, JSValueConst this_val, int argc, JSVa
             if (tn >= 3 && (uint8_t)tp[0] == 0xEF && (uint8_t)tp[1] == 0xBB && (uint8_t)tp[2] == 0xBF) {
                 tp += 3; tn -= 3;
             }
-            JSValue text = JS_NewStringLen(ctx, tp, tn);
+            JSValue text = JS_UNDEFINED;
+            if (endsWithJson(url)) {
+                lazy_json::PreparedXhr *prep =
+                    lazy_json::prepareXhrText(host::resolvePath(url), (const uint8_t *)r->data, r->size);
+                text = lazy_json::commitPreparedXhr(ctx, prep, tp, tn, xhrFullTextFits(tn));
+            }
+            if (JS_IsUndefined(text)) {
+#ifdef QUICKJS_ON_V8
+                text = tn >= 256 * 1024
+                    ? JS_V8_NewExternalStringUtf8(ctx, tp, tn)
+                    : JS_NewStringLen(ctx, tp, tn);
+#else
+                text = JS_NewStringLen(ctx, tp, tn);
+#endif
+            }
             const uint64_t textUs = splitNowUs() - textStart;
-            if (url.size() > 5 && url.compare(url.size() - 5, 5, ".json") == 0)
-                lazy_json::registerXhrText(ctx, host::resolvePath(url), (const uint8_t *)tp, tn, text);
             if (xhrReadUs + textUs >= 50000)
                 vlogf("[xhr-time] %s read_ms=%.1f text_ms=%.1f bytes=%d\n", url.c_str(),
                       xhrReadUs / 1000.0, textUs / 1000.0, (int)r->size);
@@ -4123,30 +4638,17 @@ static JSValue js_image_new(JSContext *ctx, JSValueConst, int argc, JSValueConst
     return obj;
 }
 
-// Largest block malloc can hand out right now, to tell fragmentation from a
-// full heap when a big image fails (diagnostic, failure path only).
-static unsigned largestFreeBlockMB() {
-    unsigned lo = 0, hi = 256;
-    while (lo < hi) {
-        const unsigned mid = (lo + hi + 1) / 2;
-        void *p = malloc((size_t)mid << 20);
-        if (p) { free(p); lo = mid; } else { hi = mid - 1; }
-    }
-    return lo;
-}
+static const char *g_decodingSrc = nullptr;   // for the log
 
 static uint8_t *allocCanvasPixels(void *ctx, int w, int h) {
     dom::Canvas *c = (dom::Canvas *)ctx;
     // The Vita build has no exceptions: a failed operator new runs the abort
     // handler. Probe first so a too-big image fails softly.
     const size_t bytes = (size_t)w * h * sizeof(dom::RGBA);
-#ifdef VITA
-    if (!vita_mem::canAlloc(bytes)) return nullptr;
-#else
-    void *probe = malloc(bytes);
-    if (!probe) return nullptr;
-    free(probe);
-#endif
+    if (!vita_mem::canAlloc(bytes)) {
+        decode_memory::refused = bytes;
+        return nullptr;
+    }
     c->pixels.resize((size_t)w * h);
     c->width = w;
     c->height = h;
@@ -4160,15 +4662,14 @@ static constexpr size_t kTiledImageMinBytes = 4u << 20;
 
 struct TiledDecode {
     dom::Canvas *c;
-    const uint8_t *encodedData = nullptr;
-    size_t encodedSize = 0;
+    const SharedBytes &encoded;
     bool begun = false;
 };
 
 static int tiledBegin(void *ctx, int w, int h) {
     TiledDecode *t = (TiledDecode *)ctx;
     if ((size_t)w * h * 4 < kTiledImageMinBytes) return 0;
-    if (!canvas2d::backend()->beginTiledImage(t->c, w, h, t->encodedData, t->encodedSize)) return 0;
+    if (!canvas2d::backend()->beginTiledImage(t->c, w, h, t->encoded)) return 0;
     t->c->width = w;
     t->c->height = h;
     t->begun = true;
@@ -4187,27 +4688,169 @@ static int tiledRows(void *ctx, int y, int n, uint8_t *rows) {
     return canvas2d::backend()->tiledImageRows(t->c, y, n, px) ? 1 : 0;
 }
 
-static bool decodeTiled(dom::Canvas *c, const uint8_t *data, size_t size) {
+static bool decodeTiled(dom::Canvas *c, const SharedBytes &encoded) {
     if (!canvas2d::backend()) return false;
-    TiledDecode t{c, data, size, false};
-    const int rc = host::decodePngStrips(data, size, 64, tiledBegin, tiledRows, &t);
+    TiledDecode t{c, encoded, false};
+    decode_memory::refused = 0;
+    const int rc = host::decodePngStrips(encoded.data(), encoded.size(), 64, tiledBegin, tiledRows, &t);
     if (!t.begun) return false;
     if (rc == 1 && canvas2d::backend()->endTiledImage(c, true)) return true;
     canvas2d::backend()->endTiledImage(c, false);
-    vlogf("[img] tiled decode failed %dx%d: %s\n", c->width, c->height,
-          host::lastDecodeFailure());
+    vlogf("[img] tiled decode failed %dx%d: %s, refused %uKB, kernel free=%uKB largest block=%uKB\n",
+          c->width, c->height, host::lastDecodeFailure(), (unsigned)(decode_memory::refused >> 10),
+          (unsigned)(vita_mem::kernelUserFreeBytes() >> 10), (unsigned)(vita_mem::largestHeapBlock() >> 10));
     c->width = 0;
     c->height = 0;
     return false;
 }
 #endif
 
-static bool decodeToCanvas(JSContext *ctx, JSValueConst imgObj,
-                           const uint8_t *data, size_t size) {
-    int w = 0, h = 0;
-    dom::Canvas *c = new dom::Canvas();
 #ifdef VITA
-    if (decodeTiled(c, data, size)) {
+static bool peekPngDimensions(const uint8_t *data, size_t size, int &w, int &h) {
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    HpicInfo packed;   // decodes in strips like a PNG (hpic.h)
+    if (host::packedGame() && hpic_info(data, size, &packed)) {
+        w = packed.width;
+        h = packed.height;
+        return true;
+    }
+    if (!data || size < 24 || memcmp(data, sig, 8) != 0) return false;
+    if (memcmp(data + 12, "IHDR", 4) != 0) return false;
+    w = (int)((uint32_t(data[16]) << 24) | (uint32_t(data[17]) << 16) |
+              (uint32_t(data[18]) << 8)  |  uint32_t(data[19]));
+    h = (int)((uint32_t(data[20]) << 24) | (uint32_t(data[21]) << 16) |
+              (uint32_t(data[22]) << 8)  |  uint32_t(data[23]));
+    return w > 0 && h > 0;
+}
+#endif
+
+#ifdef VITA
+// The size of any picture that can be decoded in rows.
+static bool peekPictureDimensions(const uint8_t *data, size_t size, int &w, int &h) {
+    return peekPngDimensions(data, size, w, h) || host::webpSize(data, size, &w, &h);
+}
+
+// Off with ux0:/data/runtime_no_strip_pack.flag.
+static bool stripPackEnabled() {
+    static const bool on = !(vita_mem::ux0DataMayExist("ux0:/data/runtime_no_strip_pack.flag") &&
+                             host::fileExists("ux0:/data/runtime_no_strip_pack.flag"));
+    return on;
+}
+
+static void showImageCanvas(JSContext *ctx, JSValueConst img, dom::Canvas *c) {
+    JS_SetPropertyStr(ctx, img, "width", JS_NewInt32(ctx, c->width));
+    JS_SetPropertyStr(ctx, img, "height", JS_NewInt32(ctx, c->height));
+    JS_SetPropertyStr(ctx, img, "complete", JS_TRUE);
+    JSValue canvasObj = JS_NewObjectClass(ctx, g_canvasClassId);
+    JS_SetOpaque(canvasObj, c);
+    JS_SetPropertyStr(ctx, img, "__canvas", canvasObj);
+}
+
+// picture_rescue.h on the Vita, for a picture the usual way did not get.
+// Off with ux0:/data/runtime_old_picture_rescue.flag.
+struct PictureRescue {
+    JSContext *ctx;
+    dom::Canvas *c;
+    const SharedBytes &encoded;
+    int w = 0, h = 0;                 // from the file, 0 when unknown
+    size_t firstRefused;
+    uint64_t collectUs = 0;
+
+    size_t bytes() const { return (size_t)w * h * 4u; }
+    void again() { decode_memory::refused = 0; }
+    bool noMemory() const {
+        return decode_memory::refused || !strcmp(host::lastDecodeFailure(), "outofmem");
+    }
+    bool strips() {
+        if ((size_t)w * h < 16384u || w > 2048 || h > 2048 || !stripPackEnabled()) return false;
+        again();
+        png_pack16::Bytes packed;
+        uint8_t fmt = tex16::kRgba8;
+        auto coverage = canvas2d::newCoverage(w, h);
+        if (!png_pack16::decode(encoded.data(), encoded.size(), w, h, packed, fmt, &coverage)) return false;
+        std::vector<dom::RGBA>().swap(c->pixels);
+        c->width = w;
+        c->height = h;
+        if (!canvas2d::backend()->uploadPrepackedImageMove(c, fmt, std::move(packed), encoded, 0, 0)) return false;
+        canvas2d::setCoverage(c, coverage);
+        return true;
+    }
+    bool whole() {
+        again();
+        int gw = 0, gh = 0;
+        if (host::decodeImageInto(encoded.data(), encoded.size(), &gw, &gh, allocCanvasPixels, c) > 0) return true;
+        std::vector<dom::RGBA>().swap(c->pixels);
+        return false;
+    }
+    void freeCheap() {
+        const size_t want = std::max<size_t>(bytes() * 2u, 4u << 20);
+        vita_mem::reclaimCaches(want);
+        vita_canvas_backend::dropSpareCopies(want);
+        vita_canvas_backend::flushRetiredForSceneTransition();
+        vita_canvas_backend::trimRedundantMirrorsForSceneTransition();
+    }
+    void collect() {
+        const uint64_t t0 = splitNowUs();
+        JS_RunGC(JS_GetRuntime(ctx));   // V8 frees dead canvases only here
+        freeCheap();
+        collectUs = splitNowUs() - t0;
+    }
+    bool keep() {
+        if (w <= 0 || h <= 0) return false;
+        std::vector<dom::RGBA>().swap(c->pixels);
+        c->width = w;
+        c->height = h;
+        return canvas2d::backend()->deferEncodedImage(c, w, h, encoded);
+    }
+    uint64_t now() { return splitNowUs(); }
+
+    picture_rescue::Got run(const char *src) {
+        static picture_rescue::Collections collections;
+        const size_t outside = vita_mem::kernelUserFreeBytes(), largest = vita_mem::largestHeapBlock();
+        const struct mallinfo mi = mallinfo();
+        char why[24];
+        snprintf(why, sizeof why, "%s", host::lastDecodeFailure());
+        bool collected = false;
+        const uint64_t t0 = splitNowUs();
+        const picture_rescue::Got got = picture_rescue::get(*this, collections, collected);
+        vlogf("[img] no room n=%u %dx%d %s (%s, file %uKB): refused %uKB; kernel free=%uKB, game heap "
+              "free=%uKB largest block=%uKB -> %s in %u ms%s\n", ++count, w, h, src, why,
+              (unsigned)(encoded.size() >> 10), (unsigned)((firstRefused + 1023) >> 10),
+              (unsigned)(outside >> 10), (unsigned)mi.fordblks >> 10, (unsigned)(largest >> 10),
+              picture_rescue::name(got), (unsigned)((splitNowUs() - t0) / 1000),
+              collected ? ", with a full collection" : "");
+        return got;
+    }
+    static unsigned count;
+};
+unsigned PictureRescue::count = 0;
+
+static bool oldPictureRescue() {
+    static const bool old = host::fileExists("ux0:/data/runtime_old_picture_rescue.flag");
+    return old;
+}
+#endif
+
+static bool decodeToCanvas(JSContext *ctx, JSValueConst imgObj,
+                           const SharedBytes &encoded) {
+    const uint8_t *data = encoded.data();
+    const size_t size = encoded.size();
+    int w = 0, h = 0;
+    dom::Canvas *c = newCanvas();
+#ifdef VITA
+    // When the tiles do not fit, decoding the whole picture into one block
+    // needs even more memory and ended the game (#77): keep the PNG instead.
+    bool ready = decodeTiled(c, encoded);
+    int pw = 0, ph = 0;
+    if (!ready && canvas2d::backend() && peekPngDimensions(data, size, pw, ph) &&
+        (size_t)pw * ph * 4 >= kTiledImageMinBytes &&
+        !vita_mem::canAlloc((size_t)pw * ph * 8 + (8u << 20)) &&
+        canvas2d::backend()->deferEncodedImage(c, pw, ph, encoded)) {
+        c->width = pw;
+        c->height = ph;
+        ready = true;
+    }
+    if (ready) {
         JS_SetPropertyStr(ctx, imgObj, "width", JS_NewInt32(ctx, c->width));
         JS_SetPropertyStr(ctx, imgObj, "height", JS_NewInt32(ctx, c->height));
         JS_SetPropertyStr(ctx, imgObj, "complete", JS_TRUE);
@@ -4220,13 +4863,38 @@ static bool decodeToCanvas(JSContext *ctx, JSValueConst imgObj,
 #endif
     // PNG and WebP can decode into the canvas buffer without a separate
     // full-size RGBA buffer to copy from.
-    int streamed = host::decodeImageInto(data, size, &w, &h, allocCanvasPixels, c);
+    const bool svg = svg_image::isSvg(data, size);
+    decode_memory::refused = 0;
+    int streamed = svg ? (svg_image::decode(data, size, &w, &h, allocCanvasPixels, c) ? 1 : -1)
+                       : host::decodeImageInto(data, size, &w, &h, allocCanvasPixels, c);
+#ifdef VITA
+    if (streamed == 0 && !svg && canvas2d::backend() && !oldPictureRescue()) {
+        using picture_rescue::Got;
+        std::vector<dom::RGBA>().swap(c->pixels);
+        PictureRescue rescue{ctx, c, encoded, 0, 0, decode_memory::refused};
+        peekPictureDimensions(data, size, rescue.w, rescue.h);
+        const Got got = rescue.run(g_decodingSrc ? g_decodingSrc : "");
+        if (got == Got::Strips || got == Got::Kept) {
+            showImageCanvas(ctx, imgObj, c);
+            return true;
+        }
+        if (got == Got::Whole) {
+            w = c->width;
+            h = c->height;
+            streamed = 1;
+        } else if (got == Got::Nothing) {
+            canvas2d::freeCanvas(c);
+            delete c;
+            return false;
+        }
+    } else
+#endif
     if (streamed == 0) {
         const struct mallinfo mi = mallinfo();
         vlogf("[img] stream decode failed: %s (%u bytes in, heap used=%uMB free=%uMB largest=%uMB)\n",
               host::lastDecodeFailure(), (unsigned)size,
               (unsigned)(mi.uordblks >> 20), (unsigned)(mi.fordblks >> 20),
-              largestFreeBlockMB());
+              (unsigned)(vita_mem::largestHeapBlock() >> 20));
 #ifdef VITA
         if (canvas2d::backend()) {
 #ifdef QUICKJS_ON_V8
@@ -4239,7 +4907,7 @@ static bool decodeToCanvas(JSContext *ctx, JSValueConst imgObj,
             streamed = host::decodeImageInto(data, size, &w, &h, allocCanvasPixels, c);
             vlogf("[img] retry after freeing tex=%lluKB cpu=%lluKB: %s (largest=%uMB)\n",
                   (unsigned long long)(tex >> 10), (unsigned long long)(cpu >> 10),
-                  streamed > 0 ? "ok" : host::lastDecodeFailure(), largestFreeBlockMB());
+                  streamed > 0 ? "ok" : host::lastDecodeFailure(), (unsigned)(vita_mem::largestHeapBlock() >> 20));
         }
 #endif
     }
@@ -4253,12 +4921,14 @@ static bool decodeToCanvas(JSContext *ctx, JSValueConst imgObj,
             vlogf("[img] decode failed: %s (%u bytes in, heap used=%uMB free=%uMB)\n",
                   host::lastDecodeFailure(), (unsigned)size,
                   (unsigned)(mi.uordblks >> 20), (unsigned)(mi.fordblks >> 20));
+            canvas2d::freeCanvas(c);   // a failed upload can leave a backend entry
             delete c;
             return false;
         }
         if (!allocCanvasPixels(c, w, h)) {
             host::freeImage(pixels);
             vlogf("[img] canvas alloc failed %dx%d\n", w, h);
+            canvas2d::freeCanvas(c);   // a failed upload can leave a backend entry
             delete c;
             return false;
         }
@@ -4271,6 +4941,7 @@ static bool decodeToCanvas(JSContext *ctx, JSValueConst imgObj,
     // Canvas storage is premultiplied; decoded bytes are straight RGBA.
     tex16::premultiplyAndClassify(reinterpret_cast<uint8_t *>(c->pixels.data()),
                                   c->pixels.size());
+    canvas2d::measureCoverage(c);
     JSValue canvasObj = JS_NewObjectClass(ctx, g_canvasClassId);
     JS_SetOpaque(canvasObj, c);
     JS_SetPropertyStr(ctx, imgObj, "__canvas", canvasObj);
@@ -4286,7 +4957,7 @@ static bool decodeToCanvas(JSContext *ctx, JSValueConst imgObj,
         canvas2d::backend()->imageLoading(c);
         const uint32_t texture = canvas2d::nativeTexture(c);
         if (texture) {
-            canvas2d::backend()->imageDecoded(c, data, size);
+            canvas2d::backend()->imageDecoded(c, encoded);
             vlogf("[img] preupload %dx%d tex=%u cpu_after=%u bytes\n",
                   w, h, (unsigned)texture,
                   (unsigned)(c->pixels.capacity() * sizeof(dom::RGBA)));
@@ -4301,28 +4972,39 @@ static JSValue js_image_get_src(JSContext *ctx, JSValueConst this_val) {
     return JS_GetPropertyStr(ctx, this_val, "__src");
 }
 
+// Tells Bitmap.rotateHue (mv_logic_fast.js) that decoding applied this hue.
+static void noteImageHueDone(JSContext *ctx, JSValueConst img, double hue) {
+    if (hue != 0.0) JS_SetPropertyStr(ctx, img, "__hrpgHueDone", JS_NewFloat64(ctx, hue));
+}
+
 #ifdef VITA
 namespace {
 struct BgImageJob {
     JSValue imgObj = JS_UNDEFINED;
     std::string src;
     bool isBlob = false;
-    std::vector<uint8_t> encoded;
+    SharedBytes encoded;
     int w = 0, h = 0;
     int texW = 0, texH = 0;
     uint8_t texFmt = tex16::kRgba8;
-    std::vector<dom::RGBA> pixels;
-    std::vector<uint8_t> packed16;
+    std::vector<dom::RGBA> pixels;   // small pictures, which stay 32-bit
+    png_pack16::Bytes raw;           // bigger ones, until they are packed
+    png_pack16::Bytes packed16;
     int tileCols = 0, tileRows = 0;
     std::vector<canvas2d::PrepackedTile> prepackedTiles;
+    SharedBytes tileBackup;
+    std::shared_ptr<canvas2d::ImageCoverage> coverage;
     bool needsMainDecode = false;
     bool loadFailed = false;
+    double hue = 0.0;      // asked for; 0 again when the bytes could not be tagged
+    uint64_t askedUs = 0, startUs = 0, doneUs = 0;
 };
 
 static SceUID g_bgImgMu = -1;
 static SceUID g_bgImgSema = -1;
 static SceUID g_bgImgDoneSema = -1;
 static std::deque<BgImageJob *> g_bgImgPending;
+static int g_bgImgOut = 0;   // given to the decoders and not back yet, JS thread only
 static std::deque<BgImageJob *> g_bgImgDone;
 static bool g_bgImgStarted = false;
 static int g_bgImgEnabled = -1;
@@ -4338,126 +5020,58 @@ static bool bgImgAsyncEnabled() {
     return g_bgImgEnabled == 1 && canvas2d::backend() != nullptr;
 }
 
-static bool peekPngDimensions(const uint8_t *data, size_t size, int &w, int &h) {
-    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
-    if (!data || size < 24 || memcmp(data, sig, 8) != 0) return false;
-    if (memcmp(data + 12, "IHDR", 4) != 0) return false;
-    w = (int)((uint32_t(data[16]) << 24) | (uint32_t(data[17]) << 16) |
-              (uint32_t(data[18]) << 8)  |  uint32_t(data[19]));
-    h = (int)((uint32_t(data[20]) << 24) | (uint32_t(data[21]) << 16) |
-              (uint32_t(data[22]) << 8)  |  uint32_t(data[23]));
-    return w > 0 && h > 0;
-}
-
 static uint8_t *allocBgPixels(void *opaque, int w, int h) {
     auto *job = (BgImageJob *)opaque;
     if (w <= 0 || h <= 0) return nullptr;
     const size_t n = (size_t)w * (size_t)h;
-    if (!vita_mem::canAlloc(n * sizeof(dom::RGBA))) return nullptr;
-    job->pixels.resize(n);
     job->w = w;
     job->h = h;
+    // Taken directly, never "is there room?" first: another thread took the
+    // room in between and the game closed (3.4 MB, Termina's map 38).
+    if (n >= 16384u) return job->raw.alloc(n * sizeof(dom::RGBA)) ? job->raw.data() : nullptr;
+    job->pixels.resize(n);
     return reinterpret_cast<uint8_t *>(job->pixels.data());
 }
 
 static bool runBgTiledPngJob(BgImageJob *job, int pw, int ph) {
     static constexpr int kTile = 512;
-    const int cols = (pw + kTile - 1) / kTile;
-    const int rows = (ph + kTile - 1) / kTile;
-    const int bandH = std::min(kTile, ph);
-    const size_t bandPx = (size_t)pw * (size_t)bandH;
-    const size_t bandBytes = bandPx * sizeof(dom::RGBA);
-    if (bandBytes > (16u << 20)) return false;
-    if (!vita_mem::canAlloc(bandBytes)) return false;
-
-    struct WorkerTiledCtx {
-        int w, h, cols, rows;
-        int bandY = 0;
-        std::vector<dom::RGBA> bandRows;
-        std::vector<uint8_t> fmt;
+    if ((uint64_t)pw * std::min(kTile, ph) * sizeof(dom::RGBA) > (16u << 20)) return false;
+    const auto canAlloc = [](size_t n) -> bool { return vita_mem::canAlloc(n); };
+    struct Ctx {
+        int w, h;
+        canvas2d::TileBander bander;
         std::vector<canvas2d::PrepackedTile> tiles;
-        bool ok = true;
-    };
-    WorkerTiledCtx tc;
-    tc.w = pw;
-    tc.h = ph;
-    tc.cols = cols;
-    tc.rows = rows;
-    tc.bandRows.resize(bandPx);
-    tc.fmt.assign((size_t)cols, tex16::k565);
-    tc.tiles.resize((size_t)cols * (size_t)rows);
+        std::shared_ptr<canvas2d::ImageCoverage> coverage;
+    } tc{pw, ph, {}, {}, nullptr};
+    if (!tc.bander.start(pw, ph, kTile, canAlloc, vita_canvas_backend::trimPictureTiles())) return false;
+    tc.tiles.resize((size_t)tc.bander.cols * tc.bander.rows);
+    tc.coverage = canvas2d::newCoverage(pw, ph);
 
     auto onBegin = [](void *p, int iw, int ih) -> int {
-        WorkerTiledCtx *s = static_cast<WorkerTiledCtx *>(p);
-        return (iw == s->w && ih == s->h) ? 1 : 0;
+        const Ctx *s = static_cast<const Ctx *>(p);
+        return iw == s->w && ih == s->h;
     };
     auto onRows = [](void *p, int y, int n, uint8_t *rgba) -> int {
-        WorkerTiledCtx *s = static_cast<WorkerTiledCtx *>(p);
-        if (!s->ok || n <= 0 || (y % kTile) + n > kTile) { s->ok = false; return 0; }
-        dom::RGBA *px = reinterpret_cast<dom::RGBA *>(rgba);
-        const size_t count = (size_t)s->w * (size_t)n;
-        for (size_t i = 0; i < count; ++i) {
-            const uint32_t a = px[i].a;
-            if (a == 0u) {
-                px[i] = {0, 0, 0, 0};
-            } else if (a < 255u) {
-                const uint32_t tr = (uint32_t)px[i].r * a + 128u;
-                const uint32_t tg = (uint32_t)px[i].g * a + 128u;
-                const uint32_t tb = (uint32_t)px[i].b * a + 128u;
-                px[i].r = (uint8_t)((tr + (tr >> 8)) >> 8);
-                px[i].g = (uint8_t)((tg + (tg >> 8)) >> 8);
-                px[i].b = (uint8_t)((tb + (tb >> 8)) >> 8);
-            }
-        }
-        for (int tx = 0; tx < s->cols; ++tx) {
-            const int x0 = tx * kTile, tw = std::min(kTile, s->w - x0);
-            for (int r = 0; r < n && s->fmt[tx] != tex16::k4444; ++r) {
-                const uint8_t f = tex16::classify(
-                    reinterpret_cast<const uint8_t *>(px + (size_t)r * (size_t)s->w + x0),
-                    (size_t)tw);
-                if (f > s->fmt[tx]) s->fmt[tx] = f;
-            }
-        }
-        const int localY = y - s->bandY;
-        std::memcpy(s->bandRows.data() + (size_t)localY * (size_t)s->w,
-                    px, count * sizeof(dom::RGBA));
-        const bool bandEnd = (y % kTile) + n == kTile || y + n == s->h;
-        if (bandEnd) {
-            const int ty = s->bandY / kTile;
-            const int th = (y + n) - s->bandY;
-            for (int tx = 0; tx < s->cols; ++tx) {
-                const int x0 = tx * kTile;
-                const int tw = std::min(kTile, s->w - x0);
-                const uint8_t f = s->fmt[tx];
-                const size_t tileBytes = (size_t)tw * (size_t)th * 2u;
-                if (!vita_mem::canAlloc(tileBytes)) { s->ok = false; return 0; }
-                canvas2d::PrepackedTile &pt = s->tiles[(size_t)ty * (size_t)s->cols + tx];
-                pt.tw = tw;
-                pt.th = th;
-                pt.texFmt = f;
-                pt.packed16.resize(tileBytes);
-                for (int r = 0; r < th; ++r) {
-                    const uint8_t *srcRow = reinterpret_cast<const uint8_t *>(
-                        s->bandRows.data() + (size_t)r * (size_t)s->w + x0);
-                    tex16::pack(srcRow, pt.packed16.data() + (size_t)r * (size_t)tw * 2u,
-                                tw, 1, s->bandY + r, f);
-                }
-            }
-            s->bandY = y + n;
-            s->fmt.assign((size_t)s->cols, tex16::k565);
-        }
-        return 1;
+        Ctx *s = static_cast<Ctx *>(p);
+        tex16::premultiplyAndClassify(rgba, (size_t)s->w * n);
+        const dom::RGBA *px = reinterpret_cast<const dom::RGBA *>(rgba);
+        if (s->coverage) s->coverage->addRows(px, y, n);
+        return s->bander.add(y, n, px, [s](int ty, std::vector<canvas2d::PrepackedTile> &band) {
+            std::move(band.begin(), band.end(), s->tiles.begin() + (size_t)ty * band.size());
+            return true;
+        });
     };
-
-    const int rc = host::decodePngStrips(job->encoded.data(), job->encoded.size(),
-                                         64, onBegin, onRows, &tc);
-    std::vector<dom::RGBA>().swap(tc.bandRows);
-    if (rc != 1 || !tc.ok || tc.bandY != ph) return false;
+    if (host::decodePngStrips(job->encoded.data(), job->encoded.size(),
+                              64, onBegin, onRows, &tc) != 1 || !tc.bander.complete())
+        return false;
     job->w = pw;
     job->h = ph;
-    job->tileCols = cols;
-    job->tileRows = rows;
+    job->tileCols = tc.bander.cols;
+    job->tileRows = tc.bander.rows;
     job->prepackedTiles.swap(tc.tiles);
+    job->coverage = std::move(tc.coverage);
+    if (vita_canvas_backend::keepTileBackups())
+        job->tileBackup = tile_backup::pack(job->prepackedTiles, canAlloc);
     return true;
 }
 
@@ -4520,12 +5134,18 @@ static bool runBgScaledPngJob(BgImageJob *job, int pw, int ph, int tw, int th) {
         std::vector<int> ix0, ix1;
         std::vector<uint16_t> fx;
         bool ok = true;
+        bool allSrcOpaque = true;
+        uint8_t *packed = nullptr;   // 565 rows, made while they are in the cache
+        uint64_t premulUs = 0;
+        uint64_t scaleUs = 0;
+        uint64_t packUs = 0;
     };
     ScaleCtx sc;
     sc.sw = pw; sc.sh = ph; sc.tw = tw; sc.th = th;
     sc.prevRow.resize((size_t)pw * 4u);
     sc.dstRgba = new (std::nothrow) uint8_t[dstBytes];
-    if (!sc.dstRgba) return false;
+    if (!sc.dstRgba || !job->packed16.alloc(dstBytes / 2)) return false;
+    sc.packed = job->packed16.data();
     sc.ix0.resize((size_t)tw);
     sc.ix1.resize((size_t)tw);
     sc.fx.resize((size_t)tw);
@@ -4546,8 +5166,12 @@ static bool runBgScaledPngJob(BgImageJob *job, int pw, int ph, int tw, int th) {
     auto onRows = [](void *ctx, int y, int n, uint8_t *rows) -> int {
         ScaleCtx *s = (ScaleCtx *)ctx;
         const size_t rowBytes = (size_t)s->sw * 4u;
-        tex16::premultiplyAndClassify(rows, (size_t)s->sw * (size_t)n);
-        const int stripEnd = y + n;
+        const uint64_t tp0 = splitNowUs();
+        if (tex16::premultiplyAndClassify(rows, (size_t)s->sw * (size_t)n) != tex16::k565)
+            s->allSrcOpaque = false;
+        const uint64_t tp1 = splitNowUs();
+        s->premulUs += tp1 - tp0;
+        const int stripEnd = y + n, firstDstY = s->nextDstY;
         while (s->nextDstY < s->th) {
             float v = (s->nextDstY + 0.5f) * (float)s->sh / (float)s->th - 0.5f;
             if (v < 0.f) v = 0.f;
@@ -4562,21 +5186,20 @@ static bool runBgScaledPngJob(BgImageJob *job, int pw, int ph, int tw, int th) {
                 ? s->prevRow.data()
                 : rows + (size_t)std::max(0, iy1 - y) * rowBytes;
             const unsigned fy = (unsigned)((v - iy0) * 256.f);
-            const unsigned ify = 256u - fy;
             uint8_t *out = s->dstRgba + (size_t)s->nextDstY * (size_t)s->tw * 4u;
-            for (int x = 0; x < s->tw; ++x) {
-                const unsigned fx = s->fx[x], ifx = 256u - fx;
-                const uint8_t *a = r0 + (size_t)s->ix0[x] * 4u;
-                const uint8_t *b = r0 + (size_t)s->ix1[x] * 4u;
-                const uint8_t *c = r1 + (size_t)s->ix0[x] * 4u;
-                const uint8_t *d = r1 + (size_t)s->ix1[x] * 4u;
-                for (int k = 0; k < 4; ++k) {
-                    const unsigned top = a[k] * ifx + b[k] * fx;
-                    const unsigned bot = c[k] * ifx + d[k] * fx;
-                    out[x * 4 + k] = (uint8_t)((top * ify + bot * fy + 32768u) >> 16);
-                }
-            }
+            tex16::bilinearRowRgba(r0, r1, s->ix0.data(), s->ix1.data(),
+                                   s->fx.data(), s->tw, fy, out);
             s->nextDstY++;
+        }
+        const uint64_t tp2 = splitNowUs();
+        s->scaleUs += tp2 - tp1;
+        // An opaque picture ends up 565. One clear pixel changes that, and the
+        // whole picture is packed at the end instead.
+        if (s->allSrcOpaque && s->nextDstY > firstDstY) {
+            tex16::pack(s->dstRgba + (size_t)firstDstY * (size_t)s->tw * 4u,
+                        s->packed + (size_t)firstDstY * (size_t)s->tw * 2u,
+                        s->tw, s->nextDstY - firstDstY, firstDstY, tex16::k565);
+            s->packUs += splitNowUs() - tp2;
         }
         if (n > 0) {
             std::memcpy(s->prevRow.data(), rows + (size_t)(n - 1) * rowBytes, rowBytes);
@@ -4586,24 +5209,93 @@ static bool runBgScaledPngJob(BgImageJob *job, int pw, int ph, int tw, int th) {
         return 1;
     };
 
+    const uint64_t tDec0 = splitNowUs();
     const int rc = host::decodePngStrips(job->encoded.data(), job->encoded.size(),
-                                         64, onBegin, onRows, &sc);
-    if (rc != 1 || !sc.ok || sc.nextDstY != th) return false;
+                                         8, onBegin, onRows, &sc);   // few rows: they stay in the cache
+    const uint64_t tDec1 = splitNowUs();
+    if (rc != 1 || !sc.ok || sc.nextDstY != th) {
+        job->packed16.reset();
+        return false;
+    }
     const size_t dstCount = (size_t)tw * (size_t)th;
-    const uint8_t fmt = tex16::classify(sc.dstRgba, dstCount);
-    try {
-        job->packed16.resize(dstCount * 2u);
-        tex16::pack(sc.dstRgba, job->packed16.data(), tw, th, 0, fmt);
+    const uint8_t fmt = sc.allSrcOpaque ? tex16::k565 : tex16::classify(sc.dstRgba, dstCount);
+    const uint64_t tPack0 = splitNowUs();
+    {
+        if (!sc.allSrcOpaque) tex16::pack(sc.dstRgba, job->packed16.data(), tw, th, 0, fmt);
+        const uint64_t tPack1 = splitNowUs();
+        if ((size_t)pw * (size_t)ph >= 1000000u) {
+            const uint64_t totalDecUs = tDec1 - tDec0;
+            const uint64_t ownUs = sc.premulUs + sc.scaleUs + sc.packUs;
+            const uint64_t pngUs = totalDecUs > ownUs ? totalDecUs - ownUs : 0;
+            vlogf("[img-scale-time] %dx%d->%dx%d png=%.1fms premul=%.1fms scale=%.1fms cls=%.1fms pack=%.1fms fmt=%u %s\n",
+                  pw, ph, tw, th, pngUs / 1000.0, sc.premulUs / 1000.0,
+                  sc.scaleUs / 1000.0, (tPack0 - tDec1) / 1000.0,
+                  (tPack1 - tPack0 + sc.packUs) / 1000.0, (unsigned)fmt, job->src.c_str());
+        }
         job->w = pw;
         job->h = ph;
         job->texW = tw;
         job->texH = th;
         job->texFmt = fmt;
         return true;
-    } catch (...) {
-        std::vector<uint8_t>().swap(job->packed16);
-        return false;
     }
+}
+
+// A picture the packer stored at the size the Vita shows (hpic.h): its pixels
+// are the texture, and the game keeps seeing the original size.
+static bool runBgStoredSizeJob(BgImageJob *job, const HpicInfo &info) {
+    const int tw = info.storedWidth, th = info.storedHeight;
+    if (tw > 2048 || th > 2048) return false;
+    const size_t count = (size_t)tw * th;
+    struct Ctx { png_pack16::Bytes strip, packed; int tw; uint8_t fmt; } c;
+    c.tw = tw;
+    c.fmt = info.format == HPIC_BC1 || info.format == HPIC_565 ? tex16::k565
+          : info.format == HPIC_5551 ? tex16::k5551 : tex16::k4444;
+    if (info.format == HPIC_WEBP) {
+        WebPBitstreamFeatures f;
+        if (WebPGetFeatures(job->encoded.data() + HPIC_HEADER, job->encoded.size() - HPIC_HEADER, &f) ==
+            VP8_STATUS_OK && !f.has_alpha) c.fmt = tex16::k565;
+    }
+    if (!c.strip.alloc((size_t)tw * 4u * 64u) || !c.packed.alloc(count * 2u)) return false;
+    auto target = [](void *p, int, int) -> uint8_t * { return ((Ctx *)p)->strip.data(); };
+    auto done = [](void *p, int y, int n) -> int {
+        Ctx *c = (Ctx *)p;
+        tex16::premultiplyAndClassify(c->strip.data(), (size_t)c->tw * n);
+        tex16::pack(c->strip.data(), c->packed.data() + (size_t)y * c->tw * 2u, c->tw, n, y, c->fmt);
+        return 1;
+    };
+    if (!hpic_decode_stored(job->encoded.data(), job->encoded.size(), 64, target, done, &c))
+        return false;
+    job->packed16.swap(c.packed);
+    job->w = info.width;
+    job->h = info.height;
+    job->texW = tw;
+    job->texH = th;
+    job->texFmt = c.fmt;
+    return true;
+}
+
+// The packer's GPU blocks (gpu_blocks.h), cut into tiles as they are. The file is
+// their compressed copy already: no other is made.
+static bool runBgBlocksJob(BgImageJob *job) {
+    HpicInfo info;
+    if (!hpic_info(job->encoded.data(), job->encoded.size(), &info)) return false;
+    // No smaller copy for the Vita's screen (shouldDownscaleArtwork): 16 bits at
+    // three quarters of the size take more than the blocks at full size.
+    const auto canAlloc = [](size_t n) -> bool { return vita_mem::canAlloc(n); };
+    std::vector<canvas2d::PrepackedTile> tiles;
+    gpu_blocks::Tiler tiler;
+    if (!tiler.run(job->encoded.data(), job->encoded.size(), 512, vita_canvas_backend::trimPictureTiles(), canAlloc,
+                   [&](int, std::vector<canvas2d::PrepackedTile> &band) {
+                       for (auto &t : band) tiles.push_back(std::move(t));
+                       return true;
+                   })) return false;
+    job->w = info.width;
+    job->h = info.height;
+    job->tileCols = tiler.cols;
+    job->tileRows = tiler.rows;
+    job->prepackedTiles.swap(tiles);
+    return true;
 }
 
 static void runBgImageJob(BgImageJob *job) {
@@ -4614,13 +5306,21 @@ static void runBgImageJob(BgImageJob *job) {
             job->loadFailed = true;
             return;
         }
-        job->encoded.assign(r->data, r->data + r->size);
-        host::freeXhr(r);
+        job->encoded = SharedBytes::adopt(r->data, r->size, [r] { host::freeXhr(r); });
     }
     if (job->encoded.empty()) {
         job->loadFailed = true;
         return;
     }
+    if (job->hue != 0.0) {
+        SharedBytes tagged = hue_rotate::tag(job->encoded, job->hue);
+        if (tagged.empty()) job->hue = 0.0;
+        else job->encoded = std::move(tagged);
+    }
+    HpicInfo packed;
+    if (vita_canvas_backend::drawsBlocks(job->encoded.data(), job->encoded.size()) && runBgBlocksJob(job)) return;
+    if (host::packedGame() && hpic_info(job->encoded.data(), job->encoded.size(), &packed) &&
+        packed.storedWidth < packed.width && runBgStoredSizeJob(job, packed)) return;
     int pw = 0, ph = 0;
     const bool isPng = peekPngDimensions(job->encoded.data(), job->encoded.size(), pw, ph);
     const float rs = vita_canvas_backend::renderScale();
@@ -4645,89 +5345,118 @@ static void runBgImageJob(BgImageJob *job) {
         job->needsMainDecode = true;
         return;
     }
+    // Short of memory: decode in strips instead of asking for a block the size
+    // of the 32-bit picture. Both workers can want one at the same time.
+    const bool inRows = isPng || host::webpSize(job->encoded.data(), job->encoded.size(), &pw, &ph);
+    const size_t plain = inRows && pw <= 2048 && ph <= 2048 ? (size_t)pw * (size_t)ph : 0;
+    const bool mayStrip = plain >= 16384u && stripPackEnabled() &&
+        !shouldDownscaleArtwork(job->src, pw, ph, rs, artTw, artTh);
+    const auto inStrips = [&]() -> bool {
+        job->coverage = canvas2d::newCoverage(pw, ph);
+        if (png_pack16::decode(job->encoded.data(), job->encoded.size(), pw, ph,
+                               job->packed16, job->texFmt, &job->coverage)) {
+            job->w = pw;
+            job->h = ph;
+            vlogf("[img] in strips %dx%d %s\n", pw, ph, job->src.c_str());
+            return true;
+        }
+        job->coverage.reset();
+        job->texFmt = tex16::kRgba8;
+        return false;
+    };
+    if (mayStrip && plain >= 131072u && !vita_mem::canAlloc(plain * 8u) && inStrips()) return;
     int w = 0, h = 0;
     int rc = host::decodeImageInto(job->encoded.data(), job->encoded.size(),
                                    &w, &h, allocBgPixels, job);
     if (rc <= 0) {
         std::vector<dom::RGBA>().swap(job->pixels);
+        job->raw.reset();
+        if (mayStrip && inStrips()) return;
         uint8_t *px = nullptr;
         if (host::decodeImage(job->encoded.data(), job->encoded.size(), &w, &h, &px) <= 0) {
             job->needsMainDecode = true;
             return;
         }
-        if (!allocBgPixels(job, w, h)) {
+        uint8_t *dst = allocBgPixels(job, w, h);
+        if (!dst) {
             host::freeImage(px);
             job->needsMainDecode = true;
             return;
         }
-        memcpy(job->pixels.data(), px, (size_t)w * (size_t)h * 4u);
+        memcpy(dst, px, (size_t)w * (size_t)h * 4u);
         host::freeImage(px);
     }
     const size_t count = (size_t)job->w * (size_t)job->h;
-    if (count == 0 || job->pixels.size() < count) {
+    if (count == 0 || (job->raw.size() / 4u < count && job->pixels.size() < count)) {
         job->needsMainDecode = true;
         return;
     }
-    uint8_t *raw = reinterpret_cast<uint8_t *>(job->pixels.data());
+    uint8_t *raw = job->raw.empty() ? reinterpret_cast<uint8_t *>(job->pixels.data())
+                                    : job->raw.data();
     uint8_t fmt = tex16::premultiplyAndClassify(raw, count);
     // Also downscale standalone artwork decoded outside the PNG strip path.
+    // Without memory for the copies the picture stays as decoded: a failed
+    // operator new closes the game here (no exceptions on the Vita).
     if (shouldDownscaleArtwork(job->src, job->w, job->h, rs, artTw, artTh)) {
-        try {
-            const size_t dstCount = (size_t)artTw * (size_t)artTh;
-            std::vector<uint8_t> scaled(dstCount * 4u);
+        const size_t dstCount = (size_t)artTw * (size_t)artTh;
+        png_pack16::Bytes scaled;
+        if (scaled.alloc(dstCount * 4u) && job->packed16.alloc(dstCount * 2u)) {
             upscaleBilinear(raw, job->w, job->h, scaled.data(), artTw, artTh);
             fmt = tex16::classify(scaled.data(), dstCount);
-            job->packed16.resize(dstCount * 2u);
             tex16::pack(scaled.data(), job->packed16.data(), artTw, artTh, 0, fmt);
             job->texW = artTw;
             job->texH = artTh;
             job->texFmt = fmt;
             std::vector<dom::RGBA>().swap(job->pixels);
+            job->raw.reset();
             return;
-        } catch (...) {
-            std::vector<uint8_t>().swap(job->packed16);
-            job->texW = job->texH = 0;
         }
     }
+    if ((job->coverage = canvas2d::newCoverage(job->w, job->h)))
+        job->coverage->addRows(reinterpret_cast<const dom::RGBA *>(raw), 0, job->h);
     // Match vita_canvas_backend's kTex16MinPixels (16384): pack 16-bit on the
     // worker thread and drop the 32-bit RGBA immediately to keep RAM low.
-    if (count >= 16384u) {
-        try {
-            job->packed16.resize(count * 2u);
-            tex16::pack(raw, job->packed16.data(), job->w, job->h, 0, fmt);
-            job->texFmt = fmt;
-            std::vector<dom::RGBA>().swap(job->pixels);
-        } catch (...) {
-            std::vector<uint8_t>().swap(job->packed16);
-            job->texFmt = tex16::kRgba8;
-        }
+    if (count < 16384u) return;
+    if (job->packed16.alloc(count * 2u)) {
+        tex16::pack(raw, job->packed16.data(), job->w, job->h, 0, fmt);
+        job->texFmt = fmt;
+        job->raw.reset();
+    } else {
+        // No room for the copy: give the 32-bit block back and start over.
+        job->raw.reset();
+        if (!mayStrip || !inStrips()) job->needsMainDecode = true;
     }
 }
 
 static void *bgImageWorkerEntry(void *arg) {
     const int workerIdx = (int)(intptr_t)arg;
-    sceKernelChangeThreadCpuAffinityMask(
-        0, workerIdx == 0 ? SCE_KERNEL_CPU_MASK_USER_1 : SCE_KERNEL_CPU_MASK_USER_2);
+    onLoadingCores(workerIdx == 0 ? SCE_KERNEL_CPU_MASK_USER_1 : SCE_KERNEL_CPU_MASK_USER_2);
     sceKernelChangeThreadPriority(0, 175);
     for (;;) {
         if (g_bgImgDoneSema >= 0) sceKernelWaitSema(g_bgImgDoneSema, 1, nullptr);
         if (g_bgImgSema >= 0) sceKernelWaitSema(g_bgImgSema, 1, nullptr);
         else sceKernelDelayThread(5000);
         BgImageJob *job = nullptr;
+        int own = vita_hurry::begin();
         sceKernelLockMutex(g_bgImgMu, 1, nullptr);
         if (!g_bgImgPending.empty()) {
             job = g_bgImgPending.front();
             g_bgImgPending.pop_front();
         }
         sceKernelUnlockMutex(g_bgImgMu, 1);
+        vita_hurry::end(own);
         if (!job) {
             if (g_bgImgDoneSema >= 0) sceKernelSignalSema(g_bgImgDoneSema, 1);
             continue;
         }
+        job->startUs = splitNowUs();
         runBgImageJob(job);
+        job->doneUs = splitNowUs();
+        own = vita_hurry::begin();
         sceKernelLockMutex(g_bgImgMu, 1, nullptr);
         g_bgImgDone.push_back(job);
         sceKernelUnlockMutex(g_bgImgMu, 1);
+        vita_hurry::end(own);
     }
     return nullptr;
 }
@@ -4755,44 +5484,59 @@ static void ensureBgImageWorkers() {
           (unsigned)g_bgImgMu, (unsigned)g_bgImgSema, (unsigned)g_bgImgDoneSema);
 }
 
+// What keeping this picture costs, in 16-bit pixels: its texture without the
+// blank borders and its file, which stays in memory too.
+static uint32_t storedPixels(uint64_t textureBytes, const BgImageJob &job) {
+    if (!vita_canvas_backend::trimPictureTiles()) return 0;
+    return (uint32_t)((textureBytes + job.encoded.size() + job.tileBackup.size()) / 2u + 1024u);
+}
+
 static void finalizeBgImageJob(JSContext *ctx, BgImageJob *job) {
     bool ok = false;
     if (job->loadFailed) {
         vlogf("[img] LOAD FAIL %s\n", job->src.c_str());
     } else if (job->needsMainDecode) {
-        ok = decodeToCanvas(ctx, job->imgObj, job->encoded.data(), job->encoded.size());
+        g_decodingSrc = job->src.c_str();
+        ok = decodeToCanvas(ctx, job->imgObj, job->encoded);
+        g_decodingSrc = nullptr;
         if (!ok) vlogf("[img] DECODE FAIL %s\n", job->src.c_str());
     } else if (!job->prepackedTiles.empty() && canvas2d::backend()) {
-        dom::Canvas *c = new dom::Canvas();
+        dom::Canvas *c = newCanvas();
         c->width = job->w;
         c->height = job->h;
+        c->storedPixels = storedPixels(canvas2d::tileBytes(job->prepackedTiles), *job);
         if (canvas2d::backend()->uploadPrepackedTiledImage(
                 c, job->w, job->h, 512, job->tileCols, job->tileRows,
-                job->prepackedTiles, job->encoded)) {
+                job->prepackedTiles, job->encoded, job->tileBackup)) {
             JS_SetPropertyStr(ctx, job->imgObj, "width", JS_NewInt32(ctx, job->w));
             JS_SetPropertyStr(ctx, job->imgObj, "height", JS_NewInt32(ctx, job->h));
             JS_SetPropertyStr(ctx, job->imgObj, "complete", JS_TRUE);
             JSValue canvasObj = JS_NewObjectClass(ctx, g_canvasClassId);
             JS_SetOpaque(canvasObj, c);
             JS_SetPropertyStr(ctx, job->imgObj, "__canvas", canvasObj);
+            canvas2d::setCoverage(c, job->coverage);
             vlogf("[img] tiled-bg %dx%d\n", job->w, job->h);
             ok = true;
         } else {
+            canvas2d::freeCanvas(c);   // a failed upload can leave a backend entry
             delete c;
-            ok = decodeToCanvas(ctx, job->imgObj, job->encoded.data(), job->encoded.size());
+            ok = decodeToCanvas(ctx, job->imgObj, job->encoded);
         }
     } else if (!job->packed16.empty() && canvas2d::backend()) {
-        dom::Canvas *c = new dom::Canvas();
+        dom::Canvas *c = newCanvas();
         c->width = job->w;
         c->height = job->h;
-        if (canvas2d::backend()->uploadPrepackedImage(
-                c, job->texFmt, job->packed16.data(), job->packed16.size(),
-                job->encoded.data(), job->encoded.size(),
+        const size_t packedBytes = job->packed16.size();   // moved away below
+        if (canvas2d::backend()->uploadPrepackedImageMove(
+                c, job->texFmt, std::move(job->packed16),
+                job->encoded,
                 job->texW, job->texH)) {
             if (job->texW > 0) {
+                c->storedPixels = storedPixels(packedBytes, *job);
                 vlogf("[img] art-scale %dx%d -> %dx%d %s\n",
                       job->w, job->h, job->texW, job->texH, job->src.c_str());
             }
+            canvas2d::setCoverage(c, job->coverage);
             JS_SetPropertyStr(ctx, job->imgObj, "width", JS_NewInt32(ctx, job->w));
             JS_SetPropertyStr(ctx, job->imgObj, "height", JS_NewInt32(ctx, job->h));
             JS_SetPropertyStr(ctx, job->imgObj, "complete", JS_TRUE);
@@ -4801,14 +5545,16 @@ static void finalizeBgImageJob(JSContext *ctx, BgImageJob *job) {
             JS_SetPropertyStr(ctx, job->imgObj, "__canvas", canvasObj);
             ok = true;
         } else {
+            canvas2d::freeCanvas(c);   // a failed upload can leave a backend entry
             delete c;
-            ok = decodeToCanvas(ctx, job->imgObj, job->encoded.data(), job->encoded.size());
+            ok = decodeToCanvas(ctx, job->imgObj, job->encoded);
         }
     } else if (!job->pixels.empty()) {
-        dom::Canvas *c = new dom::Canvas();
+        dom::Canvas *c = newCanvas();
         c->width = job->w;
         c->height = job->h;
         c->pixels.swap(job->pixels);
+        canvas2d::setCoverage(c, job->coverage);
         JS_SetPropertyStr(ctx, job->imgObj, "width", JS_NewInt32(ctx, job->w));
         JS_SetPropertyStr(ctx, job->imgObj, "height", JS_NewInt32(ctx, job->h));
         JS_SetPropertyStr(ctx, job->imgObj, "complete", JS_TRUE);
@@ -4818,11 +5564,11 @@ static void finalizeBgImageJob(JSContext *ctx, BgImageJob *job) {
         if (canvas2d::backend()) {
             canvas2d::backend()->imageLoading(c);
             const uint32_t tex = canvas2d::nativeTexture(c);
-            if (tex) canvas2d::backend()->imageDecoded(c, job->encoded.data(), job->encoded.size());
+            if (tex) canvas2d::backend()->imageDecoded(c, job->encoded);
         }
         ok = true;
     }
-    (void)ok;
+    if (ok) noteImageHueDone(ctx, job->imgObj, job->hue);
     g_deferredImageLoads.push_back(job->imgObj);
     delete job;
 }
@@ -4833,6 +5579,9 @@ static void pumpBgImageJobs(JSContext *ctx, int frameCount) {
     int drained = 0;
     const int maxPerFrame = (frameCount <= 30) ? 16 : 6;
     while (drained < maxPerFrame) {
+        // Handing over is instant, the upload is not (about 5 ms per MB):
+        // several big pictures in one frame would hold up the drawing.
+        if (vita_canvas_backend::pendingUploadBytes() >= (3u << 20)) break;
         BgImageJob *job = nullptr;
         sceKernelLockMutex(g_bgImgMu, 1, nullptr);
         if (!g_bgImgDone.empty()) {
@@ -4841,21 +5590,41 @@ static void pumpBgImageJobs(JSContext *ctx, int frameCount) {
         }
         sceKernelUnlockMutex(g_bgImgMu, 1);
         if (!job) break;
+        --g_bgImgOut;
         ++drained;
         sceKernelSignalSema(g_bgImgDoneSema, 1);
+        const uint64_t upUs = splitNowUs();
+        g_loadSteps.decodeWait.add(job->startUs - job->askedUs);
+        g_loadSteps.decode.add(job->doneUs - job->startUs);
+        g_loadSteps.uploadWait.add(upUs - job->doneUs);
         finalizeBgImageJob(ctx, job);
+        g_loadSteps.upload.add(splitNowUs() - upUs);
+        g_loadSteps.log();
         if (frameCount > 30 && (timerNowUs() - t0) >= 12000ull) break;
     }
 }
 } // namespace
 #endif
 
-static bool decodeBase64DataUri(const std::string &src, std::vector<uint8_t> &out) {
+static bool decodeDataUri(const std::string &src, std::vector<uint8_t> &out) {
     const size_t comma = src.find(',');
     if (comma == std::string::npos) return false;
     const std::string meta = src.substr(0, comma);
-    if (meta.find(";base64") == std::string::npos) return false;
-    if (meta.find("svg") != std::string::npos) return false;
+    if (meta.find(";base64") == std::string::npos) {
+        // Plain text with %XX codes: how SVG pictures are usually given.
+        const auto hex = [](char c) {
+            return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+        };
+        out.clear();
+        out.reserve(src.size() - comma);
+        for (size_t i = comma + 1; i < src.size(); ++i) {
+            const int hi = src[i] == '%' && i + 2 < src.size() ? hex(src[i + 1]) : -1;
+            const int lo = hi >= 0 ? hex(src[i + 2]) : -1;
+            if (lo >= 0) { out.push_back((uint8_t)(hi << 4 | lo)); i += 2; }
+            else out.push_back((uint8_t)src[i]);
+        }
+        return svg_image::isSvg(out.data(), out.size());
+    }
     static const int8_t kDec[128] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -4886,15 +5655,61 @@ static bool decodeBase64DataUri(const std::string &src, std::vector<uint8_t> &ou
     return !out.empty();
 }
 
+// The hue this picture will be asked for right after it loads (mv_logic_fast.js
+// sets it), so that decoding can apply it. Used up by one load: the engine
+// reuses Image objects.
+static double takeImageHue(JSContext *ctx, JSValueConst img) {
+    JSValue v = JS_GetPropertyStr(ctx, img, "__hrpgHue");
+    double hue = 0.0;
+    if (JS_IsNumber(v)) JS_ToFloat64(ctx, &hue, v);
+    JS_FreeValue(ctx, v);
+    if (hue != 0.0) JS_SetPropertyStr(ctx, img, "__hrpgHue", JS_NewInt32(ctx, 0));
+    v = JS_GetPropertyStr(ctx, img, "__hrpgHueDone");
+    const bool stale = JS_IsNumber(v);
+    JS_FreeValue(ctx, v);
+    if (stale) JS_SetPropertyStr(ctx, img, "__hrpgHueDone", JS_NewInt32(ctx, 0));
+    return hue;
+}
+
+// Decode on this thread, with the hue when there is one.
+static bool decodeToCanvasHue(JSContext *ctx, JSValueConst img, SharedBytes bytes, double hue) {
+    if (hue != 0.0) {
+        SharedBytes tagged = hue_rotate::tag(bytes, hue);
+        if (tagged.empty()) hue = 0.0;
+        else bytes = std::move(tagged);
+    }
+    if (!decodeToCanvas(ctx, img, bytes)) return false;
+    noteImageHueDone(ctx, img, hue);
+#ifndef VITA
+    if (getenv("FH_PICLOG")) {   // host_draw_log.cpp names pictures by their file
+        JSValue canvas = JS_GetPropertyStr(ctx, img, "__canvas"), url = JS_GetPropertyStr(ctx, img, "__hrpgUrl");
+        if (!JS_IsString(url)) { JS_FreeValue(ctx, url); url = JS_GetPropertyStr(ctx, img, "__src"); }
+        if (auto *c = (dom::Canvas *)JS_GetOpaque(canvas, g_canvasClassId)) c->id = toStr(ctx, url);
+        JS_FreeValue(ctx, canvas);
+        JS_FreeValue(ctx, url);
+    }
+#endif
+    return true;
+}
+
 static JSValue js_image_set_src(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
     std::string src = toStr(ctx, val);
+    const double hue = takeImageHue(ctx, this_val);
     JS_SetPropertyStr(ctx, this_val, "__src", JS_NewString(ctx, src.c_str()));
+    // Clear any prior decoded image state so recycled Image instances
+    // (Bitmap._reuseImages) never expose stale dimensions or __canvas while
+    // cleared or while the next src loads asynchronously.
+    JS_SetPropertyStr(ctx, this_val, "width", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, this_val, "height", JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, this_val, "complete", JS_FALSE);
+    JS_SetPropertyStr(ctx, this_val, "__canvas", JS_NULL);
+    if (src.empty()) return JS_UNDEFINED;
 
     if (src.rfind("data:", 0) == 0) {
         vlogf("[img] src data:... (%u bytes)\n", (unsigned)src.size());
         std::vector<uint8_t> decoded;
-        if (decodeBase64DataUri(src, decoded) &&
-            decodeToCanvas(ctx, this_val, decoded.data(), decoded.size())) {
+        if (decodeDataUri(src, decoded) &&
+            decodeToCanvas(ctx, this_val, SharedBytes(std::move(decoded)))) {
             g_deferredImageLoads.push_back(JS_DupValue(ctx, this_val));
         } else {
             vlogf("[img] unsupported data URI (%u bytes)\n", (unsigned)src.size());
@@ -4911,6 +5726,7 @@ static JSValue js_image_set_src(JSContext *ctx, JSValueConst this_val, JSValueCo
         BgImageJob *job = new BgImageJob();
         job->imgObj = JS_DupValue(ctx, this_val);
         job->src = src;
+        job->hue = hue;
         if (src.rfind("blob:", 0) == 0) {
             job->isBlob = true;
             auto it = g_blobs.find(src);
@@ -4927,8 +5743,10 @@ static JSValue js_image_set_src(JSContext *ctx, JSValueConst this_val, JSValueCo
             }
             JS_FreeValue(ctx, urlHint);
         }
+        job->askedUs = splitNowUs();
         sceKernelLockMutex(g_bgImgMu, 1, nullptr);
         g_bgImgPending.push_back(job);
+        ++g_bgImgOut;
         sceKernelUnlockMutex(g_bgImgMu, 1);
         sceKernelSignalSema(g_bgImgSema, 1);
         return JS_UNDEFINED;
@@ -4939,7 +5757,7 @@ static JSValue js_image_set_src(JSContext *ctx, JSValueConst this_val, JSValueCo
         auto it = g_blobs.find(src);
         if (it != g_blobs.end()) {
             vlogf("[img] blob src %s (%u bytes)\n", src.c_str(), (unsigned)it->second.size());
-            if (!decodeToCanvas(ctx, this_val, it->second.data(), it->second.size()))
+            if (!decodeToCanvasHue(ctx, this_val, it->second, hue))
                 vlogf("[img] DECODE FAIL %s\n", src.c_str());
         } else {
             vlogf("[img] UNKNOWN blob src %s\n", src.c_str());
@@ -4949,12 +5767,13 @@ static JSValue js_image_set_src(JSContext *ctx, JSValueConst this_val, JSValueCo
         if (r->status < 400 && r->data) {
             // The Decrypter path goes through Blob/createObjectURL, so a
             // direct .src assignment (plain png/ogg) needs no decryption.
-            if (!decodeToCanvas(ctx, this_val, r->data, r->size))
-                vlogf("[img] DECODE FAIL %s (%d bytes)\n", src.c_str(), (int)r->size);
+            const size_t bytes = r->size;
+            if (!decodeToCanvasHue(ctx, this_val, SharedBytes::adopt(r->data, bytes, [r] { host::freeXhr(r); }), hue))
+                vlogf("[img] DECODE FAIL %s (%d bytes)\n", src.c_str(), (int)bytes);
         } else {
             vlogf("[img] LOAD FAIL %s -> %d\n", src.c_str(), r->status);
+            host::freeXhr(r);
         }
-        host::freeXhr(r);
     }
 
     // fire onload on the next frame tick: the engine sets .src first, then
@@ -5194,6 +6013,9 @@ static double audioElementVolume(JSContext *ctx, JSValueConst elem) {
             volume *= evalAudioParam(ctx, master, nowSec);
         }
         JS_FreeValue(ctx, master);
+        JSValue distance = JS_GetPropertyStr(ctx, elem, "__nativePannerGain");
+        if (JS_IsObject(distance)) volume *= evalAudioParam(ctx, distance, nowSec);
+        JS_FreeValue(ctx, distance);
     }
     return volume >= 0.0 ? (volume > 1.0 ? 1.0 : volume) : 0.0;
 }
@@ -5468,6 +6290,7 @@ static int audioBufferIdOf(JSContext *ctx, JSValueConst buffer) {
 
 static JSValue js_source_start(JSContext *ctx, JSValueConst thisV, int argc, JSValueConst *argv);
 static JSValue js_source_stop(JSContext *ctx, JSValueConst thisV, int argc, JSValueConst *argv);
+static JSValue js_source_refresh_volume(JSContext *ctx, JSValueConst thisV, int argc, JSValueConst *argv);
 static JSValue js_node_connect(JSContext *ctx, JSValueConst thisV, int argc, JSValueConst *argv);
 static JSValue js_node_disconnect(JSContext *ctx, JSValueConst thisV, int argc, JSValueConst *argv);
 static JSValue makeAudioParam(JSContext *ctx, double initialValue);
@@ -5482,6 +6305,8 @@ static JSValue js_create_buffer_source(JSContext *ctx, JSValueConst, int argc, J
     JS_SetPropertyStr(ctx, src, "disconnect", JS_NewCFunction(ctx, js_node_disconnect, "disconnect", 1));
     JS_SetPropertyStr(ctx, src, "start", JS_NewCFunction(ctx, js_source_start, "start", 3));
     JS_SetPropertyStr(ctx, src, "stop", JS_NewCFunction(ctx, js_source_stop, "stop", 1));
+    JS_SetPropertyStr(ctx, src, "__refreshVolume",
+                      JS_NewCFunction(ctx, js_source_refresh_volume, "__refreshVolume", 0));
     JS_SetPropertyStr(ctx, src, "gain", makeAudioParam(ctx, 1.0));
     // playbackRate is an AudioParam (the streaming plugin calls
     // setValueAtTime on it per chunk); a bare number throws.
@@ -5515,18 +6340,20 @@ static bool g_bgAudStarted = false;
 static int g_pendingBgm = 0; // JS thread only
 
 static void *bgAudioWorkerEntry(void *) {
-    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_2);
+    onLoadingCores(SCE_KERNEL_CPU_MASK_USER_2);
     sceKernelChangeThreadPriority(0, 175);
     for (;;) {
         if (g_bgAudSema >= 0) sceKernelWaitSema(g_bgAudSema, 1, nullptr);
         else sceKernelDelayThread(5000);
         BgAudioJob *job = nullptr;
+        int own = vita_hurry::begin();
         sceKernelLockMutex(g_bgAudMu, 1, nullptr);
         if (!g_bgAudPending.empty()) {
             job = g_bgAudPending.front();
             g_bgAudPending.pop_front();
         }
         sceKernelUnlockMutex(g_bgAudMu, 1);
+        vita_hurry::end(own);
         if (!job) continue;
         const uint64_t t0 = timerNowUs();
         if (job->ticket) {
@@ -5537,9 +6364,11 @@ static void *bgAudioWorkerEntry(void *) {
         }
         job->decodeUs = timerNowUs() - t0;
         std::vector<uint8_t>().swap(job->encoded);
+        own = vita_hurry::begin();
         sceKernelLockMutex(g_bgAudMu, 1, nullptr);
         g_bgAudDone.push_back(job);
         sceKernelUnlockMutex(g_bgAudMu, 1);
+        vita_hurry::end(own);
     }
     return nullptr;
 }
@@ -5604,7 +6433,7 @@ static void finishBgmJob(JSContext *ctx, BgAudioJob *job) {
     JS_FreeValue(ctx, src);
     if (current) {
         JS_SetPropertyStr(ctx, elem, "__bgmTicket", JS_UNDEFINED);
-        if (job->vorbis.decoder) {
+        if (job->vorbis.ready()) {
             vita_audio::StreamInfo info;
             const uint64_t start = timerNowUs();
             const int id = vita_audio::finishStream(job->vorbis, job->src, &info);
@@ -5724,7 +6553,10 @@ static JSValue js_decode_audio_data(JSContext *ctx, JSValueConst, int argc, JSVa
         }
     }
 #else
+    // PC tool: no decoder. A silent one-second buffer keeps the game going
+    // (id 0 means "decode failed", which MZ treats as a fatal load error).
     duration = 1.0;
+    id = 1;
 #endif
     JSValue buf = newAudioBuffer(ctx, id);
     if (JS_IsException(buf)) return buf;
@@ -6247,10 +7079,8 @@ static JSValue js_make_node(JSContext *ctx, const char *kind) {
         JS_SetPropertyStr(ctx, node, "gain", makeAudioParam(ctx, 1.0));
     } else if (strcmp(kind, "panner") == 0) {
         JS_SetPropertyStr(ctx, node, "panningModel", JS_NewString(ctx, "equalpower"));
-        JS_SetPropertyStr(ctx, node, "positionX", makeAudioParam(ctx, 0.0));
-        JS_SetPropertyStr(ctx, node, "positionY", makeAudioParam(ctx, 0.0));
-        JS_SetPropertyStr(ctx, node, "positionZ", makeAudioParam(ctx, 0.0));
-        // MV's _updatePanner calls setPosition(x, y, z); no 3D stage here.
+        // polyfills.js adds the rest of PannerNode: distance models,
+        // orientation and the listener.
         JS_SetPropertyStr(ctx, node, "setPosition",
                           JS_NewCFunction(ctx, js_noop, "setPosition", 3));
     }
@@ -6387,19 +7217,13 @@ static JSValue js_context_create_buffer(JSContext *ctx, JSValueConst, int argc,
     return buf;
 }
 
-static JSValue js_source_start(JSContext *ctx, JSValueConst thisV, int argc, JSValueConst *argv) {
-    JSValue bv = JS_GetPropertyStr(ctx, thisV, "buffer");
-    const int bufId = audioBufferIdOf(ctx, bv);
-    JS_FreeValue(ctx, bv);
-    JSValue lv = JS_GetPropertyStr(ctx, thisV, "loop");
-    const bool loop = JS_ToBool(ctx, lv) == 1;
-    JS_FreeValue(ctx, lv);
-
-    // Walk connected AudioNode chain (source -> gain -> panner -> masterGain)
-    // so WebAudio SE playback honors both per-sound and master volume.
+// Volume of a source through its connected nodes (source -> gain -> panner ->
+// masterGain), so WebAudio SE playback honors per-sound, distance and master
+// volume.
+static double sourceChainVolume(JSContext *ctx, JSValueConst source) {
     const double nowSec = audioContextNowSec();
     double vol = 1.0;
-    JSValue cur = JS_DupValue(ctx, thisV);
+    JSValue cur = JS_DupValue(ctx, source);
     for (int hop = 0; hop < 6 && JS_IsObject(cur); ++hop) {
         JSValue g = JS_GetPropertyStr(ctx, cur, "gain");
         if (JS_IsObject(g)) vol *= evalAudioParam(ctx, g, nowSec);
@@ -6409,8 +7233,33 @@ static JSValue js_source_start(JSContext *ctx, JSValueConst thisV, int argc, JSV
         cur = next;
     }
     JS_FreeValue(ctx, cur);
-    if (vol < 0.0) vol = 0.0;
-    if (vol > 1.0) vol = 1.0;
+    return vol < 0.0 ? 0.0 : vol > 1.0 ? 1.0 : vol;
+}
+
+// Re-reads the volume of a playing source (its panner moved or a gain changed).
+// Returns the volume, or -1 once the sound has ended.
+static JSValue js_source_refresh_volume(JSContext *ctx, JSValueConst thisV, int, JSValueConst *) {
+    const double vol = sourceChainVolume(ctx, thisV);
+#ifdef VITA
+    JSValue vv = JS_GetPropertyStr(ctx, thisV, "__voiceId");
+    int32_t voice = 0;
+    JS_ToInt32(ctx, &voice, vv);
+    JS_FreeValue(ctx, vv);
+    if (voice <= 0 || !vita_audio::voiceIsPlaying(voice)) return JS_NewFloat64(ctx, -1.0);
+    vita_audio::setVoiceVolume(voice, (float)vol);
+#endif
+    return JS_NewFloat64(ctx, vol);
+}
+
+static JSValue js_source_start(JSContext *ctx, JSValueConst thisV, int argc, JSValueConst *argv) {
+    JSValue bv = JS_GetPropertyStr(ctx, thisV, "buffer");
+    const int bufId = audioBufferIdOf(ctx, bv);
+    JS_FreeValue(ctx, bv);
+    JSValue lv = JS_GetPropertyStr(ctx, thisV, "loop");
+    const bool loop = JS_ToBool(ctx, lv) == 1;
+    JS_FreeValue(ctx, lv);
+
+    const double vol = sourceChainVolume(ctx, thisV);
 
     int voice = 0;
 #ifdef VITA
@@ -6570,7 +7419,7 @@ static JSValue js_blob_new(JSContext *ctx, JSValueConst, int argc, JSValueConst 
         }
         if (!bytes.empty()) {
             std::string key = "blob:" + std::to_string(g_blobCounter++);
-            g_blobs[key] = std::move(bytes);
+            g_blobs[key] = SharedBytes(std::move(bytes));
             vlogf("[blob] create %s bytes=%u remaining=%u\n",
                   key.c_str(), (unsigned)g_blobs[key].size(),
                   (unsigned)g_blobs.size());
@@ -6808,7 +7657,7 @@ static JSValue js_worker_new(JSContext *ctx, JSValueConst newTarget,
     std::vector<uint8_t> src;
     auto it = g_blobs.find(url);
     if (it != g_blobs.end()) {
-        src = it->second;
+        src.assign(it->second.data(), it->second.data() + it->second.size());
     } else {
         // Non-blob URL: fetch synchronously like a browser resolving the
         // worker script. One-shot; failures are fatal to this worker.
@@ -7105,6 +7954,10 @@ static JSValue js_require(JSContext *ctx, JSValueConst, int argc, JSValueConst *
                     return JS_ThrowInternalError(c2, "unlinkSync failed: %s", p.c_str());
                 return JS_UNDEFINED;
             }, "unlinkSync", 1));
+        JS_SetPropertyStr(ctx, fs, "__removeFolderSync",
+            JS_NewCFunction(ctx, [](JSContext *c2, JSValueConst, int argc2, JSValueConst *av) {
+                return JS_NewBool(c2, argc2 > 0 && host::removeFolder(toStr(c2, av[0]), argc2 > 1 && JS_ToBool(c2, av[1])));
+            }, "__removeFolderSync", 2));
         JS_SetPropertyStr(ctx, fs, "accessSync",
             JS_NewCFunction(ctx, [](JSContext *c2, JSValueConst, int argc2, JSValueConst *av) {
                 if (argc2 < 1)
@@ -7226,7 +8079,9 @@ static JSValue js_require(JSContext *ctx, JSValueConst, int argc, JSValueConst *
             }, "getAchievementNames", 0));
         const char *noops[] = {"awardAchievement", "clearAchievement", "getAchievement",
                                "clearAllAchievements", "activateAchievement",
-                               "indicateAchievementProgress", "getNumberOfPlayers"};
+                               "indicateAchievementProgress", "getNumberOfPlayers",
+                               // OrangeGreenworks asks for a ticket while it loads.
+                               "getAuthSessionTicket", "cancelAuthTicket"};
         for (const char *n : noops)
             JS_SetPropertyStr(ctx, gw, n, JS_NewCFunction(ctx, retTrue, n, 1));
         // Stats API (Cyclone-Steam / OrangeGreenworks call these after a
@@ -7347,6 +8202,14 @@ static JSValue js_canvas_hrpgRelease(JSContext *ctx, JSValueConst this_val,
     return JS_TRUE;
 }
 
+// canvas.__hrpgStoredPixels(): what a loaded picture really takes, in pixels,
+// or 0 when that is its full size (__hrpgCapImageCache in polyfills.js).
+static JSValue js_canvas_hrpgStoredPixels(JSContext *ctx, JSValueConst this_val,
+                                          int, JSValueConst *) {
+    const dom::Canvas *c = (const dom::Canvas *)JS_GetOpaque(this_val, g_canvasClassId);
+    return JS_NewFloat64(ctx, c && !c->gpuTargetDirty ? (double)c->storedPixels : 0.0);
+}
+
 static JSValue js_canvas_hrpgSetPreferCpu(JSContext *ctx, JSValueConst this_val,
                                           int argc, JSValueConst *argv) {
     dom::Canvas *c = (dom::Canvas *)JS_GetOpaque(this_val, g_canvasClassId);
@@ -7355,12 +8218,22 @@ static JSValue js_canvas_hrpgSetPreferCpu(JSContext *ctx, JSValueConst this_val,
     return JS_TRUE;
 }
 
+// canvas.__hrpgDrawnInto(): Pixi is about to draw into this texture (pixi_walk_fast.js).
+static JSValue js_canvas_hrpgDrawnInto(JSContext *, JSValueConst this_val, int, JSValueConst *) {
+    dom::Canvas *c = (dom::Canvas *)JS_GetOpaque(this_val, g_canvasClassId);
+    if (c && !c->attachedToDOM) canvas2d::drawnInto(c, g_frameCount);
+    return JS_UNDEFINED;
+}
+
 // ---- class registration --------------------------------------------------------------------
 
 static const JSCFunctionListEntry g_canvasProto[] = {
     JS_CFUNC_DEF("getContext", 1, js_canvas_getContext),
+    JS_CFUNC_DEF("toDataURL", 2, js_canvas_toDataURL),
     JS_CFUNC_DEF("__hrpgRelease", 0, js_canvas_hrpgRelease),
+    JS_CFUNC_DEF("__hrpgStoredPixels", 0, js_canvas_hrpgStoredPixels),
     JS_CFUNC_DEF("__hrpgSetPreferCpu", 1, js_canvas_hrpgSetPreferCpu),
+    JS_CFUNC_DEF("__hrpgDrawnInto", 0, js_canvas_hrpgDrawnInto),
     JS_CGETSET_DEF("width", js_canvas_get_width, js_canvas_set_width),
     JS_CGETSET_DEF("height", js_canvas_get_height, js_canvas_set_height),
 };
@@ -7368,13 +8241,19 @@ static const JSCFunctionListEntry g_contextProto[] = {
     JS_CFUNC_DEF("fillRect", 4, js_ctx_fillRect),
     JS_CFUNC_DEF("clearRect", 4, js_ctx_clearRect),
     JS_CFUNC_DEF("drawImage", 9, js_ctx_drawImage),
-    JS_CFUNC_DEF("__hrpgDrawBatch", 3, js_ctx___hrpgDrawBatch),
+    JS_CFUNC_DEF("__hrpgDrawBatch", 4, js_ctx___hrpgDrawBatch),
+    JS_CFUNC_DEF("__hrpgDrawTileQuads", 13, js_ctx___hrpgDrawTileQuads),
     JS_CFUNC_DEF("__hrpgClearAndDrawBatch", 5, js_ctx___hrpgClearAndDrawBatch),
     JS_CFUNC_DEF("__hrpgDrawRadialLights", 5, js_ctx___hrpgDrawRadialLights),
+    JS_CFUNC_DEF("__hrpgDrawTriangles", 3, js_ctx___hrpgDrawTriangles),
     JS_CFUNC_DEF("getImageData", 4, js_ctx_getImageData),
     JS_CFUNC_DEF("putImageData", 3, js_ctx_putImageData),
     JS_CFUNC_DEF("__hrpgAdjustTone", 3, js_ctx___hrpgAdjustTone),
+    JS_CFUNC_DEF("__hrpgWindowBack", 5, js_ctx___hrpgWindowBack),
+    JS_CFUNC_DEF("__hrpgCutAlpha", 1, js_ctx___hrpgCutAlpha),
     JS_CFUNC_DEF("__hrpgRotateHue", 1, js_ctx___hrpgRotateHue),
+    JS_CFUNC_DEF("__hrpgTintBlit", 13, js_ctx___hrpgTintBlit),
+    JS_CFUNC_DEF("__hrpgMatrixBlit", 10, js_ctx___hrpgMatrixBlit),
     JS_CFUNC_DEF("__hrpgPixel", 2, js_ctx___hrpgPixel),
     JS_CFUNC_DEF("__hrpgReadRGB", 2, js_ctx___hrpgReadRGB),
     JS_CFUNC_DEF("__hrpgApngLoad", 1, js_ctx___hrpgApngLoad),
@@ -7483,7 +8362,8 @@ void install(JSContext *ctx, dom::Window *win) {
                            host::fileExists("ux0:/data/runtime_eager_json.flag");
     lazy_json::setEnabled(!eagerJson);
 #else
-    lazy_json::setEnabled(!host::fileExists("ux0:/data/runtime_eager_json.flag"));
+    lazy_json::setEnabled(!getenv("FH_EAGER_JSON") &&
+                          !host::fileExists("ux0:/data/runtime_eager_json.flag"));
 #endif
     lazy_json::install(ctx, vita_log);
     // __mvNatives for mv_natives.js (native stock MV methods).
@@ -7628,7 +8508,7 @@ void install(JSContext *ctx, dom::Window *win) {
             return JS_UNDEFINED;
         }, "prepend", 1));
     JS_SetPropertyStr(ctx, body, "removeChild",
-        JS_NewCFunction(ctx, js_noop, "removeChild", 1));
+        JS_NewCFunction(ctx, js_doc_bodyRemoveChild, "removeChild", 1));
     // getElementsByTagName('*') returns an empty array-like (no elements)
     JS_SetPropertyStr(ctx, body, "getElementsByTagName",
         JS_NewCFunction(ctx, [](JSContext *c2, JSValueConst, int, JSValueConst *) {
@@ -7666,6 +8546,16 @@ void install(JSContext *ctx, dom::Window *win) {
         JS_SetPropertyStr(ctx, fonts, "ready", ready);
         JS_SetPropertyStr(ctx, doc, "fonts", fonts);
     }
+    // __hrpgDeclareFont(family, file under the game folder): false when there
+    // is no such file. FontFace.load() of the MZ boot uses it.
+    JS_SetPropertyStr(ctx, global, "__hrpgDeclareFont",
+        JS_NewCFunction(ctx, [](JSContext *c2, JSValueConst, int argc, JSValueConst *av) {
+            if (argc < 2) return JS_FALSE;
+            const std::string file = host::resolvePath(toStr(c2, av[1]));
+            if (!host::fileExists(file)) return JS_FALSE;
+            canvas2d::declareFont(toStr(c2, av[0]), file);
+            return JS_TRUE;
+        }, "__hrpgDeclareFont", 2));
     // __hrpgFontLoaded(name): true when the native canvas has that font
     // family registered. MV before 1.5 checks fonts by comparing
     // measureText of "GameFont, sans-serif" with "sans-serif", but the
@@ -7942,7 +8832,11 @@ void install(JSContext *ctx, dom::Window *win) {
             return JS_NewString(c2, (w2 && !w2->gameRoot.empty()) ? w2->gameRoot.c_str() : ".");
         }, "cwd", 0));
     JSValue procArgv = JS_NewArray(ctx);
-    JS_SetPropertyUint32(ctx, procArgv, 0, JS_NewString(ctx, "nw"));
+    // argv[0] is the game's program, with backslashes as on Windows: plugins cut
+    // it at the last one to find the folders next to www ("scenario\\...").
+    std::string program = projectRoot + "/Game.exe";
+    std::replace(program.begin(), program.end(), '/', '\\');
+    JS_SetPropertyUint32(ctx, procArgv, 0, JS_NewString(ctx, program.c_str()));
     JS_SetPropertyUint32(ctx, procArgv, 1, JS_NewString(ctx, "index.html"));
     for (size_t i = 0; i < launchArgs.size(); ++i)
         JS_SetPropertyUint32(ctx, procArgv, (uint32_t)(i + 2), JS_NewString(ctx, launchArgs[i].c_str()));
@@ -8191,6 +9085,18 @@ void install(JSContext *ctx, dom::Window *win) {
             if (argc < 1) return JS_FALSE;
             return JS_NewBool(c2, host::fileExists(toStr(c2, argv[0])));
         }, "__hrpgFileExists", 1));
+
+    // __hrpgRestoreAhead(canvas or Image): the scene being built will draw it.
+    // Without one: the scene has started. See installRestoreAhead.
+    JS_SetPropertyStr(ctx, global, "__hrpgRestoreAhead", JS_NewCFunction(ctx,
+        [](JSContext *c2, JSValueConst, int argc, JSValueConst *argv) -> JSValue {
+            canvas2d::Backend *b = canvas2d::backend();
+            if (!b) return JS_UNDEFINED;
+            dom::Canvas *c = nullptr;
+            if (argc < 1) b->restoreAheadEnd();
+            else if (resolveSource(c2, argv[0], c)) b->restoreAhead(c);
+            return JS_UNDEFINED;
+        }, "__hrpgRestoreAhead", 1));
 
     JS_SetPropertyStr(ctx, global, "__hrpgOpenOsk", JS_NewCFunction(ctx,
         [](JSContext *c2, JSValueConst, int argc, JSValueConst *argv) -> JSValue {
@@ -8944,13 +9850,25 @@ static double bootNowMs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+#ifdef QUICKJS_ON_V8
+// object_room.h. Off with ux0:/data/runtime_no_object_room.flag.
+static bool objectRoomEnabled() {
+#ifdef VITA
+    return !(vita_mem::ux0DataMayExist("ux0:/data/runtime_no_object_room.flag") &&
+             host::fileExists("ux0:/data/runtime_no_object_room.flag"));
+#else
+    return !getenv("FH_NO_OBJECT_ROOM");
+#endif
+}
+#endif
+
 BootResult evalFile(JSContext *ctx, const std::string &path) {
     BootResult res;
-#ifdef VITA
     // Fast native-backed short-circuit for stbvorbis_stream.js and stbvorbis.js
     // (AudioStreaming.js / OggOnly.js): skips XHR-fetching 210 KB asm.js blobs
     // and allocating 2 x 16 MB = 32 MB of unused asm.js Worker ArrayBuffers
     // because native C++ audio.cpp / __nativeVorbisDecode handles OGG directly.
+    // Off switch: ux0:/data/runtime_scripted_vorbis.flag (PC: FH_SCRIPTED_VORBIS).
     {
         const size_t sl = path.find_last_of("/\\");
         const char *base = (sl == std::string::npos) ? path.c_str() : (path.c_str() + sl + 1);
@@ -8965,9 +9883,14 @@ BootResult evalFile(JSContext *ctx, const std::string &path) {
         };
         const bool isStream = ieq(base, "stbvorbis_stream.js");
         const bool isWhole = !isStream && ieq(base, "stbvorbis.js");
-        if ((isStream || isWhole) &&
-            !(vita_mem::ux0DataMayExist("ux0:/data/runtime_scripted_vorbis.flag") &&
-              host::fileExists("ux0:/data/runtime_scripted_vorbis.flag"))) {
+#ifdef VITA
+        const bool scriptedVorbis =
+            vita_mem::ux0DataMayExist("ux0:/data/runtime_scripted_vorbis.flag") &&
+            host::fileExists("ux0:/data/runtime_scripted_vorbis.flag");
+#else
+        const bool scriptedVorbis = getenv("FH_SCRIPTED_VORBIS") != nullptr;
+#endif
+        if ((isStream || isWhole) && !scriptedVorbis) {
             static const char kStreamStub[] =
                 "(function(G){"
                 "G.stbvorbis=G.stbvorbis||{};"
@@ -8976,15 +9899,39 @@ BootResult evalFile(JSContext *ctx, const std::string &path) {
                 "    return function(inp){ if(!inp||inp.eof) cb({data:null,sampleRate:0,eof:true,error:'native vorbis missing'}); };"
                 "  };"
                 "}"
+                "if(typeof G.stbvorbis.decode!=='function'){"
+                "  G.stbvorbis.decode=function(buf,cb){"
+                "    if(typeof cb==='function'){"
+                "      var inp=G.stbvorbis.decodeStream(cb);"
+                "      inp({data:buf,eof:false});"
+                "      inp({data:null,eof:true});"
+                "      return;"
+                "    }"
+                "    return new Promise(function(resolve,reject){"
+                "      try{"
+                "        var u8=buf instanceof Uint8Array?buf:(ArrayBuffer.isView(buf)?new Uint8Array(buf.buffer,buf.byteOffset,buf.byteLength):new Uint8Array(buf));"
+                "        var r=G.__nativeVorbisDecode([u8]);"
+                "        if(!r||r.error||!r.data) reject(new Error((r&&r.error)||'native vorbis decode failed'));"
+                "        else resolve({data:r.data,sampleRate:r.sampleRate});"
+                "      }catch(e){ reject(e); }"
+                "    });"
+                "  };"
+                "}"
                 "if(typeof G.__tryAudioSwap==='function') G.__tryAudioSwap();"
                 "})(typeof globalThis!=='undefined'?globalThis:this);";
             static const char kWholeStub[] =
                 "(function(G){"
                 "G.stbvorbis=G.stbvorbis||{};"
-                "G.stbvorbis.decode=function(buf){"
+                "G.stbvorbis.decode=function(buf,cb){"
+                "  if(typeof cb==='function'&&typeof G.stbvorbis.decodeStream==='function'){"
+                "    var inp=G.stbvorbis.decodeStream(cb);"
+                "    inp({data:buf,eof:false});"
+                "    inp({data:null,eof:true});"
+                "    return;"
+                "  }"
                 "  return new Promise(function(resolve,reject){"
                 "    try{"
-                "      var u8=buf instanceof Uint8Array?buf:new Uint8Array(buf);"
+                "      var u8=buf instanceof Uint8Array?buf:(ArrayBuffer.isView(buf)?new Uint8Array(buf.buffer,buf.byteOffset,buf.byteLength):new Uint8Array(buf));"
                 "      var r=G.__nativeVorbisDecode([u8]);"
                 "      if(!r||r.error||!r.data) reject(new Error((r&&r.error)||'native vorbis decode failed'));"
                 "      else resolve({data:r.data,sampleRate:r.sampleRate});"
@@ -9004,7 +9951,6 @@ BootResult evalFile(JSContext *ctx, const std::string &path) {
             JS_FreeValue(ctx, JS_GetException(ctx));
         }
     }
-#endif
     const double tRead0 = bootNowMs();
     std::vector<char> buf;
     size_t evalSize = 0;
@@ -9075,7 +10021,27 @@ BootResult evalFile(JSContext *ctx, const std::string &path) {
         }
         JS_FreeValue(ctx, fn);
         JS_FreeValue(ctx, global);
+        if (flatLookupEnabled() && evalSize >= 64) {
+            std::string text(buf.data(), evalSize);
+            const int n = string_lookup_flat::flatten(text, path);
+            if (n) {
+                buf.assign(text.c_str(), text.c_str() + text.size() + 1);
+                evalSize = text.size();
+                vlogf("[flat-lookup] %s: %d decoder(s)\n", path.c_str(), n);
+            }
+        }
     }
+#ifdef QUICKJS_ON_V8
+    if (object_room::isEngineFile(path) && objectRoomEnabled()) {
+        std::string text(buf.data(), evalSize);
+        const int n = object_room::add(text);
+        if (n) {
+            buf.assign(text.c_str(), text.c_str() + text.size() + 1);
+            evalSize = text.size();
+            vlogf("[object-room] %s: %d constructors\n", path.c_str(), n);
+        }
+    }
+#endif
     const double tEval0 = bootNowMs();
     JSValue val = JS_Eval(ctx, buf.data(), evalSize, path.c_str(),
                            JS_EVAL_TYPE_GLOBAL);
@@ -9192,6 +10158,13 @@ static bool callMediaHandler(JSContext *ctx, JSValueConst elem,
 void pumpNativeMedia(JSContext *ctx) {
 #ifdef VITA
     vita_video::pump();
+    if (ctx && vita_video::isBlocking()) {
+        // The game's frames stop while a movie plays, but its music goes on:
+        // a tune asked for just before the movie finishes loading only here.
+        pumpBgAudioXhrJobs(ctx);
+        pumpBgAudioJobs(ctx);
+        pumpNativeAudioElements(ctx);
+    }
     if (!ctx || JS_IsUndefined(g_activeVideoElement)) return;
 
     const vita_video::Status st = vita_video::status();
@@ -9303,19 +10276,85 @@ void shutdownNativeMedia(JSContext *ctx) {
 }
 
 #if defined(VITA) && defined(QUICKJS_ON_V8)
-// Major GC count when the last scene change started an incremental GC
-// instead of a full one; ~0u when none is outstanding.
-static uint32_t g_incrementalGcMajorMark = ~0u;
-// Frame of the last full GC from this function (scene change or low memory).
-static int g_lastFullGcFrame = -100000;
-static size_t g_lastFullGcPostRoom = 0;
-static long long g_lastFullGcFreedBytes = 0;
+static gc_rules::Rules g_gcRules;
+static bool g_roomShort = false;   // at the last memory check
+static bool g_outsideShort = false;
 
-static uint32_t v8MajorGcCount() {
-    uint64_t minorUs, majorUs;
-    uint32_t minorCount, majorCount;
-    JS_HrpgGcStats(&minorUs, &minorCount, &majorUs, &majorCount);
-    return majorCount;
+static gc_rules::Memory memoryNow() {
+    const struct mallinfo mi = mallinfo();
+    gc_rules::Memory m;
+    m.newlib = _newlib_heap_size_user > (unsigned)mi.uordblks
+        ? _newlib_heap_size_user - (unsigned)mi.uordblks : 0;
+    m.outside = vita_mem::kernelUserFreeBytes();
+    m.room = m.newlib + (m.outside > vita_mem::kKernelOsReserve ? m.outside - vita_mem::kKernelOsReserve : 0);
+    if (JS_V8_OldSteps()) m.outside = SIZE_MAX;
+    m.vramFreeKb = vita_canvas_backend::vramFreeKB();
+    m.heapTextures = vita_canvas_backend::texturesInGameHeap();
+    m.canvases = (unsigned)vita_canvas_backend::memoryStats().activeCanvases;
+    int64_t script = 0, afterLast = 0;
+    JS_V8_ScriptMemory(&script, &afterLast);
+    m.script = (size_t)std::max<int64_t>(script, 0);
+    // 60 % at most with ux0:/data/runtime_less_heap_growth.flag.
+    static const bool less = host::fileExists("ux0:/data/runtime_less_heap_growth.flag");
+    JS_V8_SetHeapGrowth(gc_rules::growPercent(m, (size_t)std::max<int64_t>(script, 0), less));
+    return m;
+}
+
+// Long test runs: one line that shows growth and fragmentation.
+void logLongRunMemory(JSContext *ctx, unsigned minute) {
+    const gc_rules::Memory m = memoryNow();
+    const vita_canvas_backend::MemoryStats c = vita_canvas_backend::memoryStats();
+    JSMemoryUsage u = {};
+    JS_ComputeMemoryUsage(JS_GetRuntime(ctx), &u);
+    vlogf("[mem-long] min=%u script=%lluMB of=%lluMB room=%uMB newlib_free=%uMB largest=%uMB "
+          "kernel_free=%uMB vram_free=%uKB pictures=%lluKB retired=%lluKB heapTex=%u canvases=%u "
+          "copies=%lluKB zip=%lluKB\n", minute,
+          (unsigned long long)(u.memory_used_size >> 20), (unsigned long long)(u.malloc_size >> 20),
+          (unsigned)(m.room >> 20), (unsigned)(m.newlib >> 20), (unsigned)(vita_mem::largestHeapBlock() >> 20),
+          (unsigned)(vita_mem::kernelUserFreeBytes() >> 20), m.vramFreeKb,
+          (unsigned long long)(c.activeTextureBytes >> 10), (unsigned long long)(c.retiredTextureBytes >> 10),
+          m.heapTextures, m.canvases, (unsigned long long)(c.cpuBackingBytes >> 10),
+          (unsigned long long)(c.compressedBackingBytes >> 10));
+}
+
+// Tells the rules about collections that ended, whoever started them. Once per
+// frame, and before a decision. V8 lets go of canvases in a task after a
+// collection marked in steps, so what it found is judged a few frames later.
+static void noteEndedGc() {
+    static const bool repeats = host::fileExists("ux0:/data/runtime_repeat_full_gc.flag");
+    g_gcRules.repeats = repeats;
+    g_gcRules.shortRest = JS_V8_ShortRest();
+    g_gcRules.oldSceneStop = JS_V8_OldSceneStop();
+    g_gcRules.early = JS_V8_EarlyCleanups();
+    static uint32_t seen = 0, madeBefore = 0;
+    static int canvasesBefore = 0, judgeFrame = -1;
+    static int64_t texturesBefore = 0, freed = 0;
+    int64_t freedNow = 0;
+    const uint32_t count = JS_V8_FullGcCount(&freedNow);
+    if (count != seen) {
+        seen = count;
+        freed = judgeFrame >= 0 ? freed + freedNow : freedNow;
+        judgeFrame = g_frameCount + 3;
+        g_gcRules.ended(splitNowUs(), gc_rules::Rules::kNotJudged, 0, 0, g_canvasesMade);
+        return;
+    }
+    const bool judge = judgeFrame >= 0 && g_frameCount >= judgeFrame;
+    if (!judge && (judgeFrame >= 0 || (g_frameCount % 10) != 0)) return;
+    const vita_canvas_backend::MemoryStats st = vita_canvas_backend::memoryStats();
+    const int canvases = (int)st.activeCanvases;
+    const int64_t textures = (int64_t)st.activeTextureBytes;
+    if (judge) {
+        judgeFrame = -1;
+        const int gone = canvasesBefore + (int)(g_canvasesMade - madeBefore) - canvases;
+        g_gcRules.ended(splitNowUs(), freed, gone, texturesBefore - textures, g_canvasesMade);
+        vlogf("[gc-rules] collection %u judged frame=%d script_freed=%.1fMB canvases_freed=%d "
+              "textures_freed=%.1fMB%s\n", (unsigned)count, g_frameCount, freed / 1048576.0, gone,
+              (texturesBefore - textures) / 1048576.0,
+              g_gcRules.pointless(splitNowUs(), g_canvasesMade) ? " (little: the next one waits)" : "");
+    }
+    canvasesBefore = canvases;
+    texturesBefore = textures;
+    madeBefore = g_canvasesMade;
 }
 
 static size_t newlibHeapRoom() {
@@ -9326,13 +10365,36 @@ static size_t newlibHeapRoom() {
 }
 #endif
 
-// lowMemory: called outside a scene change because the heap is nearly full;
-// runs the same collection with a full GC.
+// A full collection from the frame loop, with no JavaScript running.
+static void gcBetweenFrames(JSContext *ctx) {
+#ifdef QUICKJS_ON_V8
+    JS_V8_RunGcBetweenFrames(JS_GetRuntime(ctx));
+#else
+    JS_RunGC(JS_GetRuntime(ctx));
+#endif
+}
+
+// lowMemory: called outside a scene change because memory is short.
+#ifdef QUICKJS_ON_V8
+// refused: an allocation has failed already, or V8 is near its limit (else Poll).
+static void runPendingSceneTransitionGc(JSContext *ctx, bool lowMemory = false,
+                                        gc_rules::Why refused = gc_rules::Why::Poll) {
+#else
 static void runPendingSceneTransitionGc(JSContext *ctx, bool lowMemory = false) {
+#endif
 #ifdef VITA
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue pendingV = JS_GetPropertyStr(ctx, global, "__vitaSceneGcPending");
     const bool pending = JS_ToBool(ctx, pendingV) == 1;
+#ifdef QUICKJS_ON_V8
+    uint32_t sceneKind = 0;
+    if (pending)
+        if (const char *name = JS_ToCString(ctx, pendingV)) {
+            sceneKind = gc_rules::sceneKind(name);
+            if (picture_room::leavesMap(name)) vita_canvas_backend::noteMapLeft();
+            JS_FreeCString(ctx, name);
+        }
+#endif
     JS_FreeValue(ctx, pendingV);
     if (!pending && !lowMemory) {
         JS_FreeValue(ctx, global);
@@ -9353,64 +10415,120 @@ static void runPendingSceneTransitionGc(JSContext *ctx, bool lowMemory = false) 
     const auto started = std::chrono::steady_clock::now();
     // A full V8 GC walks every live object: about 2.7 s on the Vita with an
     // MV game's data loaded, on every scene change (menu, battle, transfer).
-    // It is only needed when the heap is short of room for the next scene's
-    // canvases; otherwise start an incremental GC, which V8 spreads over the
-    // next frames and which frees the old scene's canvases a little later.
+    // gc_rules.h decides: mostly nothing, or marking in steps over the next
+    // frames; a full GC only with memory nearly out.
     // ux0:/data/runtime_scene_gc_always.flag restores the full GC every time.
     bool fullGc = true;
 #ifdef QUICKJS_ON_V8
     if (g_sceneGcAlwaysFlag < 0) preloadJsRuntimeFlags();
     const int alwaysFull = g_sceneGcAlwaysFlag;
-    // Room left in the whole newlib heap (it grows up to its fixed size), with
-    // a margin over the ~39 MB free at which Map010->Map073 once failed.
-    // V8 does not see most canvas memory, so an incremental GC can stay
-    // unfinished across several scenes while dead canvases pile up (fast31
-    // ran out of memory that way): if the previous scene's incremental GC
-    // has not completed a major GC yet, this one is full.
     const size_t beforeLarge = vita_mem::largeBytesLive();
-    const size_t nlRoom = _newlib_heap_size_user > (unsigned)beforeHeap.uordblks
-        ? _newlib_heap_size_user - (unsigned)beforeHeap.uordblks : 0;
-    const size_t room = nlRoom + vita_mem::kernelUserHeadroomBytes();
-    const bool previousUnfinished = g_incrementalGcMajorMark != ~0u &&
-        v8MajorGcCount() == g_incrementalGcMajorMark;
-    // Flush retired scene canvases FIRST (e.g. canvases released by
-    // mv_window_release.js on Scene_Base.detachReservation) before measuring
-    // VRAM headroom, so we never run a 1.4 s flags=0x4 full V8 GC just to
-    // reclaim textures that are already retired.
-    vita_canvas_backend::flushRetiredForSceneTransition();
-    // Do not call MemoryPressureNotification(kModerate) on ordinary map/menu
-    // transitions: in V8 12.4 that triggers a flags=0x4 GC that clears all
-    // inline caches and TurboFan/Maglev code, resetting FPS to single digits.
-    // RequestGarbageCollectionForTesting also runs flags=0x4, so only run it
-    // when memory headroom is genuinely tight, textures spilled to game heap,
-    // or VRAM stays below 4 MB even after flushing retired scene canvases.
-    const unsigned vramFreeKb = vita_canvas_backend::vramFreeKB();
-    const unsigned heapTex = vita_canvas_backend::texturesInGameHeap();
-    const bool lowVram = heapTex > 0 || vramFreeKb < 4u * 1024u;
-    const bool needGc = lowMemory || lowVram || alwaysFull == 1 || previousUnfinished ||
-        nlRoom < 20u * 1024 * 1024 || room < 44u * 1024 * 1024 ||
-        (beforeCanvas.activeCanvases >= 500 && vramFreeKb < 10u * 1024u) ||
-        (beforeCanvas.activeCanvases >= 650 && room < 56u * 1024 * 1024) ||
-        beforeCanvas.activeCanvases >= 900;
-    fullGc = needGc;
-    if (fullGc) {
-        g_incrementalGcMajorMark = ~0u;
-        g_lastFullGcFrame = g_frameCount;
+    // Canvases the script let go already need no GC: free them before measuring.
+    // With plenty left, measure now and have them freed meanwhile: the game
+    // stood still 55-125 ms for this at every scene change.
+    gc_rules::Memory mem = memoryNow();
+    bool queued = pending && !lowMemory && alwaysFull != 1 && gc_rules::plenty(mem) &&
+        vita_canvas_backend::queueFlushRetiredForSceneTransition();
+    if (!queued) vita_canvas_backend::flushRetiredForSceneTransition();
+    noteEndedGc();
+    if (!queued) mem = memoryNow();
+    const gc_rules::Why why = refused != gc_rules::Why::Poll ? refused
+        : pending ? gc_rules::Why::Scene : gc_rules::Why::Poll;
+    const auto decide = [&]() {
+        return g_gcRules.decide(why, mem, JS_V8_MarkingInSteps(), splitNowUs(), g_canvasesMade, sceneKind);
+    };
+    gc_rules::Act act = decide();
+    if (queued && act == gc_rules::Act::Stop) {   // a scene that takes very much
+        vita_canvas_backend::flushRetiredForSceneTransition();
+        queued = false;
+        mem = memoryNow();
+        act = decide();
     }
-    vlogf("[scene-gc] reason=%s room=%uMB vram=%uMB heapTex=%u canvases=%u gc=%s\n",
-          lowMemory ? "low-memory" : (lowVram ? "low-vram" : "scene"),
-          (unsigned)(room >> 20), vramFreeKb >> 10, heapTex,
-          (unsigned)beforeCanvas.activeCanvases, fullGc ? "full" : "skip");
+    // Caches go before the game has to stand still.
+    if (act == gc_rules::Act::Stop && vita_mem::reclaimCaches(32u * 1024 * 1024) > 0) {
+        mem = memoryNow();
+        act = decide();
+    }
+    // So do copies of pictures and idle textures (after a refused allocation they
+    // are gone already).
+    if (act == gc_rules::Act::Stop && alwaysFull != 1 && !g_gcRules.repeats &&
+        refused == gc_rules::Why::Poll && vita_canvas_backend::releaseImagesForMemory(24u << 20) > 0) {
+        mem = memoryNow();
+        act = decide();
+    }
+    if (alwaysFull == 1) act = gc_rules::Act::Stop;
+    fullGc = act == gc_rules::Act::Stop;
+    const bool wasMarking = JS_V8_MarkingInSteps();
+    if (act == gc_rules::Act::Steps) JS_V8_StartIncrementalGc(ctx);
+    // The screen is changing: a good moment for more of the marking.
+    if (!fullGc && !lowMemory && wasMarking && gc_rules::isShort(mem))
+        JS_V8_PumpTasksNow(g_gcRules.sceneBudgetUs(mem, sceneKind));
+    static const char *const kWhy[] = {"low-memory", "scene", "alloc-failed", "alloc-saved",
+                                       "reserve-gone", "last-chance", "script-limit"};
+    vlogf("[scene-gc] reason=%s room=%uMB nl=%uMB vram=%uMB heapTex=%u canvases=%u "
+          "takes=%uMB soon=%uMB outside=%uMB gc=%s%s\n",
+          kWhy[(int)why],
+          (unsigned)(mem.room >> 20), (unsigned)(mem.newlib >> 20), mem.vramFreeKb >> 10,
+          mem.heapTextures, mem.canvases, (unsigned)(g_gcRules.expectedDrop(sceneKind) >> 20),
+          (unsigned)(g_gcRules.expectedSoon(sceneKind) >> 20),
+          (unsigned)(vita_mem::kernelUserFreeBytes() >> 20),
+          fullGc ? "full" : act == gc_rules::Act::Steps ? "steps" : wasMarking ? "marking" :
+          g_gcRules.pointless(splitNowUs(), g_canvasesMade) ? "pointless" :
+          !g_gcRules.mayStop(why, mem, splitNowUs(), g_canvasesMade) ? "rests" : "skip",
+          queued ? " pictures=queued" : "");
+#else
+    const bool queued = false;
+#endif
+#ifdef QUICKJS_ON_V8
+    int64_t scriptFreed = 0;
 #endif
     if (fullGc) {
-        JS_RunGC(JS_GetRuntime(ctx));
+#ifdef QUICKJS_ON_V8
+        // A forced full GC first finishes any incremental marking, then
+        // collects again from scratch (1 s + 3 s on OMORI). When one is marking
+        // already, finish that one. It keeps what died after it started, so if
+        // memory is still nearly out, collect once more.
+        bool doneIncrementally = false;
+        if (JS_V8_MarkingInSteps() && alwaysFull != 1) {
+            const uint64_t t0 = splitNowUs();
+            doneIncrementally = JS_V8_FinishIncrementalGc();
+            const uint64_t finishUs = splitNowUs() - t0;
+            if (doneIncrementally) {
+                JS_V8_PumpTasksNow(20000);   // finalizers of what died
+                vita_canvas_backend::flushRetiredForSceneTransition();
+                noteEndedGc();
+                const gc_rules::Memory left = memoryNow();
+                JS_V8_FullGcCount(&scriptFreed);
+                // One that found next to nothing is only repeated for a refused allocation.
+                const bool again = g_gcRules.repeats || refused != gc_rules::Why::Poll ||
+                    scriptFreed >= (int64_t)(4 * gc_rules::MB) || left.room >= mem.room + 6 * gc_rules::MB;
+                if (gc_rules::nearlyOut(left) && again) doneIncrementally = false;
+                vlogf("[scene-gc] after steps room=%uMB nl=%uMB\n",
+                      (unsigned)(left.room >> 20), (unsigned)(left.newlib >> 20));
+            }
+            vlogf("[scene-gc] finish incremental ms=%.1f done=%d\n",
+                  finishUs / 1000.0, doneIncrementally ? 1 : 0);
+        }
+        if (!doneIncrementally) {
+            gcBetweenFrames(ctx);
+            int64_t freed = 0;
+            JS_V8_FullGcCount(&freed);
+            scriptFreed += freed;
+        }
+#else
+        gcBetweenFrames(ctx);
+#endif
         // Canvases finalized by the GC above are now retired; release them
         // before the next scene allocates its own surfaces.
         vita_canvas_backend::flushRetiredForSceneTransition();
+#ifdef QUICKJS_ON_V8
+        noteEndedGc();
+#endif
     }
     const struct mallinfo postGcHeap = mallinfo();
     uint64_t mirrorTrimBytes = 0;
-    if (postGcHeap.fordblks < 64 * 1024 * 1024) {
+    // Not needed with plenty left, and it would wait for the queue above.
+    if (!queued && postGcHeap.fordblks < 64 * 1024 * 1024) {
         mirrorTrimBytes =
             vita_canvas_backend::trimRedundantMirrorsForSceneTransition();
     }
@@ -9426,6 +10544,22 @@ static void runPendingSceneTransitionGc(JSContext *ctx, bool lowMemory = false) 
         JS_SetPropertyStr(ctx, sm, "__vitaSceneGcWaiting", JS_FALSE);
     JS_FreeValue(ctx, sm);
 
+#ifdef QUICKJS_ON_V8
+    const gc_rules::Memory after = fullGc ? memoryNow() : mem;
+    const size_t roomNow = after.room;
+    if (fullGc) {
+        gc_rules::Rules::Found found;
+        found.why = why;
+        found.script = scriptFreed;
+        found.textures = ((int64_t)after.vramFreeKb - (int64_t)mem.vramFreeKb) * 1024;
+        found.stillOut = gc_rules::nearlyOut(after);
+        found.canvasesMade = g_canvasesMade;
+        found.scriptNow = after.script;
+        g_gcRules.stopped(splitNowUs(), mem.room, roomNow, found);
+    }
+    if (pending) g_gcRules.sceneStarted(sceneKind, roomNow, splitNowUs());
+#endif
+
     struct mallinfo afterHeap = mallinfo();
     JSMemoryUsage afterJs = {};
     if (g_diagnosticsEnabled)
@@ -9435,13 +10569,10 @@ static void runPendingSceneTransitionGc(JSContext *ctx, bool lowMemory = false) 
 
     const long long heapDelta =
         (long long)beforeHeap.uordblks - (long long)afterHeap.uordblks;
-#if defined(VITA) && defined(QUICKJS_ON_V8)
-    if (fullGc) {
-        g_lastFullGcPostRoom = newlibHeapRoom();
-        const long long largeDelta =
-            (long long)beforeLarge - (long long)vita_mem::largeBytesLive();
-        g_lastFullGcFreedBytes = heapDelta + largeDelta;
-    }
+#ifdef QUICKJS_ON_V8
+    if (fullGc)
+        vlogf("[scene-gc] stopped the game %.0f ms, freed %.1fMB\n", elapsedUs / 1000.0,
+              (heapDelta + (long long)beforeLarge - (long long)vita_mem::largeBytesLive()) / 1048576.0);
 #endif
     const long long jsDelta =
         (long long)beforeJs.memory_used_size -
@@ -9474,9 +10605,124 @@ static void runPendingSceneTransitionGc(JSContext *ctx, bool lowMemory = false) 
 
     JS_FreeValue(ctx, global);
 #else
-    (void)ctx;
+    // PC tool: the MZ scene change waits for this latch too.
+    (void)lowMemory;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue pendingV = JS_GetPropertyStr(ctx, global, "__vitaSceneGcPending");
+    if (JS_ToBool(ctx, pendingV) == 1) {
+        JS_SetPropertyStr(ctx, global, "__vitaSceneGcPending", JS_FALSE);
+        gcBetweenFrames(ctx);
+        JSValue sm = JS_GetPropertyStr(ctx, global, "SceneManager");
+        if (JS_IsObject(sm))
+            JS_SetPropertyStr(ctx, sm, "__vitaSceneGcWaiting", JS_FALSE);
+        JS_FreeValue(ctx, sm);
+    }
+    JS_FreeValue(ctx, pendingV);
+    JS_FreeValue(ctx, global);
 #endif
 }
+
+#ifdef QUICKJS_ON_V8
+// Test only: as before, also while a map's data is still being read.
+static bool collectBeforeMap() {
+#ifdef VITA
+    static const bool on = vita_mem::ux0DataMayExist("ux0:/data/runtime_gc_before_map.flag") &&
+                           host::fileExists("ux0:/data/runtime_gc_before_map.flag");
+#else
+    static const bool on = getenv("FH_GC_BEFORE_MAP") != nullptr;
+#endif
+    return on;
+}
+
+// The new scene exists but has not started: it waits for pictures or data.
+static bool sceneIsWaiting(JSContext *ctx, bool *mapToBuild) {
+    *mapToBuild = false;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue sm = JS_GetPropertyStr(ctx, global, "SceneManager");
+    bool waits = false;
+    if (JS_IsObject(sm)) {
+        JSValue scene = JS_GetPropertyStr(ctx, sm, "_scene");
+        if (JS_IsObject(scene)) {
+            JSValue started = JS_GetPropertyStr(ctx, sm, "_sceneStarted");   // MV
+            if (!JS_IsBool(started)) {
+                JS_FreeValue(ctx, started);
+                started = JS_GetPropertyStr(ctx, scene, "_started");         // MZ
+            }
+            waits = JS_IsBool(started) && JS_ToBool(ctx, started) == 0;
+            JS_FreeValue(ctx, started);
+            if (waits) {   // MV and MZ: false until the map's data came and it was built
+                JSValue loaded = JS_GetPropertyStr(ctx, scene, "_mapLoaded");
+                *mapToBuild = JS_IsBool(loaded) && JS_ToBool(ctx, loaded) == 0;
+                JS_FreeValue(ctx, loaded);
+            }
+        }
+        JS_FreeValue(ctx, scene);
+    }
+    JS_FreeValue(ctx, sm);
+    JS_FreeValue(ctx, global);
+    return waits;
+}
+
+#ifdef QUICKJS_ON_V8
+// A scene is being built, or its pictures and data files are on their way. Not
+// for sounds: footsteps are read all the time.
+static bool sceneLoads(JSContext *ctx) {
+#ifdef VITA
+    if (g_bgImgOut > 0 || g_bgEncImgInFlight || !g_bgEncImgWaiting.empty() ||
+        g_bgJsonInFlight || !g_bgJsonWaiting.empty()) return true;
+#endif
+    bool mapToBuild = false;
+    return sceneIsWaiting(ctx, &mapToBuild);
+}
+#endif
+
+static bool plentyLeft() {
+#ifdef VITA
+    return !JS_V8_EarlyCleanups() && gc_rules::roomy(memoryNow());
+#else
+    return false;   // a PC does not measure its memory
+#endif
+}
+
+// Called in short frames. True: a collection is under way and this frame's free
+// time goes to it. ux0:/data/runtime_no_waiting_gc.flag turns this off.
+static bool collectWhileWaiting(JSContext *ctx) {
+#ifdef VITA
+    static const bool off = []() {
+        FILE *f = fopen("ux0:/data/runtime_no_waiting_gc.flag", "rb");
+        if (f) fclose(f);
+        return f != nullptr;
+    }();
+#else
+    static const bool off = getenv("FH_NO_WAITING_GC") != nullptr;
+#endif
+    static int waited = 0;
+    bool mapToBuild = false;
+    if (off || !sceneIsWaiting(ctx, &mapToBuild)) {
+        waited = 0;
+        return false;
+    }
+    // A new map is built in one frame, thousands of objects, and takes twice as
+    // long with a collection open (Termina's map 38: 1.7 -> 2.9 s). So none is
+    // started before that, only while the map then waits for its pictures; one
+    // that V8 has started already gets all the free time, to be done by then.
+    if (mapToBuild && !collectBeforeMap()) return JS_V8_MarkingInSteps();
+    // Not for a wait of a few frames, and a look every half second is enough.
+    if (++waited % 30 == 10 && !JS_V8_MarkingInSteps()) {
+        int64_t now = 0, afterLast = 0;
+        JS_V8_ScriptMemory(&now, &afterLast);
+        // With plenty left V8 does not start one either (JS_V8_SetHeapGrowth), and
+        // one from here would not end before the map is played.
+        if (gc_rules::Rules::worthWhileWaiting(now, afterLast) &&
+            !plentyLeft()) {
+            vlogf("[gc-rules] frame=%d a scene waits: collecting in steps, script %.1fMB, %.1fMB after the last\n",
+                  g_frameCount, now / 1048576.0, afterLast / 1048576.0);
+            JS_V8_StartIncrementalGc(ctx);
+        }
+    }
+    return JS_V8_MarkingInSteps();
+}
+#endif
 
 // Per-frame split of the JS work, logged every 120 frames: the game's rAF
 // callback (SceneManager.update), promise jobs, V8 GC, and the rest (image /
@@ -9510,9 +10756,31 @@ static void logFrameSplit() {
     // Frames whose V8 tasks ran out of budget: a GC marking pass is running.
     static uint32_t lastSaturated = 0;
     const uint32_t saturated = JS_V8_PumpSaturatedCount();
-    vlogf("[frame-split] v8_tasks_over_budget=%u/%u frames\n",
-          saturated - lastSaturated, g_splitFrames);
+    // Property lookups that missed V8's shared table; each costs far more than
+    // a hit, so thousands per frame mean the table is too small for the game.
+    static uint32_t lastRefills = 0;
+    const uint32_t refills = JS_V8_LookupRefills();
+    vlogf("[frame-split] v8_tasks_over_budget=%u/%u frames, lookup misses %.0f per frame\n",
+          saturated - lastSaturated, g_splitFrames,
+          (double)(uint32_t)(refills - lastRefills) / g_splitFrames);
+    static uint64_t lastTasks = 0, lastSweep = 0, lastStart = 0;
+    uint64_t tasks, sweep, start;
+    JS_V8_TaskTimes(&tasks, &sweep, &start);
+    vlogf("[frame-split] of jobs_ms: v8 tasks %.1f, sweeping %.1f per frame; starting collections %.0f ms in all\n",
+          (tasks - lastTasks) / 1000.0 / g_splitFrames, (sweep - lastSweep) / 1000.0 / g_splitFrames,
+          (start - lastStart) / 1000.0);
+    lastTasks = tasks; lastSweep = sweep; lastStart = start;
+    // First calls are compiled then and there.
+    static uint32_t lastCompiled = 0;
+    static uint64_t lastCompileUs = 0, lastOptimizeUs = 0;
+    uint32_t compiled;
+    uint64_t compileUs, optimizeUs;
+    JS_V8_CompileStats(&compiled, &compileUs, &optimizeUs);
+    vlogf("[frame-split] compiled %u functions in %.1f ms, optimizing %.1f ms in all\n", compiled - lastCompiled,
+          (compileUs - lastCompileUs) / 1000.0, (optimizeUs - lastOptimizeUs) / 1000.0);
+    lastCompiled = compiled; lastCompileUs = compileUs; lastOptimizeUs = optimizeUs;
     lastSaturated = saturated;
+    lastRefills = refills;
 #endif
     g_splitTotalUs = g_splitRafUs = g_splitJobsUs = 0;
     g_splitFrames = 0;
@@ -9549,6 +10817,14 @@ void frame(JSContext *ctx) {
 }
 
 static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
+#ifdef QUICKJS_ON_V8
+    JS_V8_FrameStarts();
+#ifdef VITA
+    JS_V8_MarkingShare(g_lastFrameTotalUs, g_roomShort || g_outsideShort);
+#else
+    JS_V8_MarkingShare(g_lastFrameTotalUs, false);
+#endif
+#endif
     int &frameCount = g_frameCount;
     frameCount++;
     bool trace = g_diagnosticsEnabled && (frameCount <= 30 || frameCount % 300 == 0);
@@ -9848,12 +11124,21 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
     // default is 0/off, and the cost is logged when an experiment enables it.
     if (g_gcIntervalFrames > 0 && (g_frameCount % g_gcIntervalFrames) == 0) {
         const auto gcStart = std::chrono::steady_clock::now();
-        JS_RunGC(JS_GetRuntime(ctx));
+#if defined(QUICKJS_ON_V8) && !defined(VITA)
+        // Tests: finish one that marks in steps instead, and start the next.
+        static const bool steps = getenv("FH_GC_STEPS") != nullptr;
+        if (steps && JS_V8_FinishIncrementalGc()) vlogf("[gc-perf] finished early\n");
+        else gcBetweenFrames(ctx);
+        if (steps) JS_V8_StartIncrementalGc(ctx);
+#else
+        gcBetweenFrames(ctx);
+#endif
         const auto gcUs = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - gcStart).count();
         vlogf("[gc-perf] frame=%d elapsed_ms=%.2f\n", g_frameCount, gcUs / 1000.0);
     }
-#ifdef VITA
+#if defined(VITA) && !defined(QUICKJS_ON_V8)
+    // (With V8, low graphics memory is one of the reasons in gc_rules.h.)
     // Canvas pressure GC: some games make a new big canvas every few frames
     // and drop the old one (Look Outside: ~64 1200x480 layers on one map).
     // V8 frees a dropped canvas only in a full GC, so they pile up until the
@@ -9885,7 +11170,7 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
                     (pRoom < 32u * 1024u * 1024u ||
                      (pRoom < 48u * 1024u * 1024u && st.activeCanvases >= 250))) {
                     const auto t0 = std::chrono::steady_clock::now();
-                    JS_RunGC(JS_GetRuntime(ctx));
+                    gcBetweenFrames(ctx);
                     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - t0).count();
                     const vita_canvas_backend::MemoryStats after = vita_canvas_backend::memoryStats();
@@ -9937,8 +11222,9 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
             host::XhrResult *r = jjob->result;
             const int status = r ? r->status : 404;
             const size_t sz = (r && r->data) ? r->size : 0;
-            vlogf("[xhr] GET %s -> %d (%d bytes, async read_ms=%.1f)\n",
-                  jjob->url.c_str(), status, (int)sz, jjob->readUs / 1000.0);
+            vlogf("[xhr] GET %s -> %d (%d bytes, async read_ms=%.1f, waited_ms=%.1f, here after %.1f ms)\n",
+                  jjob->url.c_str(), status, (int)sz, jjob->readUs / 1000.0,
+                  (jjob->startUs - jjob->askedUs) / 1000.0, (splitNowUs() - jjob->askedUs) / 1000.0);
             JS_SetPropertyStr(ctx, jjob->xhr, "status", JS_NewInt32(ctx, status));
             if (r && r->status < 400 && r->data) {
                 const uint64_t textStart = splitNowUs();
@@ -9948,19 +11234,17 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
                     tp += 3; tn -= 3;
                 }
 #ifdef QUICKJS_ON_V8
-                JSValue text = tn >= 256 * 1024
-                    ? JS_V8_NewExternalStringUtf8(ctx, tp, tn)
-                    : JS_NewStringLen(ctx, tp, tn);
+                JSValue text = lazy_json::commitPreparedXhr(ctx, jjob->lazyPrep, tp, tn, xhrFullTextFits(tn));
+                jjob->lazyPrep = nullptr;
+                if (JS_IsUndefined(text))
+                    text = tn >= 256 * 1024
+                        ? JS_V8_NewExternalStringUtf8(ctx, tp, tn)
+                        : JS_NewStringLen(ctx, tp, tn);
 #else
+                (void)jjob->lazyPrep;
                 JSValue text = JS_NewStringLen(ctx, tp, tn);
 #endif
                 const uint64_t textUs = splitNowUs() - textStart;
-                if (jjob->lazyPrep) {
-                    lazy_json::commitPreparedXhr(ctx, jjob->lazyPrep, text);
-                    jjob->lazyPrep = nullptr;
-                } else {
-                    lazy_json::registerXhrText(ctx, host::resolvePath(jjob->url), (const uint8_t *)tp, tn, text);
-                }
                 if (jjob->readUs + textUs >= 50000)
                     vlogf("[xhr-time] %s async_read_ms=%.1f text_ms=%.1f bytes=%d\n",
                           jjob->url.c_str(), jjob->readUs / 1000.0, textUs / 1000.0, (int)r->size);
@@ -10005,11 +11289,13 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
             kickBgFileXhrQueues();
         }
 
-        // 3b) deliver completed off-thread encrypted image XHRs under a 6 ms
-        // per-frame budget (at least 1, up to kEncryptedImageXhrPerFrame).
+        // 3b) deliver completed off-thread encrypted image XHRs within this
+        // frame's share (at least 1): 6 ms, more after a long frame.
+        const picture_queue::Turn turn =
+            picture_queue::turn(pictureQueueEnabled() ? g_lastFrameTotalUs : 0);
         size_t asyncEncFired = 0;
-        while (asyncEncFired < kEncryptedImageXhrPerFrame) {
-            if (asyncEncFired >= 1 && (splitNowUs() - tXhr0) >= 6000u) break;
+        while (asyncEncFired < turn.pictures) {
+            if (asyncEncFired >= 1 && (splitNowUs() - tXhr0) >= turn.us) break;
             BgAudioXhrJob *ijob = nullptr;
             sceKernelLockMutex(g_bgAudXhrMu, 1, nullptr);
             if (!g_bgEncImgDone.empty()) {
@@ -10028,6 +11314,11 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
             const size_t sz = (r && r->data) ? r->size : 0;
             vlogf("[xhr-mem] async image %s -> %d (%d bytes, read_ms=%.1f)\n",
                   ijob->url.c_str(), status, (int)sz, ijob->readUs / 1000.0);
+            g_encImgExpected = picture_queue::expected(g_encImgExpected, sz);
+            const uint64_t handUs = splitNowUs();
+            g_loadSteps.readWait.add(ijob->startUs - ijob->askedUs);
+            g_loadSteps.read.add(ijob->readUs);
+            g_loadSteps.handWait.add(handUs - ijob->startUs - ijob->readUs);
             const bool ok = js_xhr_finish_deferred_image(ctx, ijob->xhr, ijob->url, r);
             if (!js_xhr_isAborted(ctx, ijob->xhr)) {
                 js_xhr_markDone(ctx, ijob->xhr, ijob->url);
@@ -10056,6 +11347,7 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
             vlogf("[xhr-life] image-completion-clear %s\n", ijob->url.c_str());
             JS_FreeValue(ctx, ijob->xhr);
             delete ijob;
+            g_loadSteps.script.add(splitNowUs() - handUs);
             ++asyncEncFired;
         }
         kickBgFileXhrQueues();
@@ -10184,62 +11476,58 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
     const uint64_t tSceneGc0 = splitNowUs();
     runPendingSceneTransitionGc(ctx);
 #if defined(VITA) && defined(QUICKJS_ON_V8)
-    // Safety net: with under 40 MB left in the heap, collect now (full GC, at
-    // most every 300 frames) instead of failing the next canvas allocation.
-    // Poll mallinfo() every 300 frames (~5s) instead of every 30 frames:
-    // walking the 256 MB newlib heap costs 1.5-4 ms and created periodic
-    // >17 ms frame hitches every 0.5 s even on light 4.7 ms frames.
-    if (g_frameCount - g_lastFullGcFrame >= 300 &&
-        (g_frameCount % 300) == 0) {
-        size_t room = newlibHeapRoom();
-        const struct mallinfo nlMi = mallinfo();
-        size_t nlRoom = _newlib_heap_size_user > (unsigned)nlMi.uordblks
-            ? _newlib_heap_size_user - (unsigned)nlMi.uordblks : 0;
-        if (room < 32u * 1024 * 1024 || nlRoom < 16u * 1024 * 1024) {
-            // Try non-destructive cache trim (<1 ms, preserves V8 Maglev JIT)
-            // before resorting to a 2 s flags=0x4 full V8 GC.
-            if (vita_mem::reclaimCaches(16u * 1024 * 1024) > 0) {
-                room = newlibHeapRoom();
-                const struct mallinfo nlMi2 = mallinfo();
-                nlRoom = _newlib_heap_size_user > (unsigned)nlMi2.uordblks
-                    ? _newlib_heap_size_user - (unsigned)nlMi2.uordblks : 0;
-            }
-        }
-        if (room < 24u * 1024 * 1024 || nlRoom < 14u * 1024 * 1024) {
-            const bool ineffectiveLast =
-                g_lastFullGcPostRoom > 0 &&
-                g_lastFullGcFreedBytes < 2LL * 1024 * 1024 &&
-                room >= 16u * 1024 * 1024 &&
-                nlRoom >= 12u * 1024 * 1024 &&
-                room + 4u * 1024 * 1024 >= g_lastFullGcPostRoom &&
-                (g_frameCount - g_lastFullGcFrame) < 3600;
-            if (!ineffectiveLast)
-                runPendingSceneTransitionGc(ctx, true);
-        }
+    // Memory check: mallinfo() walks the newlib heap (1.5-4 ms), so every 8 s,
+    // every 2 s while memory is short, or every second after a scene change to
+    // learn what it takes. gc_rules.h says what to do about it.
+    noteEndedGc();
+    static uint64_t s_lastMemPollUs = 0;
+    const uint64_t memPollUs = splitNowUs();
+    if (memPollUs - s_lastMemPollUs >=
+        (g_gcRules.watchingScene() ? 1000000u : g_roomShort || g_outsideShort ? 2000000u : 8000000u)) {
+        s_lastMemPollUs = memPollUs;
+        gc_rules::Memory mem = memoryNow();
+        g_gcRules.roomSeen(mem.room, memPollUs);
+        // Caches first: under 1 ms, and no script has to stop.
+        if ((mem.room < 32 * gc_rules::MB || mem.newlib < 16 * gc_rules::MB) &&
+            vita_mem::reclaimCaches(16u * 1024 * 1024) > 0)
+            mem = memoryNow();
+        g_roomShort = mem.room < 32 * gc_rules::MB || mem.newlib < 14 * gc_rules::MB;
+        g_outsideShort = gc_rules::outsideShort(mem);
+        if (g_gcRules.decide(gc_rules::Why::Poll, mem, JS_V8_MarkingInSteps(), memPollUs,
+                             g_canvasesMade) != gc_rules::Act::None)
+            runPendingSceneTransitionGc(ctx, true);
     }
-    // Reap completed encrypted-image XHR ArrayBuffers before they build up
-    // during large asset bursts (e.g. multi-MB atlases).
+    // Many finished encrypted-image XHR ArrayBuffers (multi-MB atlases): look now.
     if ((g_deferredImageResponseLiveCount >= 24u ||
          g_deferredImageResponseLiveBytes >= (6u << 20)) &&
-        g_frameCount - g_lastFullGcFrame >= 20 &&
-        (g_frameCount % 30) == 0 &&   // mallinfo() walks the heap: 1.5-4 ms
-        newlibHeapRoom() < 28u * 1024 * 1024) {
+        (g_frameCount % 30) == 0 && !JS_V8_MarkingInSteps() &&
+        newlibHeapRoom() < 28u * 1024 * 1024)
         runPendingSceneTransitionGc(ctx, true);
-    }
     // A C++ allocation failed this frame and used the emergency reserve:
     // free images and garbage now, then take the reserve back.
     static bool reserveMissing = false;
     if (vita_mem_take_emergency()) {
-        const uint64_t images = vita_canvas_backend::releaseImagesForMemory(32ull << 20);
-        runPendingSceneTransitionGc(ctx, true);
-        // A worker thread waiting for memory gets the first try at what this
-        // freed; the reserve is taken back on a later frame.
-        const bool waiters = vita_mem_has_waiters();
-        vita_mem_cleanup_done();
-        reserveMissing = waiters || !vita_mem_rearm();
+        struct Refusal {
+            JSContext *ctx;
+            uint64_t images = 0;
+            gc_rules::Why why = gc_rules::Why::AllocFailed;
+            void freeCheap() {
+                images = vita_canvas_backend::releaseImagesForMemory(32ull << 20);
+                if (!g_gcRules.repeats) vita_mem::reclaimCaches(16u * 1024 * 1024);
+            }
+            bool waiters() { return vita_mem_has_waiters(); }
+            void tick() { sceKernelDelayThread(10000); }
+            bool rearm() { return vita_mem_rearm(); }
+            void collect(gc_rules::Why w) { runPendingSceneTransitionGc(ctx, true, why = w); }
+            void done() { vita_mem_cleanup_done(); }
+        } refusal{ctx};
+        reserveMissing = gc_rules::afterRefusal(refusal, reserveMissing, g_gcRules.repeats);
         vlogf("[mem-emergency] images_released=%lluKB room=%uMB reserve=%s waiters=%d\n",
-              (unsigned long long)(images >> 10), (unsigned)(newlibHeapRoom() >> 20),
-              reserveMissing ? "missing" : "back", waiters ? 1 : 0);
+              (unsigned long long)(refusal.images >> 10), (unsigned)(newlibHeapRoom() >> 20),
+              reserveMissing ? "missing" : "back", vita_mem_has_waiters() ? 1 : 0);
+    } else if (JS_V8_TakeLimitWarning()) {
+        runPendingSceneTransitionGc(ctx, true, gc_rules::Why::Limit);
+        vlogf("[mem-emergency] script memory was near its limit\n");
     } else if (reserveMissing && !vita_mem_has_waiters() && vita_mem_rearm()) {
         reserveMissing = false;
         vlogf("[mem-emergency] reserve back\n");
@@ -10262,10 +11550,26 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
         const uint64_t elapsedUs = splitNowUs() - frameStartUs;
         if (elapsedUs > 250000) {
             s_skippedPumpFrames = 0;
-            const uint64_t capUs = g_lastDetailSplit.sceneGcUs > 0 ? 60000u : 12000u;
-            JS_V8_SetPumpBudgetUs(std::min<uint64_t>(elapsedUs / 4, capUs));
+            // Much more only while the player waits anyway: a scene change's
+            // clean-up, or loading for a second. (The time around the check for
+            // a clean-up is never 0, so every frame here used to get 60 ms.)
+            const bool waiting = JS_V8_OldSteps() || g_lastDetailSplit.sceneGcUs >= 2000 || elapsedUs >= 1000000;
+            JS_V8_SetPumpBudgetUs(waiting ? std::min<uint64_t>(elapsedUs / 4, 60000)
+                                          : gc_rules::Rules::stepBudgetUs(elapsedUs, false));
         } else if (elapsedUs >= 8000) {
-            if (++s_skippedPumpFrames >= 12) {
+            // A GC running in steps gets a share of every frame, so it
+            // finishes in seconds instead of piling up dead canvases. A share,
+            // not a fixed time: marking a big game takes 2-3 s of work, and at
+            // 1.5 ms per frame of a slow battle it never got there, which
+            // ended in one long pause to finish it and a second full GC.
+            if (JS_V8_MarkingInSteps()) {
+                s_skippedPumpFrames = 0;
+#if defined(VITA)
+                JS_V8_SetPumpBudgetUs(gc_rules::Rules::stepBudgetUs(elapsedUs, g_roomShort));
+#else
+                JS_V8_SetPumpBudgetUs(gc_rules::Rules::stepBudgetUs(elapsedUs, false));
+#endif
+            } else if (++s_skippedPumpFrames >= 12) {
                 s_skippedPumpFrames = 0;
                 JS_V8_SetPumpBudgetUs(400);
             } else {
@@ -10274,11 +11578,17 @@ static void frameBody(JSContext *ctx, uint64_t frameStartUs) {
         } else {
             s_skippedPumpFrames = 0;
             const int64_t slack = 8000 - (int64_t)elapsedUs;
-            JS_V8_SetPumpBudgetUs((uint64_t)std::min<int64_t>(1500, slack));
+            JS_V8_SetPumpBudgetUs(collectWhileWaiting(ctx)
+                ? gc_rules::Rules::waitingBudgetUs(elapsedUs)
+                : (uint64_t)std::min<int64_t>(1500, slack));
         }
     }
 #endif
     const uint64_t jobsStart = splitNowUs();
+#ifdef QUICKJS_ON_V8
+    if (JS_V8_TurbofanCanWait()) JS_V8_TurbofanWaits(sceneLoads(ctx));
+    JS_V8_SweepSome(jobsStart - frameStartUs);
+#endif
     pumpJobs(ctx);
     g_splitJobsUs += splitNowUs() - jobsStart;
 }

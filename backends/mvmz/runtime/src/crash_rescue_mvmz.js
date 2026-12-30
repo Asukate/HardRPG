@@ -466,7 +466,53 @@
     }
   }
 
+  // ---- Stuck loading screens -------------------------------------------------
+  // A scene that never becomes ready shows black and raises no error. If the
+  // player leaves one after STUCK_MS, say what it was waiting for.
+  var STUCK_MS = 20000;
+  var sceneSince = 0;
+  function sceneStarted(sm, sc) {
+    return typeof sc._started === 'boolean' ? sc._started : !!sm._sceneStarted;
+  }
+  function pendingImages() {
+    var im = g('ImageManager'), out = [];
+    if (!im) return out;
+    var c = im._imageCache || im._cache || {};
+    if (c._items) c = c._items;
+    for (var k in c) {
+      var b = c[k] && c[k].bitmap ? c[k].bitmap : c[k];
+      if (b && typeof b.isReady === 'function' && !b.isReady()) out.push(String(b._url || b.url || k));
+    }
+    return out;
+  }
+  function stuckText() {
+    var sm = g('SceneManager'), sc = currentScene();
+    if (!sm || !sc || !sceneSince || sm._stopped || sceneStarted(sm, sc)) return '';
+    var ms = Date.now() - sceneSince;
+    if (ms < STUCK_MS) return '';
+    var why = [];
+    function ask(name, fn) { try { if (fn()) why.push(name); } catch (_) {} }
+    var dm = g('DataManager');
+    ask('game data', function () { return !dm.isDatabaseLoaded(); });
+    ask('map data', function () { return g('Scene_Map') && sc instanceof g('Scene_Map') && !dm.isMapLoaded(); });
+    ask('fonts', function () { return g('FontManager') && g('FontManager').isReady && !g('FontManager').isReady(); });
+    ask('sound effects', function () { return g('PreloadManager') && !g('PreloadManager').isReady(); });
+    try {
+      var imgs = pendingImages();
+      if (imgs.length) why.push(imgs.length + ' image(s): ' + imgs.slice(0, 5).join(', '));
+    } catch (_) {}
+    return 'The game was still loading when you left it (' + Math.round(ms / 1000) + ' s in ' +
+      ((sc.constructor && sc.constructor.name) || 'a scene') + ').\nWaiting for: ' +
+      (why.length ? why.join('; ') : 'something a plugin checks') + '.';
+  }
+
   function quickExit() {
+    var stuck = '';
+    try { stuck = stuckText(); } catch (_) {}
+    if (stuck) {
+      if (root.console) console.log('[rescue] ' + stuck.replace(/\n/g, ' '));
+      try { return !!N.flushSync('', '', '', true, stuck); } catch (_) { return false; }
+    }
     if (!N.enabled()) return false;
     try {
       // 1. Clean map or in-game menu state: exact live snapshot.
@@ -504,7 +550,12 @@
     try {
       if (err && typeof err === 'object') {
         msg = (err.name ? err.name + ': ' : '') + (err.message || String(err));
-        if (err.stack) msg += '\n' + String(err.stack).slice(0, 600);
+        if (err.stack) {
+          var st = String(err.stack);
+          // Whole lines only: a report cut inside a name helps nobody.
+          if (st.length > 2400) st = st.slice(0, st.lastIndexOf('\n', 2400) > 0 ? st.lastIndexOf('\n', 2400) : 2400);
+          msg += '\n' + st;
+        }
       } else {
         msg = String(err || 'Unknown JavaScript error');
       }
@@ -761,15 +812,8 @@
       }
     }
 
-    // 6. Error & clean exit hooks.
+    // 6. Clean exit hook.
     if (typeof root.SceneManager !== 'undefined') {
-      if (typeof root.SceneManager.catchException === 'function') {
-        var origCatch = root.SceneManager.catchException;
-        root.SceneManager.catchException = function (e) {
-          reportError(e);
-          return origCatch.apply(this, arguments);
-        };
-      }
       if (typeof root.SceneManager.exit === 'function') {
         var origExit = root.SceneManager.exit;
         root.SceneManager.exit = function () {
@@ -779,6 +823,59 @@
       }
     }
   }
+
+  // ---- Error hooks -----------------------------------------------------------
+  // Installed now, not at Scene_Boot.start: a plugin that throws while the
+  // renderer or the boot scene is made would otherwise leave a black screen
+  // and no report (#114, #125). A stopped game cannot draw its own error text
+  // here, so vita_main.cpp takes the player back to the launcher, which shows
+  // the report.
+  function installErrorHooks() {
+    var sm = root.SceneManager;
+    if (!sm) return;
+    if (typeof sm.catchException === 'function') {
+      var origCatch = sm.catchException;
+      sm.catchException = function (e) {
+        // MZ throws ["LoadError", url, retry] for a file it could not load.
+        reportError(Array.isArray(e) && e[0] === 'LoadError' ? 'Failed to load: ' + e[1] : e);
+        var stop = this.stop, stopped = false;
+        this.stop = function () { stopped = true; return stop.apply(this, arguments); };
+        try {
+          return origCatch.apply(this, arguments);
+        } catch (e2) {
+          stopped = true;
+          throw e2;
+        } finally {
+          this.stop = stop;
+          if (stopped) root.__hrpgGameEnded = 'error';
+        }
+      };
+    }
+    // MV 1.5+: ResourceHandler shows a Retry button for a missing file and
+    // stops the game; that button cannot be drawn or pressed here either.
+    var gr = root.Graphics;
+    if (gr && typeof gr.printLoadingError === 'function') {
+      var origPrint = gr.printLoadingError;
+      gr.printLoadingError = function (url) {
+        // ResourceHandler stops the game right after this call. A plugin that
+        // skips missing files does not: then nothing is wrong.
+        Promise.resolve().then(function () {
+          if (!sm._stopped) return;
+          reportError('Failed to load: ' + url);
+          root.__hrpgGameEnded = 'error';
+        });
+        return origPrint.apply(this, arguments);
+      };
+    }
+    if (typeof sm.onSceneCreate === 'function') {
+      var origCreate = sm.onSceneCreate;
+      sm.onSceneCreate = function () {
+        sceneSince = Date.now();
+        return origCreate.apply(this, arguments);
+      };
+    }
+  }
+  installErrorHooks();
 
   // ---- Boot hook (runs after PluginManager.setup in both MV and MZ) ---------
   if (typeof root.Scene_Boot !== 'undefined' && root.Scene_Boot.prototype) {

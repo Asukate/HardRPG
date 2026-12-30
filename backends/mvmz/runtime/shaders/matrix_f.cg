@@ -1,0 +1,16 @@
+uniform sampler2D uTex;
+uniform float4 uR;
+uniform float4 uG;
+uniform float4 uB;
+uniform float uAlpha;
+
+float4 main(float2 vUV : TEXCOORD0) : COLOR {
+    float4 c = tex2D(uTex, vUV);
+    if (c.a <= 0.0)
+        return float4(0.0, 0.0, 0.0, 0.0);
+    // Each output channel: a mix of red, green and blue, plus a constant.
+    float4 rgb = float4(c.rgb / c.a, 1.0);
+    float3 o = saturate(float3(dot(rgb, uR), dot(rgb, uG), dot(rgb, uB)));
+    float a = c.a * uAlpha;
+    return float4(o * a, a);
+}

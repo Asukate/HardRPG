@@ -12,6 +12,8 @@ bool start();
 void stop();
 bool active();
 bool isRenderThread();
+int threadId();   // for the hang detector
+bool holdsQueue();   // this thread is putting a command in: runSync would never return
 
 // Frame sequence tracking (Core 0 increments submitFrame on each
 // submitFrameAndPace; Core 1 publishes drawsDoneFrame right before
@@ -21,6 +23,8 @@ uint32_t completedFrame();
 uint32_t drawsDoneFrame();
 void markDrawsDone();
 void waitDrawsDone(uint32_t targetFrame);
+// Lock-free waitDrawsDone slow-path totals (microseconds and stall count) since last call.
+void takeWaitDrawsStats(uint64_t &us, uint32_t &count);
 
 // Enqueue an asynchronous command onto Core 1 without waiting.
 void postAsync(void (*fn)(void *), void *ctx);

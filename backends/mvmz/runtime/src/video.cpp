@@ -12,6 +12,7 @@
 #include "host_iface.h"
 #include "mp4_audio.h"
 #include "mp4_video.h"
+#include "wake_file.h"
 #ifdef HARDRPG_WEBM
 #include "webm_movie.h"
 #endif
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <malloc.h>
 #include <mutex>
+#include <new>
 #include <pthread.h>
 
 extern "C" void vita_log(const char *msg);
@@ -447,7 +449,7 @@ struct MovieAudio {
     int rate = 0;
     int channels = 0;
     mp4_audio::Track track;
-    SceUID fd = -1;
+    WakeFile file;
     // Read cache: one run of contiguous access units (one MP4 chunk), read
     // with a single pread while playing, so loading costs nothing.
     std::vector<uint8_t> cache;
@@ -520,8 +522,7 @@ static bool decodeMovieFrame(size_t i, std::vector<int16_t> &out) {
         for (size_t j = i + 1; j < frames && t.offsets[j] == end && end - off < (64u << 10); ++j)
             end += t.sizes[j];
         g_ma.cache.resize((size_t)(end - off));
-        const int got = sceIoPread(g_ma.fd, g_ma.cache.data(), (SceSize)g_ma.cache.size(),
-                                   (SceOff)off);
+        const int got = (int)g_ma.file.readAt(g_ma.cache.data(), g_ma.cache.size(), off);
         if (got != (int)g_ma.cache.size()) {
             if (++g_ma.errors <= 5)
                 vlogf("[movie-audio] read at %llu want %u got 0x%08x\n",
@@ -689,10 +690,11 @@ static void closeMovieAudioLocked() {
               (unsigned long long)g_ma.lastVideoMs, (unsigned long long)g_maPlayedMs.load(),
               g_ma.avDrained, (unsigned long long)g_ma.avLastTs);
     if (g_ma.decoderOpen) sceAudiodecDeleteDecoder(&g_ma.ctrl);
-    if (g_ma.fd >= 0) sceIoClose(g_ma.fd);
+    g_ma.file.close();
     uint8_t *esBuf = g_ma.esBuf;
     int16_t *pcmBuf = g_ma.pcmBuf;
-    g_ma = MovieAudio{};
+    g_ma.~MovieAudio();
+    new (&g_ma) MovieAudio();
     // Keep the aligned buffers for the next movie.
     g_ma.esBuf = esBuf;
     g_ma.pcmBuf = pcmBuf;
@@ -712,9 +714,8 @@ static void openMovieAudioLocked(const std::string &path) {
         track = mp4_audio::Track{};
         return;
     }
-    g_ma.fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
-    if (g_ma.fd < 0) {
-        vlogf("[movie-audio] open failed rc=0x%08x\n", (unsigned)g_ma.fd);
+    if (!g_ma.file.open(path)) {
+        vlogf("[movie-audio] open failed\n");
         track = mp4_audio::Track{};
         return;
     }
@@ -814,7 +815,7 @@ struct OwnSlot {
 struct OwnDecoder {
     bool active = false;
     mp4_video::Track track;
-    SceUID fd = -1;
+    WakeFile file;
     bool moduleLoaded = false, libInit = false, ctrlOpen = false;
     SceAvcdecCtrl ctrl;
     void *frameMem = nullptr;
@@ -1017,7 +1018,7 @@ static void *ownDecodeEntry(void *) {
         }
         const uint32_t size = t.sizes[i];
         raw.resize(size);
-        const int got = sceIoPread(g_own.fd, raw.data(), (SceSize)size, (SceOff)t.offsets[i]);
+        const int got = (int)g_own.file.readAt(raw.data(), size, t.offsets[i]);
         if (got != (int)size || !mp4_video::toAnnexB(t, raw.data(), size, params, es)) {
             if (++g_own.readErrors <= 5)
                 vlogf("[own-video] bad sample %u size=%u got=0x%08x\n", (unsigned)i,
@@ -1053,7 +1054,7 @@ static void *ownDecodeEntry(void *) {
 
 // Called with the player lock held.
 static void ownCloseLocked() {
-    if (!g_own.active && !g_own.threadRunning && g_own.fd < 0 && !g_own.libInit) return;
+    if (!g_own.active && !g_own.threadRunning && !g_own.file.isOpen() && !g_own.libInit) return;
     if (g_own.threadRunning) {
         g_ownStop.store(true);
         pthread_join(g_own.thread, nullptr);
@@ -1088,8 +1089,7 @@ static void ownCloseLocked() {
         sceVideodecTermLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC);
         g_own.libInit = false;
     }
-    if (g_own.fd >= 0) sceIoClose(g_own.fd);
-    g_own.fd = -1;
+    g_own.file.close();
     g_own.queue.clear();
     g_own.shown[0] = g_own.shown[1] = g_own.shown[2] = -1;
     g_own.track = mp4_video::Track{};
@@ -1158,8 +1158,7 @@ static bool ownOpenLocked(const std::string &path) {
         g_own.slots[k].mem = ownAllocGpu(g_own.slotBytes, &g_own.slots[k].vram);
         if (!g_own.slots[k].mem) return fail("frame slot alloc", k);
     }
-    g_own.fd = sceIoOpen(path.c_str(), SCE_O_RDONLY, 0);
-    if (g_own.fd < 0) return fail("open file", g_own.fd);
+    if (!g_own.file.open(path)) return fail("open file", -1);
     if (pthread_create(&g_own.thread, nullptr, ownDecodeEntry, nullptr) != 0)
         return fail("decode thread", -1);
     g_own.threadRunning = true;

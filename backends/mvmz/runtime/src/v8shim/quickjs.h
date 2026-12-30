@@ -431,14 +431,60 @@ void JS_V8_SetFlags(const char *flags);
 // Native memory the GC should know about (canvas pixels, audio buffers).
 void JS_V8_AdjustExternalMemory(JSContext *ctx, int64_t delta);
 // Ask V8 to start an incremental GC (spread over the next frames) instead of
-// a full one now.
+// a full one now. After a recent one it starts some frames later, once
+// JS_V8_SweepSome has swept what that one left.
 void JS_V8_StartIncrementalGc(JSContext *ctx);
+// True once after script memory came near its limit (the limit was raised a
+// little for the frame that ran into it): collect fully before the next frame.
+int JS_V8_TakeLimitWarning(void);
+// Finishes the GC that is marking in steps now, in one pause and without a
+// second collection. False when there is none, or JavaScript is running.
+bool JS_V8_FinishIncrementalGc(void);
+// JS_RunGC for the frame loop, with no JavaScript running: compiled code may
+// be moved together too, so its small window empties.
+void JS_V8_RunGcBetweenFrames(JSRuntime *rt);
 // Release slots freed since the last job pump now (normally once per frame).
 // Only call where no freed value is used afterwards.
 void JS_V8_FlushReleases(void);
 // A string whose characters live in C memory (outside the JS heap limit).
 JSValue JS_V8_NewExternalStringUtf8(JSContext *ctx, const char *str, size_t len);
+// The same, but returns JS_UNDEFINED when the text cannot be kept in C
+// memory (instead of copying it into the JS heap): the caller can then pick
+// a cheaper representation.
+JSValue JS_V8_NewExternalStringUtf8Try(JSContext *ctx, const char *str, size_t len);
+// True if v is a JS string containing an unpaired UTF-16 surrogate code unit
+// (0xD800-0xDFFF) that would be altered by UTF-8 conversion.
+bool JS_V8_HasLoneSurrogate(JSContext *ctx, JSValueConst v);
 void JS_V8_SetPumpBudgetUs(uint64_t us);
+// Runs V8's own queued tasks (incremental GC steps) for up to budgetUs now,
+// without running promise jobs. Returns how many tasks ran.
+int JS_V8_PumpTasksNow(uint64_t budgetUs);
+// Sweeps a few pages the last full GC left, after a frame that took frameUs.
+// Returns how many.
+int JS_V8_SweepSome(uint64_t frameUs);
+// Time spent so far in V8's tasks (marking in steps, mostly), in sweeping by
+// JS_V8_SweepSome, and in starting collections.
+void JS_V8_TaskTimes(uint64_t *tasksUs, uint64_t *sweepUs, uint64_t *startUs);
+// Functions compiled at their first call so far, the time that took, and the time the
+// optimizing compilers took on this thread.
+void JS_V8_CompileStats(uint32_t *count, uint64_t *compileUs, uint64_t *optimizeUs);
+bool JS_V8_OldSteps(void);         // --hrpg-old-steps
+bool JS_V8_ShortRest(void);        // --hrpg-short-rest
+bool JS_V8_OldSceneStop(void);     // --hrpg-old-scene-stop
+bool JS_V8_EarlyCleanups(void);    // --hrpg-early-cleanups
+// Once a frame: V8's slowest compiler begins nothing while a scene loads.
+bool JS_V8_TurbofanCanWait(void);  // off: ux0:/data/v8runtime_no_turbofan_hold.flag
+void JS_V8_TurbofanWaits(bool loading);
+void JS_V8_SetHeapGrowth(int percent);   // before the next clean-up; 0: V8 decides (about 30)
+// How often a lookup missed V8's shared (megamorphic) table so far.
+uint32_t JS_V8_LookupRefills(void);
+void JS_V8_MarkingShare(uint64_t lastFrameUs, bool memoryShort);   // at the start of a frame
+void JS_V8_FrameStarts(void);      // for --hrpg-slow-stacks
+bool JS_V8_MarkingInSteps(void);   // a major GC is marking step by step
+// Full collections ended so far, and the script memory the last one freed.
+uint32_t JS_V8_FullGcCount(int64_t *freedBytes);
+// Script memory in use now, and right after the last full collection (0: none yet).
+void JS_V8_ScriptMemory(int64_t *now, int64_t *afterLast);
 uint32_t JS_V8_PumpSaturatedCount(void);
 // Up to 5 innermost JS frames as text, for diagnostics; returns its length.
 int JS_V8_StackSummary(char *buf, int len);

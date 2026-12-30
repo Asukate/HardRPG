@@ -9,14 +9,14 @@ namespace canvas2d {
 // worker buffers briefly, without allocating copies. The canvas still owns
 // its original encoded image, so a miss is always harmless.
 class PendingTiles {
-    static constexpr size_t kSlots = 4;
+    static constexpr size_t kSlots = 24;   // a figure is drawn from two dozen layers
     static constexpr uint32_t kExpireFrames = 60u;
     static constexpr uint64_t kMaxSlotBytes = 12ull << 20;
     static constexpr uint64_t kMaxTotalBytes = 24ull << 20;
 
     struct Slot {
         std::vector<PrepackedTile> tiles;
-        std::vector<uint8_t> png;
+        SharedBytes png;
         int w = 0, h = 0;
         uint32_t start = 0;
         uint64_t bytes = 0;
@@ -29,7 +29,7 @@ public:
     }
 
     bool hold(int w, int h, std::vector<PrepackedTile> &tiles,
-              std::vector<uint8_t> &png, uint32_t now, size_t heapRoom) {
+              const SharedBytes &png, uint32_t now, size_t heapRoom) {
         expire(now);
         // The buffers are already charged to the heap at this point. Leave
         // space for subsequent decodes, even under bursts of image loads.
@@ -38,7 +38,7 @@ public:
             return false;
         }
         if (tiles.empty() || png.empty()) return false;
-        uint64_t bytes = png.capacity() + uint64_t(tiles.capacity()) * sizeof(PrepackedTile);
+        uint64_t bytes = png.size() + uint64_t(tiles.capacity()) * sizeof(PrepackedTile);
         for (const auto &tile : tiles) bytes += tile.packed16.capacity();
         if (bytes > kMaxSlotBytes) return false;
         uint64_t totalBytes = 0;
@@ -47,7 +47,7 @@ public:
             if (s.tiles.empty()) {
                 if (!free) free = &s;
             } else {
-                if (s.w == w && s.h == h && sameEncodedTiles(s.png, png.data(), png.size()))
+                if (s.w == w && s.h == h && sameEncodedTiles(s.png, png))
                     return false;
                 totalBytes += s.bytes;
             }
@@ -58,14 +58,14 @@ public:
         free->start = now;
         free->bytes = bytes;
         free->tiles.swap(tiles);
-        free->png.swap(png);
+        free->png = png;
         return true;
     }
 
-    std::vector<PrepackedTile> take(int w, int h, const std::vector<uint8_t> &png, uint32_t now) {
+    std::vector<PrepackedTile> take(int w, int h, const SharedBytes &png, uint32_t now) {
         expire(now);
         for (auto &s : slots) {
-            if (s.w != w || s.h != h || !sameEncodedTiles(s.png, png.data(), png.size())) continue;
+            if (s.w != w || s.h != h || !sameEncodedTiles(s.png, png)) continue;
             std::vector<PrepackedTile> result;
             result.swap(s.tiles);
             s = {};

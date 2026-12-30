@@ -36,5 +36,19 @@ int main() {
     fallback(prefix + R"({"code":0,"indent":-1,"parameters":[]}])");
     fallback(prefix + R"({"code":"0","indent":1,"parameters":[]}])");
     fallback(prefix + "]");
+
+    using lazy_json::command_json::commentTexts;
+    const std::string mixed = R"json([{"code":108,"indent":0,"parameters":["<Key: \"a]\">"]},{"code":355,"indent":1,"parameters":["{\"code\":108,",{"list":[1]}]},{"code":408,"indent":0,"parameters":["雪\\"]},{"code":1080,"indent":0,"parameters":["no"]},{"code":0,"indent":0,"parameters":[]}])json";
+    assert(commentTexts(mixed.data(), mixed.size(), flat));
+    assert(flat == R"json(["<Key: \"a]\">","雪\\"])json");
+    assert(commentTexts(rows.data(), rows.size(), flat) && flat == "[]");
+    auto whole = [&](const std::string &s) { assert(!commentTexts(s.data(), s.size(), flat)); };
+    whole("[]");
+    whole(mixed.substr(0, mixed.size() - 1));
+    whole(R"([{"code":108,"indent":0,"parameters":[]}])");
+    whole(R"([{"code":108,"indent":0,"parameters":[5]}])");
+    whole(R"([{"code":108,"indent":0,"parameters":["a","b"]}])");
+    whole(R"([{"code":108,"indent":0,"parameters":["a"],"x":1}])");
+    whole(R"([{"code":108, "indent":0,"parameters":["a"]}])");
     std::puts("Event command JSON compaction and fallback checks passed");
 }

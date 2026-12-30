@@ -1,6 +1,7 @@
 // webm_movie.cpp - WebM demux and VP8/VP9/Opus/Vorbis decode (see webm_movie.h).
 
 #include "webm_movie.h"
+#include "wake_file.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -19,7 +20,8 @@ extern "C" {
 namespace webm_movie {
 
 struct Stream {
-    FILE *file = nullptr;
+    WakeFile file;
+    uint64_t at = 0;
     AVIOContext *io = nullptr;
     AVFormatContext *fmt = nullptr;
     AVCodecContext *dec = nullptr;
@@ -36,23 +38,21 @@ namespace {
 
 int readPacket(void *opaque, uint8_t *buf, int size) {
     Stream *s = static_cast<Stream *>(opaque);
-    const size_t got = fread(buf, 1, (size_t)size, s->file);
+    const size_t got = s->file.readAt(buf, (size_t)size, s->at);
     if (got == 0) return AVERROR_EOF;
+    s->at += got;
     return (int)got;
 }
 
 int64_t seekFile(void *opaque, int64_t offset, int whence) {
     Stream *s = static_cast<Stream *>(opaque);
-    if (whence == AVSEEK_SIZE) {
-        const long here = ftell(s->file);
-        if (fseek(s->file, 0, SEEK_END) != 0) return -1;
-        const long size = ftell(s->file);
-        fseek(s->file, here, SEEK_SET);
-        return size;
-    }
+    if (whence == AVSEEK_SIZE) return (int64_t)s->file.size();
     whence &= ~AVSEEK_FORCE;
-    if (fseek(s->file, (long)offset, whence) != 0) return -1;
-    return ftell(s->file);
+    if (whence == SEEK_CUR) offset += (int64_t)s->at;
+    else if (whence == SEEK_END) offset += (int64_t)s->file.size();
+    if (offset < 0) return -1;
+    s->at = (uint64_t)offset;
+    return offset;
 }
 
 int64_t toMs(const Stream *s, int64_t pts) {
@@ -128,8 +128,7 @@ Stream *open(const std::string &path, Kind kind, Info &info, std::string &why, i
         close(s);
         return nullptr;
     };
-    s->file = fopen(path.c_str(), "rb");
-    if (!s->file) return fail("cannot open the file");
+    if (!s->file.open(path)) return fail("cannot open the file");
     const int ioSize = 64 * 1024;
     uint8_t *ioBuf = static_cast<uint8_t *>(av_malloc(ioSize));
     if (!ioBuf) return fail("out of memory");
@@ -278,7 +277,6 @@ void close(Stream *s) {
         av_freep(&s->io->buffer);
         avio_context_free(&s->io);
     }
-    if (s->file) fclose(s->file);
     delete s;
 }
 

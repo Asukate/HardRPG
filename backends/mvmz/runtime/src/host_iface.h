@@ -10,6 +10,9 @@
 
 struct stb_vorbis;
 
+class WavReader;
+class WakeFile;   // wake_file.h
+
 namespace host {
 
 // Filesystem: returns nullptr on failure. Caller frees with freeFile.
@@ -19,8 +22,18 @@ struct FileData {
 };
 FileData *readFile(const std::string &path);
 void freeFile(FileData *f);
+// The game has a hardrpg.pak that is in use. Everything about packed games asks this first.
+bool packedGame();
+// What a player should know first when this packed game stopped with an error, or "".
+std::string packedAdvice();
+// Part of a file inside hardrpg.pak: 1 read, 0 failed, -1 not in the container
+// (the caller reads the file itself).
+int readPackedPart(const std::string &path, size_t offset, size_t size, void *to);
 bool fileExists(const std::string &path);
 bool mkdirs(const std::string &path);
+// A folder, with all that is in it when recursive. The folders a game is made of (img, data ...)
+// stay, and it is told that they are gone: some games delete themselves when a file was changed.
+bool removeFolder(const std::string &path, bool recursive);
 bool writeFile(const std::string &path, const uint8_t *data, size_t size);
 bool removeFile(const std::string &path);
 // Commit a freshly named file by filesystem rename; destination must be absent.
@@ -41,6 +54,9 @@ StatInfo statPath(const std::string &path);
 // also used by native subsystems such as SceAvPlayer that open files directly.
 std::string resolvePath(const std::string &path);
 
+// For a file that is read bit by bit while it plays, also one inside hardrpg.pak: a new WakeFile, or null.
+WakeFile *openWakeFile(const std::string &path);
+
 // Push a runtime-discovered 32-hex-char RPG Maker encryption key (for games
 // whose System.json is itself encrypted, e.g. OMORI's System.KEL).
 void setEncryptionKeyHex(const char *hex32);
@@ -60,10 +76,14 @@ struct VorbisOpen {
     std::vector<uint8_t> memory;
     size_t sourceBytes = 0;
     stb_vorbis *decoder = nullptr;
+    WavReader *wav = nullptr;   // WAV data under a Vorbis name
+    bool ready() const { return decoder || wav; }
 };
 
 // Seekable source using bounded reads of the game file. The decoder owns its reader.
 stb_vorbis *openVorbisStream(const std::string &path, size_t sourceBytes);
+// The same for a track that is really PCM WAV; null for anything else.
+WavReader *openWavStream(const std::string &path, size_t sourceBytes);
 
 // Prepare a file-backed Vorbis source without materializing the entire asset in
 // RAM. Plain .ogg returns its resolved path. Encrypted RPG Maker .rpgmvo/.ogg_ is
@@ -112,6 +132,13 @@ int decodePngStrips(const uint8_t *data, size_t size, int stripRows,
                     int (*begin)(void *ctx, int w, int h),
                     int (*rows)(void *ctx, int y, int n, uint8_t *rgba),
                     void *ctx);
+// The same for a WebP too. Slower when memory is short: libwebp decodes the
+// file once per part that fits.
+int decodePictureStrips(const uint8_t *data, size_t size, int stripRows,
+                        int (*begin)(void *ctx, int w, int h),
+                        int (*rows)(void *ctx, int y, int n, uint8_t *rgba),
+                        void *ctx);
+bool webpSize(const uint8_t *data, size_t size, int *w, int *h);
 
 // Audio decode: decodes ogg vorbis into PCM (float32 mono/stereo, sampleRate).
 // Returns sample count, or 0 on failure. Caller frees outPcm.

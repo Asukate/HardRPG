@@ -1,4 +1,5 @@
 #include "vita_render_thread.h"
+#include "vita_mem.h"
 
 #ifdef VITA
 #include <psp2/kernel/processmgr.h>
@@ -31,6 +32,8 @@ std::deque<Cmd> g_queue;
 std::atomic<bool> g_active{false};
 std::atomic<uint32_t> g_completedFrame{0};
 std::atomic<uint32_t> g_drawsDoneFrame{0};
+std::atomic<uint64_t> g_waitDrawsUs{0};
+std::atomic<uint32_t> g_waitDrawsCount{0};
 uint32_t g_activePresentSeq = 0;
 uint32_t g_submitFrame = 1;
 
@@ -122,6 +125,10 @@ bool active() {
     return g_active.load(std::memory_order_acquire);
 }
 
+int threadId() { return g_threadUid; }
+
+bool holdsQueue() { return vita_mem::holdsMutex(g_mu); }
+
 bool isRenderThread() {
     if (!g_active.load(std::memory_order_relaxed)) return false;
     return sceKernelGetThreadId() == g_threadUid;
@@ -145,20 +152,32 @@ void markDrawsDone() {
 void waitDrawsDone(uint32_t targetFrame) {
     if (!active() || isRenderThread()) return;
     if (g_drawsDoneFrame.load(std::memory_order_acquire) >= targetFrame) return;
+    const uint64_t t0 = sceKernelGetProcessTimeWide();
     // If targetFrame is the current frame still being built (not yet submitted
     // as Present), flush queued draws directly; otherwise spin-wait briefly
     // until Core 1 finishes draws+present (before its vglSwapBuffers VSync wait).
     if (targetFrame >= g_submitFrame) {
         flush();
-        return;
+    } else {
+        bool done = false;
+        for (int spin = 0; spin < 256; ++spin) {
+            if (g_drawsDoneFrame.load(std::memory_order_acquire) >= targetFrame) {
+                done = true;
+                break;
+            }
+            __asm__ volatile("yield" ::: "memory");
+        }
+        while (!done && g_drawsDoneFrame.load(std::memory_order_acquire) < targetFrame) {
+            sceKernelDelayThread(100);
+        }
     }
-    for (int spin = 0; spin < 256; ++spin) {
-        if (g_drawsDoneFrame.load(std::memory_order_acquire) >= targetFrame) return;
-        __asm__ volatile("yield" ::: "memory");
-    }
-    while (g_drawsDoneFrame.load(std::memory_order_acquire) < targetFrame) {
-        sceKernelDelayThread(100);
-    }
+    g_waitDrawsUs.fetch_add(sceKernelGetProcessTimeWide() - t0, std::memory_order_relaxed);
+    g_waitDrawsCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void takeWaitDrawsStats(uint64_t &us, uint32_t &count) {
+    us = g_waitDrawsUs.exchange(0, std::memory_order_relaxed);
+    count = g_waitDrawsCount.exchange(0, std::memory_order_relaxed);
 }
 
 void postAsync(void (*fn)(void *), void *ctx) {

@@ -45,6 +45,25 @@ static constexpr uint8_t kBayer[4][4] = {
     {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
 
 // Plain C++ versions (also the reference for the NEON ones).
+inline void bilinearRowRgbaScalar(const uint8_t *r0, const uint8_t *r1,
+                                  const int *ix0, const int *ix1,
+                                  const uint16_t *fx, int tw,
+                                  unsigned fy, uint8_t *out) {
+    const unsigned ify = 256u - fy;
+    for (int x = 0; x < tw; ++x) {
+        const unsigned w = fx[x], iw = 256u - w;
+        const uint8_t *a = r0 + (size_t)ix0[x] * 4u;
+        const uint8_t *b = r0 + (size_t)ix1[x] * 4u;
+        const uint8_t *c = r1 + (size_t)ix0[x] * 4u;
+        const uint8_t *d = r1 + (size_t)ix1[x] * 4u;
+        for (int k = 0; k < 4; ++k) {
+            const unsigned top = a[k] * iw + b[k] * w;
+            const unsigned bot = c[k] * iw + d[k] * w;
+            out[x * 4 + k] = (uint8_t)((top * ify + bot * fy + 32768u) >> 16);
+        }
+    }
+}
+
 inline uint8_t classifyScalar(const uint8_t *rgba, size_t count) {
     bool binary = true;
     const uint8_t *a = rgba + 3;
@@ -101,6 +120,42 @@ inline void packScalar(const uint8_t *src, uint8_t *dst, int width, int rows, in
 }
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
+inline uint8x8_t loadPixels(const uint8_t *row, int i0, int i1) {
+    typedef uint32_t __attribute__((may_alias)) Pixel;
+    const uint32x2_t v = vld1_lane_u32((const Pixel *)row + i0, vdup_n_u32(0), 0);
+    return vreinterpret_u8_u32(vld1_lane_u32((const Pixel *)row + i1, v, 1));
+}
+
+inline void bilinearRowRgbaNeon(const uint8_t *r0, const uint8_t *r1,
+                                const int *ix0, const int *ix1,
+                                const uint16_t *fx, int tw,
+                                unsigned fy, uint8_t *out) {
+    const uint16x4_t vfy = vdup_n_u16((uint16_t)fy);
+    const uint16x4_t vify = vdup_n_u16((uint16_t)(256u - fy));
+    const uint16x8_t v256 = vdupq_n_u16(256u);
+    int x = 0;
+    for (; x + 2 <= tw; x += 2) {
+        // Straight into the lanes: going through a byte buffer on the stack
+        // stalls the Cortex-A9 on every pixel.
+        const uint16x8_t va = vmovl_u8(loadPixels(r0, ix0[x], ix0[x + 1]));
+        const uint16x8_t vb = vmovl_u8(loadPixels(r0, ix1[x], ix1[x + 1]));
+        const uint16x8_t vc = vmovl_u8(loadPixels(r1, ix0[x], ix0[x + 1]));
+        const uint16x8_t vd = vmovl_u8(loadPixels(r1, ix1[x], ix1[x + 1]));
+        const uint16x8_t vfx = vcombine_u16(vdup_n_u16(fx[x]), vdup_n_u16(fx[x + 1]));
+        const uint16x8_t vifx = vsubq_u16(v256, vfx);
+        const uint16x8_t top = vmlaq_u16(vmulq_u16(va, vifx), vb, vfx);
+        const uint16x8_t bot = vmlaq_u16(vmulq_u16(vc, vifx), vd, vfx);
+        const uint32x4_t lo = vmlal_u16(vmull_u16(vget_low_u16(top), vify),
+                                        vget_low_u16(bot), vfy);
+        const uint32x4_t hi = vmlal_u16(vmull_u16(vget_high_u16(top), vify),
+                                        vget_high_u16(bot), vfy);
+        const uint16x8_t res16 = vcombine_u16(vrshrn_n_u32(lo, 16), vrshrn_n_u32(hi, 16));
+        vst1_u8(out + (size_t)x * 4u, vmovn_u16(res16));
+    }
+    if (x < tw)
+        bilinearRowRgbaScalar(r0, r1, ix0 + x, ix1 + x, fx + x, tw - x, fy, out + (size_t)x * 4u);
+}
+
 inline uint16x8_t quantN(uint8x8_t v, uint8_t L, uint16x8_t dith) {
     const uint16x8_t vl = vmull_u8(v, vdup_n_u8(L));
     const uint16x8_t corr = vshrq_n_u16(
@@ -207,6 +262,19 @@ inline bool neonVerified() {
             if (std::memcmp(a, b, sizeof a) != 0) ok = 0;
             if (classifyNeon(px, W * H) != classifyScalar(px, W * H)) ok = 0;
         }
+        if (ok) {
+            int ix0[37], ix1[37];
+            uint16_t fx[37];
+            for (int x = 0; x < 37; ++x) {
+                ix0[x] = (x * 61) / 37;
+                ix1[x] = ix0[x] + 1 < 61 ? ix0[x] + 1 : 60;
+                fx[x] = (uint16_t)((x * 73) & 255);
+            }
+            uint8_t outS[37 * 4], outN[37 * 4];
+            bilinearRowRgbaScalar(px, px + 61 * 4, ix0, ix1, fx, 37, 173, outS);
+            bilinearRowRgbaNeon(px, px + 61 * 4, ix0, ix1, fx, 37, 173, outN);
+            if (std::memcmp(outS, outN, sizeof outS) != 0) ok = 0;
+        }
     }
     return ok == 1;
 }
@@ -218,6 +286,26 @@ inline uint8_t classify(const uint8_t *rgba, size_t count) {
 #endif
     return classifyScalar(rgba, count);
 }
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+// 64 pixels: 1 all opaque, 0 all clear, -1 neither. One vector-to-CPU move,
+// which stalls the Cortex-A9, instead of eight.
+inline int uniformAlpha64(const uint8_t *px) {
+    uint8x16_t all = vdupq_n_u8(255), any = vdupq_n_u8(0);
+    for (int b = 0; b < 256; b += 32) {
+        const uint8x16_t u = vld1q_u8(px + b), v = vld1q_u8(px + b + 16);
+        all = vandq_u8(all, vandq_u8(u, v));
+        any = vorrq_u8(any, vorrq_u8(u, v));
+    }
+    const uint32x2_t a = vand_u32(vreinterpret_u32_u8(vget_low_u8(all)), vreinterpret_u32_u8(vget_high_u8(all)));
+    const uint32x2_t o = vorr_u32(vreinterpret_u32_u8(vget_low_u8(any)), vreinterpret_u32_u8(vget_high_u8(any)));
+    const uint32x2_t pairA = vand_u32(a, vrev64_u32(a)), pairO = vorr_u32(o, vrev64_u32(o));
+    // Alpha is the top byte of each word: AND in the low half, OR in the high one.
+    const uint64_t bits = vget_lane_u64(vreinterpret_u64_u32(vzip_u32(pairA, pairO).val[0]), 0);
+    if ((uint32_t)bits >> 24 == 255u) return 1;
+    return bits >> 56 == 0 ? 0 : -1;
+}
+#endif
 
 // Single-pass straight->premultiplied RGBA + 16-bit format classification.
 // Matches `(v * a + 127) / 255` bit-for-bit across all 0..255 inputs.
@@ -233,8 +321,31 @@ inline uint8_t premultiplyAndClassify(uint8_t *rgba, size_t count) {
     const uint8x8_t v254 = vdup_n_u8(254);
     for (; i + 8 <= count; i += 8) {
         uint8_t *ptr = rgba + i * 4;
+        if ((i & 63) == 0 && i + 64 <= count) {
+            const int uniform = uniformAlpha64(ptr);
+            if (uniform == 0) {
+                vMinA = vdup_n_u8(0);
+                std::memset(ptr, 0, 256);
+            }
+            if (uniform >= 0) { i += 56; continue; }
+        }
         uint8x8x4_t p = vld4_u8(ptr);
         const uint8x8_t a = p.val[3];
+        const uint64_t aBits = vget_lane_u64(vreinterpret_u64_u8(a), 0);
+        if (aBits == 0xffffffffffffffffULL) {
+            // All 8 pixels are opaque: premultiply is a no-op and neither
+            // vMinA nor vPart can change. Skip math and 32-byte writeback.
+            continue;
+        }
+        if (aBits == 0ULL) {
+            vMinA = vdup_n_u8(0);
+            const uint8x8_t z = vdup_n_u8(0);
+            p.val[0] = z;
+            p.val[1] = z;
+            p.val[2] = z;
+            vst4_u8(ptr, p);
+            continue;
+        }
         vMinA = vmin_u8(vMinA, a);
         vPart = vorr_u8(vPart, vclt_u8(vsub_u8(a, v1), v254));
         const uint16x8_t tr = vaddq_u16(vmull_u8(p.val[0], a), v128);
@@ -274,6 +385,16 @@ inline void pack(const uint8_t *src, uint8_t *dst, int width, int rows, int y0,
     if (neonVerified()) return packNeon(src, dst, width, rows, y0, fmt);
 #endif
     packScalar(src, dst, width, rows, y0, fmt);
+}
+
+inline void bilinearRowRgba(const uint8_t *r0, const uint8_t *r1,
+                            const int *ix0, const int *ix1,
+                            const uint16_t *fx, int tw,
+                            unsigned fy, uint8_t *out) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (neonVerified()) return bilinearRowRgbaNeon(r0, r1, ix0, ix1, fx, tw, fy, out);
+#endif
+    bilinearRowRgbaScalar(r0, r1, ix0, ix1, fx, tw, fy, out);
 }
 
 inline bool usingNeon() {

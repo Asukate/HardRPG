@@ -3,12 +3,15 @@
 #include <cstdint>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include <unordered_map>
 
 // Minimal DOM shim: every object the MV engine touches at boot.
 // callbacks and state only, no rendering logic.
+
+namespace canvas2d { struct ImageCoverage; }
 
 namespace dom {
 
@@ -38,7 +41,9 @@ struct GradientStop {
 // std::string compare there is measurably slow.
 enum class Gco : uint8_t {
     SOURCE_OVER, LIGHTER, MULTIPLY, SCREEN, DIFFERENCE, DARKEN,
-    COPY, SOURCE_ATOP, DESTINATION_IN, SUBTRACT, SATURATION, OTHER
+    COPY, SOURCE_ATOP, DESTINATION_IN, SUBTRACT, SATURATION,
+    SOURCE_IN, DESTINATION_OUT, DESTINATION_OVER, DESTINATION_ATOP, OTHER,
+    MULTIPLY_WEBGL   // inside canvas2d.cpp only, see Canvas::webglMultiply
 };
 
 struct CanvasStyle {
@@ -120,6 +125,17 @@ struct Canvas {
     int zIndex = 0;
     bool attachedToDOM = false;        // set when body.appendChild(canvas)
     bool preferCpu = false;            // stay CPU-drawn + plain GL_TEXTURE_2D (skip costly FBO creation)
+    // A texture Pixi draws into: 'multiply' as WebGL does it, black where the
+    // target is empty. A canvas shows the source there (canvas2d::drawnInto).
+    bool webglMultiply = false;
+    // Pixi draws into it frame after frame (canvas2d::drawnInto): on the GPU from
+    // a quarter of the usual size on, see gpuSized().
+    bool redrawn = false;
+    uint8_t redrawnFrames = 0;    // frames in a row it was drawn into, up to the switch
+    uint8_t readBacks = 0;        // times the CPU needed its pixels, without a long rest between
+    int readBackFrame = 0;
+    int drawnIntoFrame = -100;
+    bool blank = false;                // known all-transparent-zero with no allocated CPU pixels
     // Incremented by every real pixel mutation. Consumers can use it to
     // invalidate cached representations of this canvas.
     uint32_t version = 1;
@@ -127,10 +143,43 @@ struct Canvas {
     uint32_t fullPuts = 0;
     // Render-thread synchronization metadata (written only on the main thread).
     uint32_t queuedFrame = 0;
+    uint32_t cpuUseFrame = 0;          // frame in which a CPU path last asked for the pixels
     uint8_t hasGpuEntry = 0;
     uint8_t isTiledGpu = 0;
     uint8_t gpuTargetDirty = 0;
+    // How large the GPU stores this canvas (texture pixels per canvas pixel)
+    // after its last text; 0: ask. True while textScaleGen is current.
+    float textScale = 0.f;
+    uint32_t textScaleGen = 0;
+    // Memory a loaded picture takes, as 16-bit pixels, when that is not its
+    // size (blank borders left out, stored smaller); 0: its size.
+    uint32_t storedPixels = 0;
+    // Empty and opaque parts of a decoded image, while version is unchanged
+    // (image_coverage.h).
+    std::shared_ptr<const canvas2d::ImageCoverage> coverage;
+    uint32_t coverageVersion = 0;
+    // The last single pixels read back, while version and size are unchanged
+    // (canvas2d::getImageData). Touch checks and window colours ask for the
+    // same pixel every frame, and each GPU read waits for the GPU.
+    struct ReadPixel { int x, y; uint8_t rgba[4]; };
+    ReadPixel readPixels[8];
+    uint8_t readPixelCount = 0, readPixelNext = 0;
+    uint32_t readPixelVersion = 0;
+    int readPixelW = 0, readPixelH = 0;
+    // The fills that made the current picture (canvas2d_repaint.inc).
+    std::shared_ptr<void> repaint;
 };
+
+// Whether a canvas is drawn by the GPU. Small ones are not: vitaGL's pool of
+// render targets fails for tiny targets, and most are drawn once.
+static constexpr int64_t kGpuPixels = 262144;       // 512x512
+static constexpr int64_t kGpuRedrawnPixels = 65536; // 256x256
+inline bool redrawnSize(const Canvas *c) {
+    return c->width >= 128 && c->height >= 128 && (int64_t)c->width * c->height >= kGpuRedrawnPixels;
+}
+inline bool gpuSized(const Canvas *c) {
+    return (int64_t)c->width * c->height >= kGpuPixels || (c->redrawn && redrawnSize(c));
+}
 
 struct AudioElement {
     std::string url;

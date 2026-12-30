@@ -6,6 +6,21 @@
 //    provides require('fs'|'path'|'nw.gui'|'greenworks'); everything below either wraps it
 //    or fills the gaps in pure JS.
 
+// ---- 0. window as a plain property of the global object ------------------------------------
+// The bridge defines window as a native getter. Every window.X read then calls
+// into C++ and back, which V8 cannot inline: about 17 us a read on the Vita,
+// in every MV/MZ hot path that reads window (issue 65). window is the global
+// object, so a plain data property gives the same value.
+(function() {
+    var G = (typeof globalThis !== 'undefined') ? globalThis : this;
+    try {
+        var d = Object.getOwnPropertyDescriptor(G, 'window');
+        if (!d || (d.get && d.configurable)) {
+            Object.defineProperty(G, 'window', { value: G, writable: true, enumerable: true, configurable: true });
+        }
+    } catch (e) {}
+})();
+
 // ---- 1. legacy RegExp statics + Uint8Array(buffer, offset, length) ----------------------
 (function() {
     // Only polyfill legacy RegExp.$1..$9 when the JS engine lacks them (QuickJS).
@@ -61,12 +76,33 @@
     // (new Uint8Array(Module.HEAPU8.buffer, ptr, len)), which made the
     // vorbis decoder read the wrong memory. Only unwrap the JS-side Buffer
     // class (see the TCOAAL shims) so `new Uint8Array(buffer)` keeps working.
+    // Keep global Uint8Array as the untouched native builtin when typed arrays
+    // support prototype subclassing + own properties (V8): wrapping Uint8Array
+    // defeats V8's TypedArray constructor inlining and strips statics like
+    // Uint8Array.from/of. Only fall back to wrapping on engines where typed
+    // arrays reject own properties (QuickJS).
     var nativeU8 = Uint8Array;
-    Uint8Array = function(buf, off, len) {
-        if (buf && buf.__isBuf && buf._b) buf = buf._b;
-        return new nativeU8(buf, off, len);
-    };
-    Uint8Array.prototype = nativeU8.prototype;
+    var u8CanSubclass = false;
+    try {
+        if (typeof Object.setPrototypeOf === 'function') {
+            var testProto = Object.create(nativeU8.prototype);
+            var testU8 = new nativeU8(1);
+            Object.setPrototypeOf(testU8, testProto);
+            testU8.__isBuf = true;
+            u8CanSubclass = (testU8 instanceof nativeU8) && testU8.__isBuf === true &&
+                (new nativeU8(testU8)).length === 1;
+        }
+    } catch (_) {}
+    if (!u8CanSubclass) {
+        Uint8Array = function(buf, off, len) {
+            if (buf && buf.__isBuf && buf._b) buf = buf._b;
+            return new nativeU8(buf, off, len);
+        };
+        Uint8Array.prototype = nativeU8.prototype;
+    }
+    var G0 = (typeof globalThis !== 'undefined') ? globalThis : this;
+    G0.__hrpgNativeU8 = nativeU8;
+    G0.__hrpgU8CanSubclass = u8CanSubclass;
 })();
 
 // ---- 2. Node-shaped surface for TCOAAL --------------------------------------------------
@@ -379,28 +415,42 @@
     };
 
     // --- Buffer ---
-    // A real class, not expando props on a typed array: QuickJS typed arrays do
-    // not reliably accept own props, and the engine's language loader calls
-    // .equals()/.toString(enc) on whatever readFileSync hands back.
+    // On V8, inherit from Uint8Array.prototype so Buf instances ARE native
+    // Uint8Arrays (matching Node.js Buffer) and global Uint8Array stays native.
+    // On QuickJS, wrap a backing Uint8Array as a plain class.
+    var nativeU8 = G.__hrpgNativeU8 || Uint8Array;
+    var u8CanSubclass = !!G.__hrpgU8CanSubclass;
     function decorate(u8) { /* wrap owned Uint8Array directly without double-copying */
         return new Buf(u8, true);
     }
 
     function Buf(bytes, adopt) {
         var src;
-        if (bytes === undefined || bytes === null) src = new Uint8Array(0);
-        else if (typeof bytes === 'number') src = new Uint8Array(bytes);
-        else if (adopt && bytes instanceof Uint8Array) src = bytes;
-        else if (bytes.__isBuf && bytes._b) src = new Uint8Array(bytes._b);
-        else src = new Uint8Array(bytes);
+        if (bytes === undefined || bytes === null) src = new nativeU8(0);
+        else if (typeof bytes === 'number') src = new nativeU8(bytes);
+        else if (adopt && bytes instanceof nativeU8) src = bytes;
+        else if (bytes.__isBuf && bytes._b) src = new nativeU8(bytes._b);
+        else src = new nativeU8(bytes);
+        if (u8CanSubclass) {
+            Object.setPrototypeOf(src, Buf.prototype);
+            // Hidden, or Object.keys and copies of a buffer pick them up (and a
+            // recursive copy follows _b back to the buffer for ever).
+            Object.defineProperty(src, '_b', { value: src, writable: true, configurable: true });
+            Object.defineProperty(src, '__isBuf', { value: true, writable: true, configurable: true });
+            return src;
+        }
         this._b = src;
         this.length = src.length;
         this.byteLength = src.byteLength;
         this.buffer = src.buffer;
         this.__isBuf = true;
     }
+    if (u8CanSubclass) {
+        Object.setPrototypeOf(Buf.prototype, nativeU8.prototype);
+    }
     Buf.prototype.slice = function (start, end) {
-        return new Buf(this._b.slice(start === undefined ? 0 : start,
+        return new Buf(nativeU8.prototype.slice.call(this._b,
+                                     start === undefined ? 0 : start,
                                      end === undefined ? this._b.length : end));
     };
     Buf.prototype.equals = function (other) {
@@ -703,6 +753,30 @@
         if (typeof fsModule.accessSync === 'function') fsModule.access = wrapAsync('accessSync');
         if (typeof fsModule.mkdirSync === 'function') fsModule.mkdir = wrapAsync('mkdirSync');
         if (typeof fsModule.unlinkSync === 'function') fsModule.unlink = wrapAsync('unlinkSync');
+        if (typeof base.__removeFolderSync === 'function') {
+            var fsError = function (code, call, p) {
+                var e = new Error(code + ': ' + call + " '" + p + "'");
+                e.code = code; e.syscall = call; e.path = p;
+                return e;
+            };
+            fsModule.rmdirSync = function (p, options) {
+                var all = !!(options && options.recursive);
+                if (!base.__removeFolderSync(translatePath(p), all))
+                    throw fsError(fsModule.existsSync(p) ? 'ENOTEMPTY' : 'ENOENT', 'rmdir', p);
+            };
+            fsModule.rmSync = function (p, options) {
+                options = options || {};
+                if (!fsModule.existsSync(p)) {
+                    if (options.force) return;
+                    throw fsError('ENOENT', 'rm', p);
+                }
+                if (!fsModule.statSync(p).isDirectory()) return fsModule.unlinkSync(p);
+                if (!options.recursive) throw fsError('ERR_FS_EISDIR', 'rm', p);
+                fsModule.rmdirSync(p, options);
+            };
+            fsModule.rmdir = wrapAsync('rmdirSync');
+            fsModule.rm = wrapAsync('rmSync');
+        }
         if (typeof fsModule.existsSync === 'function') {
             fsModule.exists = function (p, cb) {
                 var ok = false;
@@ -720,6 +794,8 @@
             access: wrapPromise('accessSync'),
             mkdir: wrapPromise('mkdirSync'),
             unlink: wrapPromise('unlinkSync'),
+            rmdir: wrapPromise('rmdirSync'),
+            rm: wrapPromise('rmSync'),
         };
         return fsModule;
     }
@@ -821,9 +897,90 @@
     if (!G.screen || typeof G.screen.width !== 'number') {
         G.screen = { width: 960, height: 544, availWidth: 960, availHeight: 544, colorDepth: 24, pixelDepth: 24 };
     }
-    if (G.nw && typeof G.nw === 'object' && !G.nw.Screen) {
-        G.nw.Screen = nwScreenObj;
+
+    // --- NW.js: `nw` and require('nw.gui') are the same object ----------------
+    // The host reads __hrpgQuit after each frame and leaves the game: every MZ
+    // title's own quit is nw.App.quit(), every MV title's is window.close().
+    // Calls before the first scene after Scene_Boot are start-up checks for a PC
+    // window (SRD_GameUpgrade): they do nothing.
+    function quitGame() {
+        var sm = G.SceneManager;
+        if (!sm) return;
+        var scene = sm._scene;
+        // Stock Quit: exit() sets _exiting and drops the scene first.
+        if (!sm._stopped && !sm._exiting && (!scene || (G.Scene_Boot && scene instanceof G.Scene_Boot))) return;
+        G.__hrpgQuit = true;
     }
+    function nothing() {}
+    // Adds what `o` does not have yet; `names` become functions that do nothing.
+    function fill(o, extra, names) {
+        for (var k in extra) if (o[k] === undefined) o[k] = extra[k];
+        (names || []).forEach(function (n) { if (typeof o[n] !== 'function') o[n] = nothing; });
+        return o;
+    }
+    var EVENTS = ['on', 'once', 'off', 'addListener', 'removeListener', 'removeAllListeners', 'emit'];
+    function nwWindow(own) {
+        var w = fill({}, {
+            x: 0, y: 0, width: 960, height: 544, title: '', menu: null, zoomLevel: 0,
+            isFullscreen: true, isKioskMode: false, isTransparent: false, isAlwaysOnTop: false,
+            window: own ? G : { close: nothing }, cookies: {},
+            close: own ? quitGame : nothing,
+            isDevToolsOpen: function () { return false; },
+            capturePage: function (cb) { if (typeof cb === 'function') cb(''); }
+        }, EVENTS.concat(['moveTo', 'moveBy', 'resizeTo', 'resizeBy', 'setInnerWidth', 'setInnerHeight',
+            'focus', 'blur', 'show', 'hide', 'reload', 'reloadIgnoringCache', 'reloadDev', 'maximize', 'unmaximize',
+            'minimize', 'restore', 'enterFullscreen', 'leaveFullscreen', 'toggleFullscreen', 'enterKioskMode',
+            'leaveKioskMode', 'toggleKioskMode', 'setTransparent', 'setShadow', 'showDevTools', 'closeDevTools',
+            'setMaximumSize', 'setMinimumSize', 'setResizable', 'setAlwaysOnTop', 'setVisibleOnAllWorkspaces',
+            'setPosition', 'setShowInTaskbar', 'requestAttention', 'setProgressBar', 'setBadgeLabel', 'print', 'eval']));
+        return w;
+    }
+    var gameWindow = nwWindow(true), clipboardText = '';
+    var clipboard = {
+        get: function () { return clipboardText; },
+        set: function (v) { clipboardText = String(v); },
+        clear: function () { clipboardText = ''; },
+        readAvailableTypes: function () { return clipboardText ? ['text'] : []; }
+    };
+    function NwMenu(options) { fill(this, { items: [], type: (options && options.type) || 'contextmenu' }); }
+    NwMenu.prototype = {
+        append: function (item) { this.items.push(item); },
+        insert: function (item, i) { this.items.splice(i, 0, item); },
+        remove: function (item) { var i = this.items.indexOf(item); if (i >= 0) this.items.splice(i, 1); },
+        removeAt: function (i) { this.items.splice(i, 1); },
+        popup: nothing, createMacBuiltin: nothing
+    };
+    function NwItem(options) { fill(this, options || {}, EVENTS); }
+    if (!G.nw || typeof G.nw !== 'object') G.nw = {};
+    fill(G.nw, {
+        App: {}, Screen: nwScreenObj, Menu: NwMenu, MenuItem: NwItem, Shortcut: NwItem, Tray: NwItem,
+        Window: {
+            get: function () { return gameWindow; },
+            getAll: function (cb) { if (typeof cb === 'function') cb([gameWindow]); },
+            open: function () { return nwWindow(false); }   // no second window here
+        },
+        Clipboard: { get: function () { return clipboard; } },
+        Shell: fill({}, {}, ['openExternal', 'openItem', 'showItemInFolder'])
+    });
+    fill(G.nw.App, {
+        argv: [], fullArgv: G.nw.App.argv || [], filteredArgv: [], startPath: '.',
+        dataPath: (G.process && typeof G.process.cwd === 'function') ? G.process.cwd() : '.',
+        quit: quitGame, closeAllWindows: quitGame,
+        getProxyForURL: function () { return 'DIRECT'; }
+    }, EVENTS.concat(['clearCache', 'clearAppCache', 'crashBrowser', 'crashRenderer', 'setProxyConfig',
+        'registerGlobalHotKey', 'unregisterGlobalHotKey', 'addOriginAccessWhitelistEntry',
+        'removeOriginAccessWhitelistEntry']));
+    if (!('manifest' in G.nw.App)) {
+        Object.defineProperty(G.nw.App, 'manifest', { configurable: true, get: function () {
+            var value = {};
+            try { value = JSON.parse(String(fsShim().readFileSync('package.json', 'utf8'))); } catch (e) {}
+            Object.defineProperty(G.nw.App, 'manifest', { value: value, writable: true });
+            return value;
+        } });
+    }
+    G.close = quitGame;
+    if (G.window) G.window.close = quitGame;
+
 
     G.require = function(name) {
         if (name === 'crypto') return cryptoModule;
@@ -836,27 +993,7 @@
         if (name === 'util') return utilModule;
         if (name === 'assert') return assertModule;
         if (name === 'child_process') return childProcessModule;
-        if (name === 'nw.gui') {
-            var gui = (typeof nativeRequire === 'function') ? nativeRequire('nw.gui') : {};
-            if (gui && !gui.Screen) gui.Screen = nwScreenObj;
-            if (gui && gui.Window && typeof gui.Window.get === 'function') {
-                var origGet = gui.Window.get;
-                gui.Window.get = function () {
-                    var w = origGet() || {};
-                    if (typeof w.isDevToolsOpen !== 'function') w.isDevToolsOpen = function () { return false; };
-                    if (typeof w.showDevTools !== 'function') w.showDevTools = function () {};
-                    if (typeof w.on !== 'function') w.on = function () {};
-                    if (typeof w.enterFullscreen !== 'function') w.enterFullscreen = function () {};
-                    if (typeof w.leaveFullscreen !== 'function') w.leaveFullscreen = function () {};
-                    if (typeof w.resizeTo !== 'function') w.resizeTo = function () {};
-                    if (typeof w.moveTo !== 'function') w.moveTo = function () {};
-                    if (typeof w.setMaximumSize !== 'function') w.setMaximumSize = function () {};
-                    if (typeof w.setMinimumSize !== 'function') w.setMinimumSize = function () {};
-                    return w;
-                };
-            }
-            return gui;
-        }
+        if (name === 'nw.gui') return G.nw;
         if (typeof nativeRequire === 'function') {
             var natRes = nativeRequire(name);
             if (natRes && (typeof natRes !== 'object' || Object.keys(natRes).length > 0)) return natRes;
@@ -976,6 +1113,15 @@
         if (typeof G.console.groupCollapsed !== 'function') G.console.groupCollapsed = function () {};
         if (typeof G.console.groupEnd !== 'function') G.console.groupEnd = function () {};
         if (typeof G.console.time !== 'function') G.console.time = function () {};
+        // Live2D's framework, among others, checks its work with assert.
+        if (typeof G.console.assert !== 'function') G.console.assert = function (ok) {
+            if (ok) return;
+            var text = ['Assertion failed:'].concat([].slice.call(arguments, 1));
+            if (typeof G.console.error === 'function') G.console.error(text.join(' '));
+        };
+        ['count', 'countReset', 'dirxml', 'timeLog', 'timeStamp', 'profile', 'profileEnd'].forEach(function (k) {
+            if (typeof G.console[k] !== 'function') G.console[k] = function () {};
+        });
         if (typeof G.console.timeEnd !== 'function') G.console.timeEnd = function () {};
         if (typeof G.console.clear !== 'function') G.console.clear = function () {};
     }
@@ -1066,9 +1212,74 @@
     if (G.document && typeof G.document.hasFocus !== 'function') {
         G.document.hasFocus = function () { return true; };
     }
+    // The game is the top-level window. Without these, OMORI's isFocus
+    // (window.top.document.hasFocus() in a try/catch, 5 calls a frame) threw
+    // a TypeError every call: 0.7 ms each on the Vita (issue 65).
+    ['top', 'parent', 'self', 'frames'].forEach(function (k) {
+        if (G[k] === undefined || G[k] === null) {
+            try { G[k] = G; } catch (e) {}
+        }
+    });
     if (G.document && typeof G.document.visibilityState === 'undefined') {
         G.document.visibilityState = 'visible';
         G.document.hidden = false;
+    }
+
+    // Browser element classes. Pixi's resource detection tests
+    // `source instanceof HTMLImageElement / HTMLCanvasElement / HTMLVideoElement`;
+    // without the globals every PIXI.Texture.from(canvas/image) threw a
+    // ReferenceError (MV3D setup creates its canvas texture that way). Give the
+    // native canvas/image objects real element prototypes, as mz_adapter_early
+    // does for MZ.
+    if (G.document && typeof G.document.createElement === 'function' &&
+        typeof G.HTMLCanvasElement === 'undefined') {
+        var hrpgCanvasProto = null;
+        try { hrpgCanvasProto = Object.getPrototypeOf(G.document.createElement('canvas')); } catch (_) {}
+        if (hrpgCanvasProto) {
+            var hrpgIllegal = function (name) {
+                return function () { throw new TypeError('Illegal constructor'); };
+            };
+            G.HTMLCanvasElement = hrpgIllegal('HTMLCanvasElement');
+            Object.setPrototypeOf(G.HTMLCanvasElement.prototype, hrpgCanvasProto);
+            G.HTMLCanvasElement.prototype.constructor = G.HTMLCanvasElement;
+            G.HTMLVideoElement = hrpgIllegal('HTMLVideoElement');
+            G.HTMLAudioElement = hrpgIllegal('HTMLAudioElement');
+            G.SVGElement = hrpgIllegal('SVGElement');
+            if (typeof G.HTMLImageElement === 'undefined' && typeof G.Image === 'function') {
+                var hrpgOrigImage = G.Image;
+                G.HTMLImageElement = hrpgIllegal('HTMLImageElement');
+                Object.setPrototypeOf(G.HTMLImageElement.prototype, hrpgOrigImage.prototype);
+                G.HTMLImageElement.prototype.constructor = G.HTMLImageElement;
+                G.Image = function (w, h) {
+                    var img = new hrpgOrigImage(w, h);
+                    Object.setPrototypeOf(img, G.HTMLImageElement.prototype);
+                    return img;
+                };
+                G.Image.prototype = G.HTMLImageElement.prototype;
+            }
+            var hrpgCreateElement = G.document.createElement.bind(G.document);
+            G.document.createElement = function (tag, opts) {
+                var el = hrpgCreateElement(tag, opts);
+                var t = String(tag).toLowerCase();
+                if (t === 'canvas') Object.setPrototypeOf(el, G.HTMLCanvasElement.prototype);
+                else if ((t === 'img' || t === 'image') && G.HTMLImageElement)
+                    Object.setPrototypeOf(el, G.HTMLImageElement.prototype);
+                return el;
+            };
+        }
+    }
+    // Pointer Lock API: plugins call document.exitPointerLock() and
+    // canvas.requestPointerLock() unconditionally (MV3D's Scene_Map.stop).
+    if (G.document) {
+        if (typeof G.document.exitPointerLock !== 'function')
+            G.document.exitPointerLock = function () {};
+        if (typeof G.document.pointerLockElement === 'undefined')
+            G.document.pointerLockElement = null;
+        try {
+            var hrpgCP = Object.getPrototypeOf(G.document.createElement('canvas'));
+            if (hrpgCP && typeof hrpgCP.requestPointerLock !== 'function')
+                hrpgCP.requestPointerLock = function () {};
+        } catch (_) {}
     }
 
     // PIXI 5 BitmapFontLoader runs `data instanceof XMLDocument` on every
@@ -1703,14 +1914,34 @@
         // The native side calls el.onloadeddata / onended / onerror; route those through
         // dispatch so listeners hear them too, and follow loadeddata with the events a
         // browser fires next.
-        var autoplay = false;
+        var autoplay = false, waiting = 0, waits = 0, inLoad = false;
+        // A browser starts an autoplay film after the load events, while the game's
+        // frames go on. Here the frames stop until the film ends, so a start inside
+        // the events ended it before the game saw one frame with the film loaded:
+        // MoviePicture then dropped the picture and played it (Demons Roots). Pixi's
+        // video texture asks for play() inside the events too. Let one game frame
+        // finish first; it may start the film itself, or pause it.
+        function startSoon() {
+            if (waiting || !autoplay) return;
+            var mine = waiting = ++waits;
+            G.requestAnimationFrame(function () {
+                G.requestAnimationFrame(function () {
+                    if (waiting !== mine) return;
+                    waiting = 0;
+                    if (autoplay && src && el.readyState >= 2 && el.paused && !el.ended) el.play();
+                });
+            });
+        }
         EVENTS.forEach(function (type) {
             var fire = type === 'loadeddata'
                 ? function () {
                     if (!el.videoWidth) { el.videoWidth = 16; el.videoHeight = 16; }
-                    dispatch('loadedmetadata'); dispatch('loadeddata');
-                    dispatch('canplay'); dispatch('canplaythrough');
-                    if (autoplay && el.paused && !el.ended) el.play();
+                    inLoad = true;
+                    try {
+                        dispatch('loadedmetadata'); dispatch('loadeddata');
+                        dispatch('canplay'); dispatch('canplaythrough');
+                    } finally { inLoad = false; }
+                    startSoon();
                 }
                 : type === 'error'
                 ? function () {
@@ -1732,9 +1963,7 @@
             get: function () { return autoplay; },
             set: function (v) {
                 autoplay = !!v;
-                if (autoplay && el.readyState >= 2 && el.paused && !el.ended) {
-                    el.play();
-                }
+                if (el.readyState >= 2) startSoon();
             }
         });
         var src = '', loadCalled = false;
@@ -1746,11 +1975,14 @@
             return nativeLoad.apply(el, arguments);
         };
         el.play = function () {
+            if (inLoad && autoplay) { startSoon(); return Promise.resolve(); }
+            waiting = 0;
             var r = nativePlay.apply(el, arguments);
             if (!el.paused) { dispatch('play'); dispatch('playing'); }
             return r;
         };
         el.pause = function () {
+            waiting = 0;
             var was = el.paused;
             var r = nativePause.apply(el, arguments);
             if (!was && el.paused) dispatch('pause');
@@ -1923,6 +2155,24 @@
 (function (G) {
     var doc = G.document;
     if (!doc) return;
+    // Plugins add rules to the page's own sheet (TDDP_MouseSystemEx: cursors) and
+    // stop at an error without one. Rules are kept, not applied.
+    if (!doc.styleSheets) {
+        var rules = [];
+        var sheet = {
+            cssRules: rules, rules: rules, disabled: false, href: null, type: 'text/css',
+            insertRule: function (text, at) {
+                at = Math.min(at >>> 0, rules.length);
+                rules.splice(at, 0, { cssText: String(text), parentStyleSheet: sheet });
+                return at;
+            },
+            deleteRule: function (at) { rules.splice(at >>> 0, 1); },
+            addRule: function (sel, text) { this.insertRule(sel + ' { ' + text + ' }', rules.length); return -1; },
+            removeRule: function (at) { this.deleteRule(at); }
+        };
+        doc.styleSheets = [sheet];
+        doc.styleSheets.item = function (i) { return this[i] || null; };
+    }
     function makeClassList() {
         var set = [];
         return {
@@ -1956,14 +2206,87 @@
         if (typeof el.prepend !== 'function') el.prepend = function () { for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; if (c && typeof c === 'object') this.appendChild(c); } };
         if (typeof el.removeChild !== 'function') el.removeChild = function (c) { var k = this.children.indexOf(c); if (k >= 0) this.children.splice(k, 1); return c; };
         if (typeof el.insertBefore !== 'function') el.insertBefore = function (c) { return this.appendChild(c); };
+        // Inline scripts are not run: the runtime loads the game's scripts itself.
+        if (typeof el.insertAdjacentElement !== 'function') el.insertAdjacentElement = function (pos, c) { return c || null; };
+        if (typeof el.insertAdjacentHTML !== 'function') el.insertAdjacentHTML = function () {};
         if (typeof el.contains !== 'function') el.contains = function (c) { return c === this || this.children.indexOf(c) >= 0; };
-        if (typeof el.remove !== 'function') el.remove = function () { if (this.parentNode && this.parentNode.removeChild) this.parentNode.removeChild(this); };
+        if (typeof el.remove !== 'function') el.remove = function () { takeOut(this); if (this.parentNode && this.parentNode.removeChild) this.parentNode.removeChild(this); };
         if (typeof el.focus !== 'function') el.focus = function () {};
         if (typeof el.blur !== 'function') el.blur = function () {};
         if (typeof el.click !== 'function') el.click = function () {};
         return el;
     }
-    var createdElems = [];
+    // Elements made by the game, for getElementById. Held weakly: a strong list kept
+    // the first 512 canvases, with their pictures, until the game was closed. What is
+    // on the page is held for as long as it is there.
+    var createdElems = [], sweepElemsAt = 256, attachedElems = [];
+    var weakElems = typeof WeakRef === 'function';
+    function trackCreated(el, tag) {
+        if (!weakElems) {
+            if (createdElems.length < 512 && String(tag).toLowerCase() !== 'canvas') createdElems.push(el);
+            return;
+        }
+        if (createdElems.length >= sweepElemsAt) {
+            createdElems = createdElems.filter(function (ref) { return ref.deref() !== undefined; });
+            sweepElemsAt = Math.max(256, createdElems.length * 2);
+        }
+        createdElems.push(new WeakRef(el));
+    }
+    function findCreated(key) {
+        for (var i = createdElems.length - 1; i >= 0; i--) {
+            var el = weakElems ? createdElems[i].deref() : createdElems[i];
+            if (el && el.id === key) return el;
+        }
+        for (var j = attachedElems.length - 1; j >= 0; j--) if (attachedElems[j].id === key) return attachedElems[j];
+        return null;
+    }
+    // An element is held by the one parent it is in: the runtime's own appendChild
+    // keeps nothing. Moving it to another parent takes it out of the first.
+    var parentOf = new WeakMap(), heldBy = new WeakMap();
+    function takeOut(el) {
+        var parent = el && typeof el === 'object' ? parentOf.get(el) : null;
+        if (!parent) return;
+        parentOf.delete(el);
+        if (typeof el.getContext === 'function') el.parentNode = el.parentElement = null;
+        [heldBy.get(parent), parent.children].forEach(function (list) {
+            var k = Array.isArray(list) ? list.indexOf(el) : -1;
+            if (k >= 0) list.splice(k, 1);
+        });
+    }
+    // A canvas knows where it is, and remove() takes it off the page, so that the
+    // runtime stops drawing it and lets it go.
+    function onPage(canvas, parent) {
+        canvas.parentNode = canvas.parentElement = parent;
+        canvas.remove = removeSelf;
+    }
+    function removeSelf() {
+        var parent = parentOf.get(this);
+        if (parent && typeof parent.removeChild === 'function') parent.removeChild(this);
+    }
+    function holdChildren(parent, list) {
+        heldBy.set(parent, list);
+        ['appendChild', 'insertBefore', 'append', 'prepend'].forEach(function (name) {
+            var orig = parent[name];
+            if (typeof orig !== 'function') return;
+            parent[name] = function () {
+                var n = name === 'append' || name === 'prepend' ? arguments.length : 1;
+                for (var i = 0; i < n; i++) {
+                    var el = arguments[i];
+                    if (!el || typeof el !== 'object') continue;
+                    takeOut(el);
+                    list.push(el);
+                    parentOf.set(el, parent);
+                    if (typeof el.getContext === 'function') onPage(el, parent);
+                }
+                return orig.apply(this, arguments);
+            };
+        });
+        var removeChild = parent.removeChild;
+        parent.removeChild = function (el) {
+            if (el && typeof el === 'object' && parentOf.get(el) === parent) takeOut(el);
+            return typeof removeChild === 'function' ? removeChild.apply(this, arguments) : el;
+        };
+    }
     var staticHtmlIds = null;
     var staticHtmlEls = Object.create(null);
     function ensureStaticHtmlIds() {
@@ -1975,7 +2298,10 @@
                 var html = fsM.readFileSync('index.html', 'utf8');
                 if (typeof html === 'string' && html.length) {
                     var re = /\bid\s*=\s*["']([^"']+)["']/gi, m;
-                    while ((m = re.exec(html)) !== null) staticHtmlIds[m[1]] = true;
+                    while ((m = re.exec(html)) !== null) staticHtmlIds[m[1]] = 'div';
+                    // A canvas of the page is drawn on (Look Outside does, every second).
+                    re = /<canvas\b[^>]*?\bid\s*=\s*["']([^"']+)["']/gi;
+                    while ((m = re.exec(html)) !== null) staticHtmlIds[m[1]] = 'canvas';
                 }
             }
         } catch (e) {}
@@ -1985,7 +2311,7 @@
     if (typeof origCreateElementForId === 'function' && !origCreateElementForId.__hrpgIdTrack) {
         doc.createElement = function (tag) {
             var el = origCreateElementForId.apply(this, arguments);
-            if (el && typeof el === 'object' && createdElems.length < 512) createdElems.push(el);
+            if (el && typeof el === 'object') trackCreated(el, tag);
             return el;
         };
         doc.createElement.__hrpgIdTrack = true;
@@ -1994,9 +2320,8 @@
         doc.getElementById = function (id) {
             if (!id) return null;
             var key = String(id);
-            for (var i = createdElems.length - 1; i >= 0; i--) {
-                if (createdElems[i] && createdElems[i].id === key) return createdElems[i];
-            }
+            var made = findCreated(key);
+            if (made) return made;
             if (doc.body && doc.body.children) {
                 for (var j = 0; j < doc.body.children.length; j++) {
                     if (doc.body.children[j] && doc.body.children[j].id === key) return doc.body.children[j];
@@ -2004,7 +2329,7 @@
             }
             if (staticHtmlEls[key]) return staticHtmlEls[key];
             if (ensureStaticHtmlIds()[key]) {
-                var el = doc.createElement('div');
+                var el = doc.createElement(staticHtmlIds[key]);
                 el.id = key;
                 staticHtmlEls[key] = el;
                 return el;
@@ -2012,6 +2337,15 @@
             return null;
         };
     }
+    // The runtime keeps the document's key and mouse listeners in __keyListeners and
+    // had no way to take one out: a removed listener went on being called.
+    doc.removeEventListener = function (type, fn) {
+        var list = G.__keyListeners;
+        if (!list || !fn || fn.__evtType !== String(type)) return;
+        var k = list.indexOf(fn);
+        // A new list: one being called right now stays as it is.
+        if (k >= 0) G.__keyListeners = list.filter(function (f, i) { return i !== k; });
+    };
     if (typeof doc.querySelector !== 'function') {
         doc.querySelector = function (sel) {
             if (sel === 'body') return doc.body || null;
@@ -2031,15 +2365,30 @@
             return [];
         };
     }
-    if (doc.body) enrichEl(doc.body);
+    if (doc.body) {
+        enrichEl(doc.body);
+        holdChildren(doc.body, attachedElems);
+        // index.html's body holds the main.js script tag; FOSSIL (MZ) inserts
+        // scripts before body.children[0] (#125).
+        if (Array.isArray(doc.body.children) && doc.body.children.length === 0) {
+            doc.body.children.push(enrichEl({
+                tagName: 'SCRIPT', nodeName: 'SCRIPT', type: 'text/javascript', src: 'js/main.js',
+                outerHTML: '<script type="text/javascript" src="js/main.js"></' + 'script>',
+                parentNode: doc.body
+            }));
+        }
+    }
     if (!doc.head) doc.head = enrichEl({ tagName: 'HEAD' });
+    holdChildren(doc.head, []);
     if (!doc.documentElement) doc.documentElement = enrichEl({ tagName: 'HTML' });
     if (typeof doc.createElement === 'function' && !doc.__hrpgDomWrap) {
         doc.__hrpgDomWrap = true;
         var origCE = doc.createElement.bind(doc);
         doc.createElement = function (tag) {
-            var el = origCE.apply(doc, arguments);
-            return enrichEl(el);
+            var el = enrichEl(origCE.apply(doc, arguments));
+            // Canvases, which games make by the hundred, have no children.
+            if (el && typeof el === 'object' && String(tag).toLowerCase() !== 'canvas') holdChildren(el, []);
+            return el;
         };
     }
 })(typeof globalThis !== 'undefined' ? globalThis : this);
@@ -2050,11 +2399,48 @@
 // and throws ReferenceError if Intl is missing; omitting Segmenter triggers Pixi's fast
 // built-in [...str] fallback.
 (function (G) {
+    // Without ICU, toLocaleString only does toString(): "3225" where plugins that
+    // group digits (YEP and VisuMZ core engines) show "3,225" on PC.
+    var DOTS = /^(de|es(?!-(MX|419|US))|it|nl|pt(?!-PT)|id|tr|da|el|vi)\b/i, SPACES = /^(fr|ru|uk|pl|pt-PT|cs|sk|sv|nb|no|fi|hu|bg)\b/i;
+    function formatNumber(n, locale, opts) {
+        opts = opts || {};
+        if (n !== n) return opts.style === 'percent' ? 'NaN%' : 'NaN';
+        var lang = String((Array.isArray(locale) ? locale[0] : locale) || 'en');
+        var percent = opts.style === 'percent', sign = n < 0 || Object.is(n, -0) ? '-' : '';
+        n = Math.abs(n) * (percent ? 100 : 1);
+        var text = '\u221e', frac = '';
+        if (n !== Infinity) {
+            var min = opts.minimumFractionDigits, max = opts.maximumFractionDigits;
+            if (min === undefined) min = 0;
+            if (max === undefined) max = Math.max(min, percent ? 0 : 3);
+            if (!(min >= 0 && max >= min && max <= 100)) throw new RangeError('maximumFractionDigits value is out of range.');
+            if (n >= 1e21) return sign + String(n);
+            // Round the number as written (1.05 -> 1.1), not its binary value.
+            var r = Math.round(Number(n + 'e' + max));
+            if (r <= 9007199254740991) n = Number(r + 'e-' + max);
+            var parts = n.toFixed(max).split('.');
+            text = parts[0];
+            frac = parts[1] || '';
+            while (frac.length > min && frac.charAt(frac.length - 1) === '0') frac = frac.slice(0, -1);
+            while (text.length < opts.minimumIntegerDigits) text = '0' + text;
+            var dots = DOTS.test(lang), spaces = SPACES.test(lang);
+            // These languages leave four digits together.
+            var from = /^(es(?!-(MX|419|US))|it|pl|pt-PT|hu|bg)\b/i.test(lang) ? 5 : 4;
+            if (opts.useGrouping !== false && text.length >= from)
+                text = text.replace(/\B(?=(\d{3})+$)/g, dots ? '.' : spaces ? (/^fr(?!-CA)/i.test(lang) ? '\u202f' : '\u00a0') : ',');
+            if (frac) text += (dots || spaces ? ',' : '.') + frac;
+        }
+        return sign + text + (percent ? '%' : '');
+    }
+    if ((1234).toLocaleString('en') !== '1,234') {
+        Object.defineProperty(Number.prototype, 'toLocaleString', { configurable: true, writable: true,
+            value: function toLocaleString(locale, opts) { return formatNumber(Number(this), locale, opts); } });
+    }
     if (typeof G.Intl === 'undefined') {
         G.Intl = {
             NumberFormat: function (locale, opts) {
                 this._opts = opts || {};
-                this.format = function (n) { return String(Number(n)); };
+                this.format = function (n) { return formatNumber(Number(n), locale, opts); };
                 this.resolvedOptions = function () { return { locale: locale || 'en-US' }; };
             },
             DateTimeFormat: function (locale, opts) {
@@ -2088,6 +2474,15 @@
         G.MutationObserver.prototype.disconnect = function () {};
         G.MutationObserver.prototype.takeRecords = function () { return []; };
     }
+    // Screen recording (MakeScreenMovie in Winter Memories asks for supported
+    // formats at start-up). The Vita cannot record, so answer like a browser
+    // that supports no format: the plugin then turns itself off.
+    if (typeof G.MediaRecorder === 'undefined') {
+        G.MediaRecorder = function MediaRecorder() {
+            throw new Error('MediaRecorder is not supported');
+        };
+        G.MediaRecorder.isTypeSupported = function () { return false; };
+    }
     if (typeof G.FPSMeter === 'undefined') {
         G.FPSMeter = function () {
             this.isPaused = true;
@@ -2118,3 +2513,576 @@
         G.sessionStorage = makeStorage();
     }
 })(typeof globalThis !== 'undefined' ? globalThis : this);
+
+// ---- <script> element load listeners ----------------------------------------------------
+// appendChild of a <script src> evaluates the file synchronously and calls onload;
+// a browser loads it asynchronously, so a listener attached right after appendChild
+// still hears 'load'. Konoha's PictureSpine does exactly that to start its Spine
+// model loader; the no-op addEventListener dropped the listener, the spine table
+// stayed empty and the game threw "'T_konoha' is unknown model" the moment the
+// prologue was skipped (issue 70). Remember that a script finished and deliver
+// 'load' to listeners that arrive after it.
+(function (G) {
+    var doc = G.document;
+    if (!doc || typeof doc.createElement !== 'function' || !doc.body ||
+        typeof doc.body.appendChild !== 'function') return;
+    if (doc.body.appendChild.__hrpgScriptLoad) return;
+
+    var origCreate = doc.createElement;
+    doc.createElement = function (tag) {
+        var el = origCreate.apply(this, arguments);
+        if (!el || typeof el !== 'object' || String(tag).toLowerCase() !== 'script' || el.__hrpgScript) return el;
+        el.__hrpgScript = true;
+        el.__hrpgScriptListeners = { load: [], error: [] };
+        el.addEventListener = function (type, fn) {
+            if (typeof fn !== 'function') return;
+            var list = el.__hrpgScriptListeners[type];
+            if (!list) return;
+            if (list.indexOf(fn) < 0) list.push(fn);
+            if (type === 'load' && el.__hrpgLoaded) {
+                var ev = { type: 'load', target: el, currentTarget: el,
+                           preventDefault: function () {}, stopPropagation: function () {} };
+                setTimeout(function () { try { fn.call(el, ev); } catch (e) { console.error('[script] load listener: ' + (e && e.stack || e)); } }, 0);
+            }
+        };
+        el.removeEventListener = function (type, fn) {
+            var list = el.__hrpgScriptListeners[type];
+            if (!list) return;
+            var i = list.indexOf(fn);
+            if (i >= 0) list.splice(i, 1);
+        };
+        return el;
+    };
+
+    var origAppend = doc.body.appendChild;
+    function onAppended(child) {
+        if (!child || !child.__hrpgScript || child.__hrpgLoaded) return;
+        var src = child.src;
+        if (!src) return;
+        child.__hrpgLoaded = true;
+        var list = (child.__hrpgScriptListeners && child.__hrpgScriptListeners.load) || [];
+        if (!list.length) return;
+        var ev = { type: 'load', target: child, currentTarget: child,
+                   preventDefault: function () {}, stopPropagation: function () {} };
+        setTimeout(function () {
+            list.slice().forEach(function (fn) {
+                try { fn.call(child, ev); } catch (e) { console.error('[script] load listener: ' + (e && e.stack || e)); }
+            });
+        }, 0);
+    }
+    var wrapped = function (child) {
+        var r = origAppend.apply(this, arguments);
+        onAppended(child);
+        return r;
+    };
+    wrapped.__hrpgScriptLoad = true;
+    doc.body.appendChild = wrapped;
+    if (typeof doc.body.append === 'function') {
+        var origBodyAppend = doc.body.append;
+        doc.body.append = function () {
+            var r = origBodyAppend.apply(this, arguments);
+            for (var i = 0; i < arguments.length; i++) onAppended(arguments[i]);
+            return r;
+        };
+    }
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+
+// ---- CanvasGradient prototype on create*Gradient results -------------------------------
+// The native context returns a plain object carrying an own addColorStop, so a plugin
+// that extends CanvasGradient.prototype (Community_Lighting adds addTransparentColorStops,
+// Harem in Another World) never reaches the gradient it is handed back.
+(function (G) {
+    var doc = G.document;
+    if (!doc || typeof doc.createElement !== 'function') return;
+    if (typeof G.CanvasGradient === 'undefined') G.CanvasGradient = function CanvasGradient() {};
+    var CG = G.CanvasGradient;
+    if (!CG.prototype) CG.prototype = {};
+    var probe = doc.createElement('canvas');
+    probe.width = 1; probe.height = 1;
+    var ctx = probe.getContext && probe.getContext('2d');
+    var proto = ctx && Object.getPrototypeOf(ctx);
+    if (!proto) return;
+    var names = ['createLinearGradient', 'createRadialGradient', 'createConicGradient'];
+    for (var i = 0; i < names.length; i++) {
+        (function (name) {
+            var orig = proto[name];
+            if (typeof orig !== 'function' || orig.__hrpgGradientProto) return;
+            var wrapped = function () {
+                var grad = orig.apply(this, arguments);
+                if (grad && typeof grad === 'object' && Object.getPrototypeOf(grad) !== CG.prototype) {
+                    if (typeof CG.prototype.addColorStop !== 'function' &&
+                        typeof grad.addColorStop === 'function') {
+                        CG.prototype.addColorStop = grad.addColorStop;
+                    }
+                    Object.setPrototypeOf(grad, CG.prototype);
+                }
+                return grad;
+            };
+            wrapped.__hrpgGradientProto = true;
+            proto[name] = wrapped;
+        })(names[i]);
+    }
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+// PannerNode and AudioListener. The native mixer has a volume per sound and no
+// left/right position, so the panner works out the distance volume of the Web
+// Audio specification and the mixer applies it: sounds placed on the map fade
+// with distance (MBS_SoundEmittance, issue 116). Orientation, velocity and
+// cones are kept as set; with the default cone they do not change the volume.
+(function (G) {
+    var Native = G.AudioContext;
+    if (typeof Native !== 'function' || Native.__hrpgPanner) return;
+    var live = [];   // started sources, whose volume follows gain and panner changes
+
+    function refresh(panner) {   // all, or only the sounds that go through one panner
+        for (var i = live.length - 1; i >= 0; i--) {
+            var out = panner && live[i].__out;
+            if (panner && out !== panner && !(out && out.__out === panner)) continue;
+            if (!(live[i].__refreshVolume() >= 0)) live.splice(i, 1);
+        }
+    }
+    // A ramp moves the volume over time: follow it to its end.
+    var rampEnd = 0, rampTimer = false;
+    function followRamp(ctx, end) {
+        if (end > rampEnd) rampEnd = end;
+        if (rampTimer) return;
+        rampTimer = true;
+        (function step() {
+            refresh();
+            if (live.length && ctx.currentTime <= rampEnd) setTimeout(step, 33);
+            else rampTimer = false;
+        })();
+    }
+    // Each step sound makes one gain and one panner node: their functions are
+    // shared, not made again per node (they were a third of the garbage of walking).
+    var RAMPS = ['setValueAtTime', 'linearRampToValueAtTime', 'exponentialRampToValueAtTime', 'setTargetAtTime'];
+    function rampWrapper(ctx, name, native) {
+        return function (value, time, constant) {
+            var r = native.apply(this, arguments);
+            if (live.length) {
+                var end = (+time || 0) + (name === 'setTargetAtTime' ? 3 * (+constant || 0) : 0);
+                if (end > ctx.currentTime + 0.001) followRamp(ctx, end); else refresh();
+            }
+            return r;
+        };
+    }
+    function watchGain(ctx, param) {
+        var known = ctx.__ramps;
+        for (var i = 0; i < 4; i++) {
+            var name = RAMPS[i], native = param[name];
+            if (typeof native !== 'function') continue;
+            var k = known[name];
+            if (!k || k.native !== native) k = known[name] = { native: native, wrapped: rampWrapper(ctx, name, native) };
+            param[name] = k.wrapped;
+        }
+    }
+    // An AudioParam whose value reports every change.
+    function Param(value, changed) {
+        this.defaultValue = value;
+        Object.defineProperty(this, '__v', { value: value, writable: true });
+        Object.defineProperty(this, '__changed', { value: changed });
+    }
+    function setNow(v) { this.value = v; return this; }
+    function same() { return this; }
+    Param.prototype = {
+        minValue: -3.4028234663852886e38, maxValue: 3.4028234663852886e38,
+        setValueAtTime: setNow, linearRampToValueAtTime: setNow, exponentialRampToValueAtTime: setNow, setTargetAtTime: setNow,
+        setValueCurveAtTime: function (a) { if (a && a.length) this.value = a[a.length - 1]; return this; },
+        cancelScheduledValues: same, cancelAndHoldAtTime: same,
+        get value() { return this.__v; },
+        set value(v) { if (this.__set(v)) this.__changed(); }
+    };
+    Object.defineProperty(Param.prototype, '__set', { value: function (v) {
+        v = +v;
+        if (v !== v || v === this.__v) return false;
+        this.__v = v;
+        return true;
+    } });
+    function param(ctx, value, changed) { return new Param(value, changed); }
+    function vector(ctx, node, names, values, changed) {
+        names.forEach(function (name, i) { node[name] = param(ctx, values[i], changed); });
+        return function () {
+            var moved = false;
+            for (var i = 0; i < names.length; i++) if (node[names[i]].__set(arguments[i])) moved = true;
+            if (moved) changed();
+        };
+    }
+    function distanceVolume(p, listener) {
+        var dx = p.positionX.value - listener.positionX.value,
+            dy = p.positionY.value - listener.positionY.value,
+            dz = p.positionZ.value - listener.positionZ.value;
+        var d = Math.sqrt(dx * dx + dy * dy + dz * dz), ref = p.refDistance, roll = p.rolloffFactor;
+        if (p.distanceModel === 'linear') {
+            var lo = Math.min(ref, p.maxDistance), hi = Math.max(ref, p.maxDistance);
+            roll = Math.max(0, Math.min(1, roll));
+            if (lo === hi) return 1 - roll;
+            return 1 - roll * (Math.max(lo, Math.min(hi, d)) - lo) / (hi - lo);
+        }
+        if (ref === 0) return 0;
+        if (p.distanceModel === 'exponential') return Math.pow(Math.max(d, ref) / ref, -roll);
+        return ref / (ref + roll * (Math.max(d, ref) - ref));
+    }
+    var DISTANCE = {};
+    ['distanceModel', 'refDistance', 'maxDistance', 'rolloffFactor'].forEach(function (name) {
+        DISTANCE[name] = {
+            get: function () { return this.__panner[name]; },
+            set: function (v) {
+                if (name === 'distanceModel') {
+                    if (v !== 'linear' && v !== 'inverse' && v !== 'exponential') return;   // as a browser enum
+                } else {
+                    v = +v;
+                    if (v !== v) throw new TypeError("Failed to set the '" + name + "' property on 'PannerNode': The provided double value is non-finite.");
+                    if (v < 0 || (name === 'maxDistance' && v === 0)) throw new RangeError("Failed to set the '" + name + "' property on 'PannerNode': out of range");
+                }
+                this.__panner[name] = v;
+                this.__distanceChanged();
+            },
+            enumerable: true, configurable: true
+        };
+    });
+    function noChange() {}
+    function setupPanner(ctx, node) {
+        function changed() {
+            var v = distanceVolume(node, ctx.listener);
+            if (v === node.gain.value) return;
+            node.gain.value = v;
+            if (node.__onDistance) node.__onDistance(); else refresh(node);
+        }
+        // The native volume walk multiplies the `gain` of every node it passes.
+        Object.defineProperty(node, 'gain', { value: { value: 1 }, enumerable: false });
+        node.setPosition = vector(ctx, node, ['positionX', 'positionY', 'positionZ'], [0, 0, 0], changed);
+        node.setOrientation = vector(ctx, node, ['orientationX', 'orientationY', 'orientationZ'], [1, 0, 0], noChange);
+        node.setVelocity = noChange;
+        node.panningModel = 'equalpower';
+        node.coneInnerAngle = node.coneOuterAngle = 360;
+        node.coneOuterGain = 0;
+        Object.defineProperty(node, '__panner', { value: { distanceModel: 'inverse', refDistance: 1, maxDistance: 10000, rolloffFactor: 1 } });
+        Object.defineProperties(node, DISTANCE);
+        ctx.__panners.push(typeof WeakRef === 'function' ? new WeakRef(node) : { deref: function () { return null; } });
+        // Dead ones leave only with a clean-up of the scripts: look again when the list has doubled.
+        if (ctx.__panners.length > ctx.__pannerLimit) {
+            ctx.__panners = ctx.__panners.filter(function (r) { return r.deref(); });
+            ctx.__pannerLimit = Math.max(64, ctx.__panners.length * 2);
+        }
+        node.__distanceChanged = changed;
+        return node;
+    }
+    function AudioContext() {
+        var ctx = new Native();
+        ctx.__panners = [];
+        ctx.__pannerLimit = 64;
+        ctx.__ramps = {};
+        var listener = ctx.listener = {};
+        function moved() {
+            ctx.__panners.forEach(function (r) { var p = r.deref(); if (p) p.__distanceChanged(); });
+        }
+        listener.setPosition = vector(ctx, listener, ['positionX', 'positionY', 'positionZ'], [0, 0, 0], moved);
+        listener.setOrientation = vector(ctx, listener, ['forwardX', 'forwardY', 'forwardZ', 'upX', 'upY', 'upZ'],
+                                         [0, 0, -1, 0, 1, 0], function () {});
+        listener.setVelocity = function () {};
+        listener.dopplerFactor = 1;
+        listener.speedOfSound = 343.3;
+        var gain = ctx.createGain, panner = ctx.createPanner, source = ctx.createBufferSource;
+        ctx.createGain = function () {
+            var node = gain.call(ctx);
+            watchGain(ctx, node.gain);
+            return node;
+        };
+        ctx.createPanner = function () { return setupPanner(ctx, panner.call(ctx)); };
+        ctx.createBufferSource = function () {
+            var node = source.call(ctx), start = node.start, stop = node.stop;
+            node.start = function () {
+                var r = start.apply(node, arguments);
+                if (live.indexOf(node) < 0) live.push(node);
+                if (live.length > 32) refresh();
+                if (live.length > 64) live.shift();
+                return r;
+            };
+            node.stop = function () {
+                var at = live.indexOf(node);
+                if (at >= 0) live.splice(at, 1);
+                return stop.apply(node, arguments);
+            };
+            return node;
+        };
+        return ctx;
+    }
+    AudioContext.__hrpgPanner = true;
+    if (Native.prototype) AudioContext.prototype = Native.prototype;
+    G.AudioContext = G.webkitAudioContext = AudioContext;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+// HardRPG pad mapper. The Vita buttons reach the game as the keys of a stock MV
+// key table (Cross = Enter 13 = ok, Circle and Start = Escape 27 = escape, ...).
+// Some games replace Input.keyMapper wholesale: OMORI keeps only Z = ok and
+// X = escape, so Cross and Circle did nothing (issue 65). When the game's table
+// does not know the key a button sends, press the button's action directly.
+// A key the game maps, to anything, is left to the game.
+(function () {
+    var G = (typeof globalThis !== 'undefined') ? globalThis : this;
+    var ACTION = { 9: 'tab', 13: 'ok', 16: 'shift', 27: 'escape', 33: 'pageup',
+                   34: 'pagedown', 37: 'left', 38: 'up', 39: 'right', 40: 'down',
+                   88: 'escape' };
+    var held = {};   // keyCode -> action this mapper pressed
+    function unmapped(code) {
+        var I = G.Input;
+        return I && I._currentState && I.keyMapper && ACTION[code] &&
+               I.keyMapper[code] === undefined;
+    }
+    function down(e) {
+        var code = e && e.keyCode;
+        if (!unmapped(code)) return;
+        held[code] = ACTION[code];
+        G.Input._currentState[ACTION[code]] = true;
+    }
+    function up(e) {
+        var code = e && e.keyCode;
+        var action = held[code];
+        if (!action) return;
+        delete held[code];
+        for (var k in held) if (held[k] === action) return;  // still held by another button
+        if (G.Input && G.Input._currentState) G.Input._currentState[action] = false;
+    }
+    if (G.document && typeof G.document.addEventListener === 'function') {
+        G.document.addEventListener('keydown', down);
+        G.document.addEventListener('keyup', up);
+    }
+})();
+
+// ---- Text forms laid over the game -------------------------------------------------------
+// 111_InputForm and its relatives (Summer Memories, issue 58) put an HTML text box
+// and an OK button on the page, wait for the player, and read the box. There is no
+// page to show here: the system keyboard opens instead, and what the player does
+// there is passed on as typing plus Enter, OK or Cancel on the form.
+(function (G) {
+    var doc = G.document;
+    if (!doc || !doc.body || typeof doc.createElement !== 'function' || doc.__hrpgForms) return;
+    doc.__hrpgForms = true;
+    var FORM = { input: 1, textarea: 1, button: 1, select: 1, label: 1, form: 1, span: 1, div: 1, p: 1 };
+    var TEXT = { text: 1, search: 1, email: 1, url: 1, tel: 1, password: 1, number: 1 };
+    var onPage = [];
+
+    function noop() {}
+    function fire(el, type, extra) {
+        var ev = { type: type, target: el, currentTarget: el, bubbles: true, defaultPrevented: false,
+                   preventDefault: function () { this.defaultPrevented = true; },
+                   stopPropagation: noop, stopImmediatePropagation: noop };
+        for (var k in extra) ev[k] = extra[k];
+        var list = el.__hrpgOn.filter(function (l) { return l.type === type; });
+        if (typeof el['on' + type] === 'function') list.push({ fn: el['on' + type] });
+        list.forEach(function (l) {
+            try { (typeof l.fn === 'function' ? l.fn : l.fn.handleEvent).call(el, ev); }
+            catch (e) { console.error('[form] ' + type + ' listener: ' + (e && e.stack || e)); }
+        });
+    }
+    function isText(el) {
+        return el.__hrpgTag === 'textarea' || (el.__hrpgTag === 'input' && !!TEXT[String(el.type || 'text').toLowerCase()]);
+    }
+    function isButton(el) {
+        return el.__hrpgTag === 'button' ||
+            (el.__hrpgTag === 'input' && /^(submit|button)$/i.test(String(el.type)));
+    }
+    function key(el, code, name) {
+        var k = { keyCode: code, which: code, key: name, code: name };
+        fire(el, 'keydown', k);
+        fire(el, 'keyup', k);
+    }
+    function ask(el) {
+        el.__hrpgAsking = false;
+        if (onPage.indexOf(el) < 0) return;
+        var max = Number(el.maxLength);
+        if (!(max > 0 && max <= 128)) max = 128;
+        var before = String(el.value === undefined || el.value === null ? '' : el.value);
+        var text = G.__hrpgOpenOsk(String(el.placeholder || el.title || 'Input'), before, max, el.type === 'number');
+        var accepted = text !== null && text !== undefined;
+        if (accepted) {
+            el.value = String(text).slice(0, max);
+            fire(el, 'input');
+            fire(el, 'change');
+            key(el, 13, 'Enter');
+        } else {
+            key(el, 27, 'Escape');
+        }
+        // Still open: press its button. The game waits for the form, so with no
+        // Cancel on it, cancelling keeps the text that was there and goes on.
+        if (onPage.indexOf(el) < 0) return;
+        var buttons = onPage.filter(isButton);
+        if (buttons.length) buttons[accepted || buttons.length < 2 ? 0 : buttons.length - 1].click();
+    }
+    function attach(el) {
+        if (!el || !el.__hrpgOn) return;
+        if (onPage.indexOf(el) < 0) onPage.push(el);
+        el.parentNode = doc.body;
+    }
+    function detach(el) {
+        var i = onPage.indexOf(el);
+        if (i >= 0) onPage.splice(i, 1);
+        if (el && el.__hrpgOn) el.parentNode = null;
+    }
+
+    var ATTR = { maxlength: 'maxLength', readonly: 'readOnly', 'class': 'className' };
+    function equip(el, tag) {
+        if (Object.getPrototypeOf(el) === Object.prototype && typeof G.HTMLElement === 'function')
+            Object.setPrototypeOf(el, G.HTMLElement.prototype);   // plugins add methods there
+        el.__hrpgTag = tag;
+        el.__hrpgOn = [];
+        el.addEventListener = function (type, fn) {
+            if (fn && !el.__hrpgOn.some(function (l) { return l.type === type && l.fn === fn; }))
+                el.__hrpgOn.push({ type: type, fn: fn });
+        };
+        el.removeEventListener = function (type, fn) {
+            el.__hrpgOn = el.__hrpgOn.filter(function (l) { return l.type !== type || l.fn !== fn; });
+        };
+        el.setAttribute = function (k, v) { k = String(k).toLowerCase(); this[ATTR[k] || k] = String(v); };
+        el.getAttribute = function (k) {
+            k = String(k).toLowerCase();
+            var v = this[ATTR[k] || k];
+            return v === undefined || v === null ? null : String(v);
+        };
+        el.removeAttribute = function (k) { k = String(k).toLowerCase(); delete this[ATTR[k] || k]; };
+        el.getBoundingClientRect = function () {
+            var s = this.style || {}, x = parseFloat(s.left) || 0, y = parseFloat(s.top) || 0;
+            var size = parseFloat(s['font-size'] || s.fontSize) || 24;
+            var w = tag === 'input' && isText(this) ? size * 15 : size * 4, h = size * 1.5;
+            return { left: x, top: y, x: x, y: y, width: w, height: h, right: x + w, bottom: y + h };
+        };
+        el.remove = function () { detach(this); };
+        el.click = function () { fire(this, 'click'); };
+        var nativeFocus = el.focus;
+        el.focus = function () {
+            fire(this, 'focus');
+            if (!isText(this) || this.__hrpgAsking) return;
+            if (typeof G.__hrpgOpenOsk !== 'function' || onPage.indexOf(this) < 0) {
+                if (typeof nativeFocus === 'function') nativeFocus.call(this);
+                return;
+            }
+            // The plugin adds its listeners after focus(): ask once it is done.
+            this.__hrpgAsking = true;
+            var el = this;
+            setTimeout(function () { ask(el); }, 0);
+        };
+    }
+
+    var create = doc.createElement;
+    doc.createElement = function (tag) {
+        var el = create.apply(this, arguments), t = String(tag).toLowerCase();
+        if (el && typeof el === 'object' && FORM[t] && !el.__hrpgOn) equip(el, t);
+        return el;
+    };
+    var body = doc.body;
+    ['appendChild', 'insertBefore', 'append', 'prepend'].forEach(function (name) {
+        var stock = body[name];
+        if (typeof stock !== 'function') return;
+        var add = function () {
+            for (var i = 0; i < (/pp?end$/.test(name) ? arguments.length : 1); i++) attach(arguments[i]);
+            return stock.apply(this, arguments);
+        };
+        for (var k in stock) add[k] = stock[k];
+        body[name] = add;
+    });
+    var removeChild = body.removeChild;
+    body.removeChild = function (el) {
+        detach(el);
+        return typeof removeChild === 'function' ? removeChild.apply(this, arguments) : el;
+    };
+
+    var byId = doc.getElementById;
+    doc.getElementById = function (id) {
+        for (var i = 0; i < onPage.length; i++) if (id && onPage[i].id === String(id)) return onPage[i];
+        return typeof byId === 'function' ? byId.apply(this, arguments) : null;
+    };
+    // The engine's own canvases, by the ids the engine gives them.
+    function engineCanvas(id) {
+        var g = G.Graphics;
+        if (!g) return null;
+        if (id === 'UpperCanvas') return g._upperCanvas || g._canvas || null;
+        if (id === 'GameCanvas' || id === 'gameCanvas') return g._canvas || null;
+        return null;
+    }
+    var query = doc.querySelector;
+    doc.querySelector = function (sel) {
+        var m = /^\s*#([\w-]+)\s*$/.exec(String(sel));
+        if (!m) return typeof query === 'function' ? query.apply(this, arguments) : null;
+        var el = engineCanvas(m[1]) || doc.getElementById(m[1]);
+        if (el && typeof el.getBoundingClientRect !== 'function')
+            el.getBoundingClientRect = function () {
+                var w = this.width || 0, h = this.height || 0;
+                return { left: 0, top: 0, x: 0, y: 0, width: w, height: h, right: w, bottom: h };
+            };
+        return el;
+    };
+    if (typeof G.getComputedStyle !== 'function')
+        G.getComputedStyle = function (el) { return (el && el.style) || {}; };
+    if (G.pageXOffset === undefined) G.pageXOffset = G.pageYOffset = 0;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+// MV keeps images that are no longer shown, to have them ready: ImageCache up
+// to a limit games raise (Community_Basic), and the CacheMap of MV 1.3 and 1.4
+// every image until the game is closed. Here both stay below `cap` pixels. An
+// image that is let go is read again when it is next asked for. A picture counts
+// with the memory it takes: a full-screen layer of a figure is nearly all blank
+// and stored without that (tile_boxes.h). Counted by size, the two dozen layers
+// of one Karryn's Prison pose were over the limit alone, and every pose read
+// them all again.
+globalThis.__hrpgCapImageCache = function(cap) {
+    function cost(b) {
+        var size = b.width * b.height, image = b._image && b._image.__canvas;
+        if (!image || typeof image.__hrpgStoredPixels !== 'function') return size;
+        // A canvas of its own next to the image: a full copy. (Own properties
+        // only: MV 1.6 makes that canvas when `_canvas` is read.)
+        var has = Object.prototype.hasOwnProperty;
+        var own = has.call(b, '__canvas') ? b.__canvas : has.call(b, '_canvas') ? b._canvas : null;
+        if (own && own !== image) return size;
+        return Math.min(size, image.__hrpgStoredPixels() || size);
+    }
+    if (typeof ImageCache !== 'undefined') {
+        ImageCache.limit = cap;
+        var truncate = ImageCache.prototype._truncateCache;
+        // The engine's own (the same in every MV 1.5 and 1.6), with that count.
+        if (/^function\(\)\{varitems=this\._items;varsizeLeft=ImageCache\.limit;Object\.keys\(items\)\.map\(function\(key\)\{returnitems\[key\];\}\)\.sort\(function\(a,b\)\{returnb\.touch-a\.touch;\}\)\.forEach\(function\(item\)\{if\(sizeLeft>0\|\|this\._mustBeHeld\(item\)\)\{varbitmap=item\.bitmap;sizeLeft-=bitmap\.width\*bitmap\.height;\}else\{deleteitems\[item\.key\];\}\}\.bind\(this\)\);\}$/
+            .test(String(truncate).replace(/\s+/g, '')))
+            truncate = function() {
+                var items = this._items, left = ImageCache.limit;
+                Object.keys(items).map(function(key) { return items[key]; })
+                    .sort(function(a, b) { return b.touch - a.touch; })
+                    .forEach(function(item) {
+                        if (left > 0 || this._mustBeHeld(item)) left -= cost(item.bitmap);
+                        else delete items[item.key];
+                    }, this);
+            };
+        ImageCache.prototype._truncateCache = function() {
+            ImageCache.limit = cap;
+            return truncate.apply(this, arguments);
+        };
+    }
+    if (typeof CacheMap !== 'function' || typeof ImageManager === 'undefined' ||
+        !(ImageManager.cache instanceof CacheMap) ||
+        !/this\.cache\.setItem\(/.test(String(ImageManager.loadNormalBitmap && ImageManager.loadNormalBitmap.__hrpgOrig || ImageManager.loadNormalBitmap))) return;
+    var cache = ImageManager.cache, getItem = cache.getItem, setItem = cache.setItem, clock = 0;
+    function used(key) { var e = cache._inner[key]; if (e) e.__hrpgUsed = ++clock; }
+    cache.getItem = function(key) {
+        var item = getItem.apply(this, arguments);
+        if (item) used(key);
+        return item;
+    };
+    cache.setItem = function(key, item) {
+        var entry = setItem.apply(this, arguments);
+        used(key);
+        var total = 0, idle = [];
+        for (var k in cache._inner) {
+            var e = cache._inner[k], b = e.item;
+            if (!b || !(b.width > 0)) continue;
+            total += cost(b);
+            if (b !== item && !e.isReserved && b.isReady && b.isReady()) idle.push(e);
+        }
+        if (total > cap) {
+            idle.sort(function(a, b) { return (a.__hrpgUsed || 0) - (b.__hrpgUsed || 0); });
+            for (var i = 0; i < idle.length && total > cap; i++) {
+                total -= cost(idle[i].item);
+                idle[i].free(true);
+            }
+        }
+        return entry;
+    };
+};

@@ -63,5 +63,37 @@ inline bool compactCommands(const char *s, size_t n, std::string &out) {
     out.push_back(']');
     return true;
 }
+// The texts of a list's comment commands (codes 108 and 408), as a JSON array
+// of each command's first parameter. Plugins scan every common event for notes
+// in its comments; this reads them without building the other commands. False
+// when the list is not the exact minified form: the caller parses it whole.
+inline bool commentTexts(const char *s, size_t n, std::string &out) {
+    if (n < 2 || s[0] != '[' || s[n - 1] != ']') return false;
+    out.assign(1, '[');
+    size_t i = 1;
+    for (;;) {
+        if (!take(s, i, n, "{\"code\":")) return false;
+        const size_t code = i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+        const bool comment = i - code == 3 &&
+            (!std::memcmp(s + code, "108", 3) || !std::memcmp(s + code, "408", 3));
+        if (i == code || !take(s, i, n, ",\"indent\":")) return false;
+        const size_t indent = i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+        if (i == indent || !take(s, i, n, ",\"parameters\":") || i >= n || s[i] != '[') return false;
+        const size_t end = skipValue(s, i, n);
+        if (end >= n - 1 || s[end - 1] != ']' || s[end] != '}') return false;
+        if (comment) {   // one text, as the editor writes it
+            if (s[i + 1] != '"' || skipString(s, i + 1, n) != end - 1) return false;
+            if (out.size() > 1) out.push_back(',');
+            out.append(s + i + 1, end - i - 2);
+        }
+        i = end + 1;
+        if (i == n - 1) break;
+        if (s[i++] != ',') return false;
+    }
+    out.push_back(']');
+    return true;
+}
 } // namespace command_json
 } // namespace lazy_json

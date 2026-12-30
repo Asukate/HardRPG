@@ -1,18 +1,28 @@
 // canvas2d.cpp - CPU rasterizer for the MV canvas shim.
 #define STB_TRUETYPE_IMPLEMENTATION
+#include "hue_rotate.h"
 #include "stb_truetype.h"
 
 #include "canvas2d.h"
-#ifdef VITA
+#include "font_file.h"
+#include "image_coverage.h"
+#include "additive_runs.h"
+// Draws can still be queued on the Vita's render thread when the next canvas
+// call runs. tests/test_queued_draws.cpp builds this file with its own queue.
+#if defined(VITA) || defined(CANVAS2D_TEST_QUEUE)
+#define CANVAS2D_QUEUED_DRAWS 1
 #include "vita_render_thread.h"
 #endif
 #include "apng_player.h"
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <map>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <cstdarg>
 #include <chrono>
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -49,6 +59,11 @@ using dom::RGBA;
 using dom::Canvas;
 using dom::CanvasStyle;
 
+static bool g_lazyGlyphs = true;
+static bool g_outlineEdge = true;
+void setOutlineEdge(bool on) { g_outlineEdge = on; }
+void setLazyGlyphs(bool on) { g_lazyGlyphs = on; }
+
 namespace {
 
 // ---- font atlas cache -----------------------------------------------------
@@ -56,8 +71,27 @@ namespace {
 // ASCII 32..126 is packed up front. Every other character is packed into the
 // same atlas the first time it is drawn (from the font itself or a fallback
 // font that has it), through a pack context kept open for that.
+// Outlines of one line width (strokeText), made from the pack's own glyphs as
+// they are drawn.
+struct OutlinePack {
+    struct Cell { int x = 0, y = 0, w = 0, h = 0; };
+    float radius = 0.f;          // in atlas pixels
+    int pad = 0;                 // border around each glyph, in atlas pixels
+    std::vector<uint8_t> bitmap;
+    int atlasW = 512, atlasH = 512;
+    int x = 0, y = 0, rowH = 0;  // where the next one goes
+    std::unordered_map<uint32_t, Cell> cells;
+    uint32_t version = 1;
+    bool rebuilt = true;
+    int dirtyY0 = 0, dirtyY1 = 0;
+};
+
 struct GlyphPack {
     stbtt_packedchar chars[96];
+    // Every ASCII glyph has its place from the start, but is drawn there when a
+    // text first needs it (todo: not yet drawn).
+    stbrp_rect places[95];
+    bool todo[95] = {};
     std::vector<uint8_t> bitmap;
     int atlasW = 512, atlasH = 512;
     int over = 2;
@@ -69,6 +103,7 @@ struct GlyphPack {
     uint32_t version = 1;        // see TextRun::atlasVersion
     bool rebuilt = true;         // bitmap restarted since the last run
     int dirtyY0 = 0, dirtyY1 = 0;  // rows changed since the last run
+    std::map<int, OutlinePack> outlines;   // key: line width in 1/8 pixels
     GlyphPack() = default;
     GlyphPack(const GlyphPack &) = delete;
     GlyphPack &operator=(const GlyphPack &) = delete;
@@ -80,23 +115,254 @@ struct FontAtlas {
     std::vector<uint8_t> ttf;
     std::unordered_map<float, GlyphPack> packs;   // key: pixel size
     int hAdvance[96] = {};                        // ASCII 32..126 horizontal advance
+    // ASCII this font lacks (some Japanese fonts have no space, MZ's number
+    // font has digits only): drawn like any other character, from another font.
+    bool noAscii[96] = {};
+    bool ownAscii(uint32_t cp) const { return cp >= 32 && cp <= 126 && !noAscii[cp - 32]; }
     // Non-ASCII advances as a fraction of the em (from whichever font draws
     // the character); NaN marks a character no font has.
     std::unordered_map<uint32_t, float> advEm;
+    float grid = -1.f;   // see pixelGrid(); -1 until looked at
 };
 
 // Fonts tried, in order, for a character the requested font lacks: the
-// game's other fonts and the runtime's bundled ones. Loaded on first need.
+// game's other fonts and the runtime's bundled ones. Loaded on first need,
+// bounded to kMaxFallbackTtfBytes via LRU eviction so multi-font CJK games
+// (e.g. 60+ MB of bundled TTFs) do not pin every fallback font in RAM forever.
 struct FallbackFont {
     std::string path;
-    bool tried = false;
+    bool unusable = false;
+    uint64_t lastUse = 0;
     std::vector<uint8_t> ttf;
     stbtt_fontinfo font;
+    std::unordered_set<uint32_t> misses;
+    std::vector<uint8_t> cmap;     // character table, read first and kept
+    bool cmapTried = false;
+    // While `ttf` is a font of our own making, with only the letters drawn so
+    // far (loadFewGlyphs): where the file keeps the others.
+    bool few = false;
+    bool wholeOnly = false;
+    std::vector<uint8_t> loca;     // the file's own table of letters
+    bool longLoca = false;
+    size_t glyfAt = 0, glyfSize = 0;   // in the file
+    size_t ownLoca = 0, ownGlyf = 0;   // in ttf
+    std::unordered_set<uint32_t> have;
 };
+constexpr size_t kMaxFallbackTtfBytes = 16u << 20;
 std::vector<FallbackFont> g_fallbacks;
+uint64_t g_fallbackUseSeq = 0;
+std::atomic<uint32_t> g_fallbackLock{0};
+
+struct FallbackGuard {
+    bool locked = false;
+    explicit FallbackGuard(bool tryOnly = false) {
+        if (tryOnly) {
+            locked = (g_fallbackLock.exchange(1u, std::memory_order_acquire) == 0u);
+        } else {
+            // Sleep while waiting: a lower-priority holder on the same Vita
+            // core could never finish under a busy loop.
+            while (g_fallbackLock.exchange(1u, std::memory_order_acquire) != 0u)
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            locked = true;
+        }
+    }
+    ~FallbackGuard() {
+        if (locked) g_fallbackLock.store(0u, std::memory_order_release);
+    }
+};
+
+// Read only the font's character table from the file, from the subtable stb
+// would choose to the end of 'cmap'. One arrow that no font had made a skill
+// press in Karryn's Prison read four fonts whole: 5.1 MB, 1.35 s on the Vita.
+// Leaves f.cmap empty for a file it cannot follow: that one is loaded whole.
+void readCmap(FallbackFont &f) {
+    FILE *fp = fopen(f.path.c_str(), "rb");
+    if (!fp) return;
+    uint8_t b[16];
+    auto get = [&](size_t at, size_t n) {
+        return fseek(fp, (long)at, SEEK_SET) == 0 && fread(b, 1, n, fp) == n;
+    };
+    auto u16 = [](const uint8_t *p) { return (size_t)(p[0] << 8 | p[1]); };
+    auto u32 = [&](const uint8_t *p) { return u16(p) << 16 | u16(p + 2); };
+    size_t start = 0, begin = 0, size = 0;
+    bool ok = get(0, 16);
+    if (ok && std::memcmp(b, "ttcf", 4) == 0) {     // a collection: its first font
+        start = u32(b + 12);
+        ok = get(start, 12);
+    }
+    const uint32_t kind = ok ? (uint32_t)u32(b) : 0;
+    ok = kind == 0x00010000u || kind == 0x4F54544Fu /* OTTO */ || kind == 0x74727565u /* true */;
+    const size_t tables = ok ? u16(b + 4) : 0;
+    for (size_t i = 0; i < tables && !size && get(start + 12 + i * 16, 16); ++i)
+        if (u32(b) == 0x636D6170u) { begin = u32(b + 8); size = u32(b + 12); }   // 'cmap'
+    if (size >= 4 && size <= (4u << 20)) {
+        std::vector<uint8_t> t(size);
+        if (fseek(fp, (long)begin, SEEK_SET) == 0 && fread(t.data(), 1, size, fp) == size) {
+            size_t sub = 0;
+            for (size_t i = 0, r = 4; i < u16(&t[2]) && r + 8 <= size; ++i, r += 8) {
+                const size_t platform = u16(&t[r]), enc = u16(&t[r + 2]);
+                if (platform == 0 || (platform == 3 && (enc == 1 || enc == 10))) sub = u32(&t[r + 4]);
+            }
+            if (sub && sub + 16 <= size) {
+                const size_t format = u16(&t[sub]);
+                const size_t len = format < 8 ? u16(&t[sub + 2]) : u32(&t[sub + 4]);
+                ok = sub + len <= size;
+                // Format 4 points into itself, in some fonts past its end.
+                const size_t segs = format == 4 ? u16(&t[sub + 6]) / 2 : 0;
+                ok = ok && sub + 16 + segs * 8 <= size;
+                for (size_t i = 0; ok && i < segs; ++i) {
+                    const size_t end = sub + 14 + i * 2, first = end + 2 + segs * 2, at = first + segs * 4;
+                    if (u16(&t[at]) && u16(&t[end]) >= u16(&t[first]))
+                        ok = at + u16(&t[at]) + (u16(&t[end]) - u16(&t[first])) * 2 + 2 <= size;
+                }
+                if (ok) f.cmap.assign(t.begin() + sub, t.end());
+            }
+        }
+    }
+    fclose(fp);
+}
+
+bool cmapHas(const FallbackFont &f, uint32_t cp) {
+    stbtt_fontinfo info{};      // the lookup reads only these two fields
+    info.data = const_cast<uint8_t *>(f.cmap.data());
+    info.index_map = 0;
+    return stbtt_FindGlyphIndex(&info, (int)cp) != 0;
+}
+
+inline size_t be16(const uint8_t *p) { return (size_t)(p[0] << 8 | p[1]); }
+inline size_t be32(const uint8_t *p) { return be16(p) << 16 | be16(p + 2); }
+inline void putBe32(uint8_t *p, size_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+// A small font in memory in place of the whole file: its tables without the
+// letters themselves, which addGlyph() then reads one by one. A single arrow
+// (Karryn's Prison's skill list) read 3.2 MB from the card in one stop of
+// about a second. Only fonts with TrueType outlines; false for any other.
+bool g_fewGlyphs = true;
+bool loadFewGlyphs(FallbackFont &f) {
+    f.few = false;
+    if (!g_fewGlyphs || f.wholeOnly || f.cmap.empty()) return false;
+    f.wholeOnly = true;   // unless all of this works
+    FILE *fp = fopen(f.path.c_str(), "rb");
+    if (!fp) return false;
+    auto get = [&](size_t at, uint8_t *to, size_t n) {
+        return n && fseek(fp, (long)at, SEEK_SET) == 0 && fread(to, 1, n, fp) == n;
+    };
+    static const uint32_t kNames[] = {0x68656164u /* head */, 0x68686561u /* hhea */, 0x686D7478u /* hmtx */,
+                                      0x6D617870u /* maxp */, 0x6C6F6361u /* loca */, 0x676C7966u /* glyf */};
+    size_t at[6] = {}, size[6] = {};
+    uint8_t b[16];
+    size_t start = 0;
+    bool ok = get(0, b, 16);
+    if (ok && std::memcmp(b, "ttcf", 4) == 0) { start = be32(b + 12); ok = get(start, b, 12); }
+    const size_t tables = ok ? be16(b + 4) : 0;
+    for (size_t i = 0; i < tables && get(start + 12 + i * 16, b, 16); ++i)
+        for (int k = 0; k < 6; ++k)
+            if (be32(b) == kNames[k]) { at[k] = be32(b + 8); size[k] = be32(b + 12); }
+    ok = size[0] >= 54 && size[1] >= 36 && size[2] && size[3] >= 6 && size[4] && size[5];
+    for (int k = 0; k < 5; ++k) ok = ok && size[k] <= (1u << 20);
+    std::vector<uint8_t> t[4];
+    for (int k = 0; ok && k < 4; ++k) { t[k].resize(size[k]); ok = get(at[k], t[k].data(), size[k]); }
+    if (ok) { f.loca.resize(size[4]); ok = get(at[4], f.loca.data(), size[4]); }
+    fclose(fp);
+    if (!ok) { std::vector<uint8_t>().swap(f.loca); return false; }
+    f.longLoca = be16(&t[0][50]) != 0;
+    f.glyfAt = at[5];
+    f.glyfSize = size[5];
+    const size_t glyphs = be16(&t[3][4]);
+    if (f.loca.size() < (glyphs + 1) * (f.longLoca ? 4 : 2)) { std::vector<uint8_t>().swap(f.loca); return false; }
+    t[0][50] = 0; t[0][51] = 1;                                   // ours is long
+
+    std::vector<uint8_t> cmap = {0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 12};
+    cmap.insert(cmap.end(), f.cmap.begin(), f.cmap.end());
+    f.ttf.assign(12 + 7 * 16, 0);
+    f.ttf[1] = 1; f.ttf[5] = 7;
+    int n = 0;
+    auto add = [&](uint32_t name, const std::vector<uint8_t> &data) {
+        while (f.ttf.size() & 3) f.ttf.push_back(0);
+        const size_t where = f.ttf.size();
+        f.ttf.insert(f.ttf.end(), data.begin(), data.end());
+        uint8_t *e = &f.ttf[12 + n++ * 16];
+        putBe32(e, name); putBe32(e + 8, where); putBe32(e + 12, data.size());
+        return where;
+    };
+    add(0x636D6170u, cmap);
+    for (int k = 0; k < 4; ++k) add(kNames[k], t[k]);
+    f.ownLoca = add(kNames[4], std::vector<uint8_t>((glyphs + 1) * 4, 0));
+    // Letters start behind these: an empty one (no outline) and, as no letter
+    // is at 0, the next letter's 0 never reads as "this one is empty".
+    f.ownGlyf = add(kNames[5], std::vector<uint8_t>(16, 0));
+    f.have.clear();
+    f.few = true;
+    f.wholeOnly = false;
+    return true;
+}
+
+// Reads one letter (and the letters it is put together from) into f.ttf.
+bool addGlyph(FallbackFont &f, FILE *fp, uint32_t glyph, int depth = 0) {
+    if (!f.have.insert(glyph).second) return true;
+    const size_t step = f.longLoca ? 4 : 2;
+    if (depth > 5 || (glyph + 2) * step > f.loca.size()) return false;
+    const uint8_t *l = &f.loca[glyph * step];
+    const size_t from = f.longLoca ? be32(l) : be16(l) * 2, to = f.longLoca ? be32(l + 4) : be16(l + 2) * 2;
+    size_t where = 4;                                             // the empty one
+    if (to > from) {
+        const size_t n = to - from;
+        if (n < 10 || n > (1u << 20) || to > f.glyfSize) return false;
+        while (f.ttf.size() & 3) f.ttf.push_back(0);
+        const size_t end = f.ttf.size();
+        where = end - f.ownGlyf;
+        f.ttf.resize(end + n + 8, 0);                             // a little room behind, as in a file
+        if (fseek(fp, (long)(f.glyfAt + from), SEEK_SET) != 0 || fread(&f.ttf[end], 1, n, fp) != n) return false;
+        if (f.ttf[end] & 0x80) {                                  // put together from others
+            for (size_t p = 10; ; ) {
+                if (p + 4 > n) return false;
+                const size_t flags = be16(&f.ttf[end + p]), part = be16(&f.ttf[end + p + 2]);
+                if (!addGlyph(f, fp, (uint32_t)part, depth + 1)) return false;
+                p += 4 + (flags & 1 ? 4 : 2) + (flags & 8 ? 2 : flags & 0x40 ? 4 : flags & 0x80 ? 8 : 0);
+                if (!(flags & 0x20)) break;
+            }
+        }
+    }
+    putBe32(&f.ttf[f.ownLoca + glyph * 4], where);
+    return true;
+}
+
+// Makes sure `cp` can be drawn from f. A text with many letters of this font
+// is better served by the whole file.
+bool needGlyph(FallbackFont &f, uint32_t cp) {
+    const uint32_t glyph = (uint32_t)stbtt_FindGlyphIndex(&f.font, (int)cp);
+    if (f.have.count(glyph)) return true;
+    if (f.have.size() >= 48) return false;
+    FILE *fp = fopen(f.path.c_str(), "rb");
+    if (!fp) return false;
+    const bool ok = addGlyph(f, fp, glyph) && stbtt_InitFont(&f.font, f.ttf.data(), 0);
+    fclose(fp);
+    return ok;
+}
+
+void evictFallbackBudgetLocked(const FallbackFont *keep) {
+    size_t total = 0;
+    for (const FallbackFont &f : g_fallbacks) total += f.ttf.size();
+    while (total > kMaxFallbackTtfBytes) {
+        FallbackFont *oldest = nullptr;
+        for (FallbackFont &f : g_fallbacks) {
+            if (&f == keep || f.ttf.empty()) continue;
+            if (!oldest || f.lastUse < oldest->lastUse) oldest = &f;
+        }
+        if (!oldest) break;
+        const size_t freed = oldest->ttf.size();
+        std::vector<uint8_t>().swap(oldest->ttf);
+        total -= freed;
+        logCA("[font] fallback evicted (%u KB): %s\n",
+              (unsigned)(freed >> 10), oldest->path.c_str());
+    }
+}
 
 std::unordered_map<std::string, FontAtlas> g_fonts;
 std::unordered_map<std::string, bool> g_fontLoaded;   // family -> loaded
+std::unordered_map<std::string, std::string> g_declaredFonts;   // family -> file, read when first drawn
 std::string g_fontFileByFamily;                       // "GameFont" -> ttf path
 uint32_t g_fontCacheGen = 0;
 
@@ -113,11 +379,19 @@ inline const RGBA &px(const dom::Canvas *c, int x, int y) {
 // source-over, lighter, multiply, screen, difference, darken.
 // Source RGB is premultiplied by source alpha before compositing, so
 // transparent-white pixels (255,255,255,0) contribute nothing.
+// n / a for n below 65536, without the Vita's division routine: 2^24 / a, rounded up.
+static const struct Reciprocals {
+    uint32_t of[256];
+    Reciprocals() { of[0] = 0; for (uint32_t a = 1; a < 256; ++a) of[a] = ((1u << 24) + a - 1) / a; }
+} kReciprocal;
 static inline RGBA straightPixel(RGBA p) {
     if (!p.a) return {0, 0, 0, 0};
-    p.r = std::min(255u, (unsigned(p.r) * 255 + p.a / 2) / p.a);
-    p.g = std::min(255u, (unsigned(p.g) * 255 + p.a / 2) / p.a);
-    p.b = std::min(255u, (unsigned(p.b) * 255 + p.a / 2) / p.a);
+    if (p.a == 255) return p;
+    const uint64_t inv = kReciprocal.of[p.a];
+    const unsigned half = p.a / 2;
+    p.r = std::min(255u, (unsigned)((unsigned(p.r) * 255 + half) * inv >> 24));
+    p.g = std::min(255u, (unsigned)((unsigned(p.g) * 255 + half) * inv >> 24));
+    p.b = std::min(255u, (unsigned)((unsigned(p.b) * 255 + half) * inv >> 24));
     return p;
 }
 static inline RGBA premultipliedPixel(RGBA p) {
@@ -125,6 +399,14 @@ static inline RGBA premultipliedPixel(RGBA p) {
     p.g = (unsigned(p.g) * p.a + 127) / 255;
     p.b = (unsigned(p.b) * p.a + 127) / 255;
     return p;
+}
+
+// The light of a lamp is multiplied by its shadow in a texture that is empty
+// around the lamp. A canvas shows the source there, white: every lamp was a
+// white square and the map as bright as without the plugin (#130).
+static bool g_webglMultiply = true;
+static inline dom::Gco cpuGco(const dom::Canvas *c) {
+    return c->webglMultiply && c->state.gco == dom::Gco::MULTIPLY ? dom::Gco::MULTIPLY_WEBGL : c->state.gco;
 }
 
 static inline void blendPixel(RGBA &dst, const RGBA &src, dom::Gco op) {
@@ -147,6 +429,25 @@ static inline void blendPixel(RGBA &dst, const RGBA &src, dom::Gco op) {
         dst.b = uint8_t(dst.b * sa);
         dst.a = uint8_t(dst.a * sa);
         break;
+    // Pixi tints a sprite with fill, multiply, then destination-atop, which
+    // gives the picture its own shape back (#70). As with destination-in, only
+    // the drawn area changes; a browser also clears what lies outside it.
+    case dom::Gco::SOURCE_IN:
+    case dom::Gco::DESTINATION_OUT:
+    case dom::Gco::DESTINATION_OVER:
+    case dom::Gco::DESTINATION_ATOP: {
+        const float da = dst.a / 255.f;
+        const float fs = sa * (op == dom::Gco::SOURCE_IN ? da
+                               : op == dom::Gco::DESTINATION_OUT ? 0.f : 1.f - da);
+        const float fd = op == dom::Gco::SOURCE_IN ? 0.f
+                         : op == dom::Gco::DESTINATION_OUT ? 1.f - sa
+                         : op == dom::Gco::DESTINATION_OVER ? 1.f : sa;
+        dst.r = uint8_t(std::min(255.f, src.r * fs + dst.r * fd + 0.5f));
+        dst.g = uint8_t(std::min(255.f, src.g * fs + dst.g * fd + 0.5f));
+        dst.b = uint8_t(std::min(255.f, src.b * fs + dst.b * fd + 0.5f));
+        dst.a = uint8_t(std::min(255.f, 255.f * fs + dst.a * fd + 0.5f));
+        break;
+    }
     case dom::Gco::LIGHTER:
         dst.r = std::min(255.f, dst.r + src.r * sa);
         dst.g = std::min(255.f, dst.g + src.g * sa);
@@ -159,6 +460,17 @@ static inline void blendPixel(RGBA &dst, const RGBA &src, dom::Gco op) {
         dst.b = std::max(0.f, dst.b - src.b * sa);
         dst.a = std::min(255.f, dst.a + (float)src.a);
         break;
+    case dom::Gco::MULTIPLY_WEBGL: {
+        // blendFunc(DST_COLOR, ONE_MINUS_SRC_ALPHA), alpha (ONE, ONE_MINUS_SRC_ALPHA),
+        // as the GPU path of the Vita does every multiply. Rounded down like the
+        // one below; the little added keeps white times d at d.
+        auto times = [sa](uint8_t d, uint8_t c) { return uint8_t(d * (c * sa / 255.f + 1.f - sa) + 0.002f); };
+        dst.r = times(dst.r, src.r);
+        dst.g = times(dst.g, src.g);
+        dst.b = times(dst.b, src.b);
+        dst.a = uint8_t(std::min(255.f, src.a + dst.a * (1.f - sa) + 0.002f));
+        break;
+    }
     case dom::Gco::MULTIPLY:
     case dom::Gco::SCREEN:
     case dom::Gco::DIFFERENCE:
@@ -256,38 +568,8 @@ static inline void blendPixel(RGBA &dst, const RGBA &src, dom::Gco op) {
     }
 }
 
-RGBA fillColorAt(dom::Canvas *c, int x, int y) {
-    const CanvasStyle &s = c->state;
-    if (s.hasPatternFill && s.patternCanvas &&
-        s.patternCanvas->width > 0 && s.patternCanvas->height > 0 &&
-        !s.patternCanvas->pixels.empty()) {
-        auto wrap = [](int value, int size) {
-            int m = value % size;
-            return m < 0 ? m + size : m;
-        };
-        int px2 = x, py2 = y;
-        if (s.patternRepeatX) px2 = wrap(px2, s.patternCanvas->width);
-        if (s.patternRepeatY) py2 = wrap(py2, s.patternCanvas->height);
-        if (px2 < 0 || py2 < 0 ||
-            px2 >= s.patternCanvas->width || py2 >= s.patternCanvas->height)
-            return {0, 0, 0, 0};
-        return s.patternCanvas->pixels[
-            (size_t)py2 * s.patternCanvas->width + px2];
-    }
-    if (!s.hasGradientFill)
-        return {s.fillR, s.fillG, s.fillB, s.fillA};
-
-    float t = 0.0f;
-    if (s.isRadial) {
-        float dx = x - s.gx0, dy = y - s.gy0;
-        float dist = sqrtf(dx * dx + dy * dy);
-        const float denom = s.gradRadius1 - s.gradRadius0;
-        t = fabsf(denom) < 1e-6f ? 0.0f : (dist - s.gradRadius0) / denom;
-    } else if (s.gradientVertical) {
-        t = s.gy1 == s.gy0 ? 0.0f : (y - s.gy0) / (s.gy1 - s.gy0);
-    } else {
-        t = s.gx1 == s.gx0 ? 0.0f : (x - s.gx0) / (s.gx1 - s.gx0);
-    }
+// The colour of a gradient at t (clamped to 0..1).
+static RGBA gradientColorAt(const CanvasStyle &s, float t) {
     t = std::max(0.f, std::min(1.f, t));
 
     if (s.gradientStops.empty()) {
@@ -317,6 +599,43 @@ RGBA fillColorAt(dom::Canvas *c, int x, int y) {
     return s.gradientStops.back().color;
 }
 
+RGBA fillColorAt(dom::Canvas *c, int x, int y) {
+    const CanvasStyle &s = c->state;
+    if (s.hasPatternFill && s.patternCanvas &&
+        s.patternCanvas->width > 0 && s.patternCanvas->height > 0 &&
+        !s.patternCanvas->pixels.empty()) {
+        auto wrap = [](int value, int size) {
+            int m = value % size;
+            return m < 0 ? m + size : m;
+        };
+        int px2 = x, py2 = y;
+        if (s.patternRepeatX) px2 = wrap(px2, s.patternCanvas->width);
+        if (s.patternRepeatY) py2 = wrap(py2, s.patternCanvas->height);
+        if (px2 < 0 || py2 < 0 ||
+            px2 >= s.patternCanvas->width || py2 >= s.patternCanvas->height)
+            return {0, 0, 0, 0};
+        // Canvas pixels are premultiplied; a fill colour, like every blendPixel
+        // source, is straight.
+        return straightPixel(s.patternCanvas->pixels[
+            (size_t)py2 * s.patternCanvas->width + px2]);
+    }
+    if (!s.hasGradientFill)
+        return {s.fillR, s.fillG, s.fillB, s.fillA};
+
+    float t = 0.0f;
+    if (s.isRadial) {
+        float dx = x - s.gx0, dy = y - s.gy0;
+        float dist = sqrtf(dx * dx + dy * dy);
+        const float denom = s.gradRadius1 - s.gradRadius0;
+        t = fabsf(denom) < 1e-6f ? 0.0f : (dist - s.gradRadius0) / denom;
+    } else if (s.gradientVertical) {
+        t = s.gy1 == s.gy0 ? 0.0f : (y - s.gy0) / (s.gy1 - s.gy0);
+    } else {
+        t = s.gx1 == s.gx0 ? 0.0f : (x - s.gx0) / (s.gx1 - s.gx0);
+    }
+    return gradientColorAt(s, t);
+}
+
 bool insideClip(dom::Canvas *c, int x, int y) {
     const CanvasStyle &s = c->state;
     if (!s.clipping) return true;
@@ -343,7 +662,7 @@ static double readbackNowMs() {
 }
 
 static inline void syncBeforeCpuMutation(dom::Canvas *c) {
-#ifdef VITA
+#ifdef CANVAS2D_QUEUED_DRAWS
     if (c && c->queuedFrame > vita_render_thread::drawsDoneFrame())
         vita_render_thread::waitDrawsDone(c->queuedFrame);
 #else
@@ -351,24 +670,65 @@ static inline void syncBeforeCpuMutation(dom::Canvas *c) {
 #endif
 }
 
-void syncToCpu(dom::Canvas *c) {
+// Skipped repaints (canvas2d_repaint.inc). settleRepaint() goes first in every
+// function that draws on or reads a canvas. Those run on the main thread; the
+// render thread shows canvases that finishRepaints() settled before.
+static void settleRepaint();
+static void forgetRepaint(dom::Canvas *c);
+static void forgetRedrawn(dom::Canvas *c);
+static void noteReadBack(dom::Canvas *c);
+
+static inline bool loadBlank(const dom::Canvas *c) {
+    return c && __atomic_load_n(&c->blank, __ATOMIC_RELAXED);
+}
+static inline void storeBlank(dom::Canvas *c, bool v) {
+    if (c) __atomic_store_n(&c->blank, v, __ATOMIC_RELAXED);
+}
+
+static bool tryAllocPixels(dom::Canvas *c, size_t count, bool zero) {
+    if (!c || count == 0) return false;
+    // Refuse absurd sizes (> 1 GB = 256M pixels) before attempting allocation.
+    if (count > (256ull << 20)) {
+        std::vector<RGBA>().swap(c->pixels);
+        return false;
+    }
+    try {
+        if (zero) c->pixels.assign(count, RGBA{0, 0, 0, 0});
+        else if (c->pixels.size() != count) c->pixels.resize(count);
+        return c->pixels.size() >= count;
+    } catch (const std::bad_alloc &) {
+        std::vector<RGBA>().swap(c->pixels);
+        return false;
+    }
+}
+
+bool syncToCpu(dom::Canvas *c) {
+    if (!c || c->width <= 0 || c->height <= 0) return false;
+    settleRepaint();
     syncBeforeCpuMutation(c);
     const double rbStart = g_readbackObserver ? readbackNowMs() : 0;
+    bool readBack = false;
     if (g_backend && g_backend->syncToCpu(c)) {
+        readBack = true;
         g_stats.fullReadbacks++;
         g_stats.readbackPixels += (uint64_t)c->width * c->height;
         if (g_readbackObserver) g_readbackObserver(c->width, c->height, readbackNowMs() - rbStart, true);
     }
+    const size_t count = (size_t)c->width * (size_t)c->height;
     // The GPU readback can fail (texture freed by the canvas lifecycle) and
-    // freeCanvas() releases the vector; every CPU draw path then indexes
-    // pixels[y*width+x] unchecked. Guarantee a valid backing store.
-    if (c->width > 0 && c->height > 0 &&
-        c->pixels.size() < (size_t)c->width * c->height) {
-        c->pixels.assign((size_t)c->width * c->height, RGBA{0, 0, 0, 0});
+    // freeCanvas() or lazy creation releases the vector; guarantee a valid
+    // backing store or return false on OOM so callers never dereference empty pixels.
+    if (c->pixels.size() < count) {
+        if (!tryAllocPixels(c, count, true)) return false;
         c->dirty = true;
+        forgetRepaint(c);
     }
+    if (readBack) noteReadBack(c);
+    return true;
 }
 
+// Also called by the render thread, while the main thread draws the next frame:
+// it must not touch anything of canvas2d's own.
 uint32_t nativeTexture(dom::Canvas *c) {
     return g_backend ? g_backend->nativeTexture(c) : 0;
 }
@@ -376,7 +736,29 @@ float nativeTextureScale(dom::Canvas *c) {
     return g_backend ? g_backend->textureScale(c) : 1.f;
 }
 
+static bool g_lazyBlankAll = false;
+void setLazyBlankAll(bool on) { g_lazyBlankAll = on; }
+bool lazyBlankAll() { return g_lazyBlankAll; }
+
+static inline bool isLazyBlank(const dom::Canvas *c) {
+    return c && loadBlank(c) && c->pixels.empty() && !c->gpuTargetDirty;
+}
+
+static inline bool transparentSrcIsNoop(dom::Gco gco) {
+    switch (gco) {
+    case dom::Gco::SOURCE_OVER: case dom::Gco::LIGHTER: case dom::Gco::MULTIPLY:
+    case dom::Gco::SCREEN: case dom::Gco::DIFFERENCE: case dom::Gco::DARKEN:
+    case dom::Gco::SOURCE_ATOP: case dom::Gco::SUBTRACT:
+    case dom::Gco::DESTINATION_OUT: case dom::Gco::DESTINATION_OVER:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static inline void cpuModified(dom::Canvas *c) {
+    storeBlank(c, false);
+    c->coverage.reset();
     c->dirty = true;
     if (g_backend) g_backend->cpuModified(c);
 }
@@ -385,23 +767,34 @@ void init() {}
 void shutdown() {}
 
 void createCanvas(dom::Canvas *c, int width, int height) {
-    if (c->width == width && c->height == height && !c->pixels.empty()) return;
-    syncBeforeCpuMutation(c);
-    c->width = std::max(1, width);
-    c->height = std::max(1, height);
-    const size_t count = (size_t)c->width * c->height;
-    // A resize discards the old contents. Release an undersized buffer before
-    // growing so allocation does not require both complete canvases at once.
-    if (count > c->pixels.capacity()) {
-        std::vector<RGBA>().swap(c->pixels);
+    width = std::max(1, width);
+    height = std::max(1, height);
+    if (c->width == width && c->height == height) {
+        if (isLazyBlank(c)) return;
+        if (!loadBlank(c) && !c->pixels.empty()) return;
     }
-    // Big blank canvases get no CPU buffer: most are only ever drawn on the
-    // GPU, and each full-size block (4+ MB for a map-sized canvas) fragments
-    // the heap. syncToCpu() creates the zeroed buffer if a CPU path needs it.
-    if (g_backend && count * sizeof(RGBA) >= (256u << 10) && g_backend->lazyBlankCanvases())
+    forgetRepaint(c);
+    syncBeforeCpuMutation(c);
+    c->coverage.reset();
+    c->width = width;
+    c->height = height;
+    const size_t count = (size_t)c->width * c->height;
+    // Defer CPU pixel allocation on blank canvases so hidden/offscreen windows
+    // and intermediate width/height resizes avoid malloc + memset until first
+    // real draw. syncToCpu() allocates the zeroed buffer on demand.
+    const bool lazy = g_lazyBlankAll ||
+        (g_backend && count * sizeof(RGBA) >= (256u << 10) && g_backend->lazyBlankCanvases());
+    if (lazy) {
         std::vector<RGBA>().swap(c->pixels);
-    else
-        c->pixels.assign(count, RGBA{0, 0, 0, 0});
+        storeBlank(c, true);
+    } else {
+        // A resize discards the old contents. Release an undersized buffer before
+        // growing so allocation does not require both complete canvases at once.
+        if (count > c->pixels.capacity()) {
+            std::vector<RGBA>().swap(c->pixels);
+        }
+        storeBlank(c, !tryAllocPixels(c, count, true));
+    }
     c->dirty = true;
     if (g_backend) g_backend->canvasCreated(c);
 }
@@ -421,14 +814,20 @@ void resizeCanvas(dom::Canvas *c, int width, int height) {
 }
 
 void freeCanvas(dom::Canvas *c) {
+    forgetRepaint(c);
     syncBeforeCpuMutation(c);
     apng::forget(c);
     if (g_backend) g_backend->canvasFreed(c);
+    forgetRedrawn(c);
     c->pixels.clear();
     c->pixels.shrink_to_fit();
 }
 
-void setDirty(dom::Canvas *c) { cpuModified(c); }
+void setDirty(dom::Canvas *c) {
+    settleRepaint();
+    forgetRepaint(c);
+    cpuModified(c);
+}
 bool isDirty(const dom::Canvas *c) { return c->dirty; }
 
 namespace {
@@ -457,8 +856,67 @@ bool fillPath(dom::Canvas *c, bool evenOdd);
 bool strokePath(dom::Canvas *c);
 }
 
+// The one colour of a small repeating pattern, when it has only one. Pixi
+// fills this way without meaning a pattern: its canvas Graphics fill with a
+// 16x16 tinted white square (the black backdrop of every MZ map), and a map
+// without a parallax tiles an empty 1x1 bitmap over the whole screen.
+static bool plainPattern(const CanvasStyle &s, RGBA &colour) {
+    const dom::Canvas *p = s.patternCanvas;
+    if (!s.hasPatternFill || !p || !s.patternRepeatX || !s.patternRepeatY ||
+        p->isTiledGpu || p->gpuTargetDirty) return false;
+    const size_t n = (size_t)p->width * p->height;
+    if (n == 0 || n > 1024) return false;
+    if (isLazyBlank(p)) {
+        colour = RGBA{0, 0, 0, 0};
+        return true;
+    }
+    if (p->pixels.size() < n) return false;
+    colour = p->pixels[0];
+    return std::all_of(p->pixels.begin(), p->pixels.begin() + n, [&](const RGBA &q) {
+        return std::memcmp(&q, &colour, sizeof q) == 0;
+    });
+}
+
+#include "canvas2d_radial.inc"
+#include "canvas2d_repaint.inc"
+
+static void settleRepaint() {
+    if (!repaint::g_unsettled.load(std::memory_order_relaxed)) return;
+#ifdef CANVAS2D_QUEUED_DRAWS
+    if (vita_render_thread::isRenderThread()) return;   // the repaint is the main thread's
+#endif
+    repaint::settle();
+}
+void finishRepaints() { settleRepaint(); }
+static void forgetRepaint(dom::Canvas *c) { repaint::forget(c); }
+
 void fillRect(dom::Canvas *c, int x, int y, int w, int h) {
-    if (effects::active(c->state) && effects::fillRect(c, x, y, w, h)) return;
+    RGBA plain;
+    // A see-through colour changes no pixel: do not give a blank canvas its
+    // memory for it (previews and frames filled with "transparent").
+    if (c->state.gco == dom::Gco::SOURCE_OVER && c->state.fillA == 0 &&
+        !c->state.hasPatternFill && !c->state.hasGradientFill) return;
+    if (c->state.gco == dom::Gco::SOURCE_OVER && plainPattern(c->state, plain)) {
+        CanvasStyle &s = c->state;
+        // Nothing to add: no full-screen draw that changes no pixel.
+        if (plain.r == 0 && plain.g == 0 && plain.b == 0 && plain.a == 0) return;
+        // An opaque colour is a plain fill, which the GPU can do as a clear.
+        if (plain.a == 255 && s.globalAlpha >= 1.f) {
+            const RGBA fill = {s.fillR, s.fillG, s.fillB, s.fillA};
+            const bool gradient = s.hasGradientFill;
+            s.hasPatternFill = s.hasGradientFill = false;
+            s.fillR = plain.r; s.fillG = plain.g; s.fillB = plain.b; s.fillA = 255;
+            fillRect(c, x, y, w, h);
+            s.hasPatternFill = true; s.hasGradientFill = gradient;
+            s.fillR = fill.r; s.fillG = fill.g; s.fillB = fill.b; s.fillA = fill.a;
+            return;
+        }
+    }
+    if (effects::active(c->state)) {
+        settleRepaint();
+        if (effects::fillRect(c, x, y, w, h)) return;
+    }
+    if (repaint::skip(c, x, y, w, h)) return;
     ScopeUs timer(g_stats.fillRectUs);
     g_stats.fillRectCalls++;
     const CanvasStyle &s = c->state;
@@ -466,17 +924,22 @@ void fillRect(dom::Canvas *c, int x, int y, int w, int h) {
     c->version++;
     if (g_backend && g_backend->fillRect(c, x, y, w, h)) {
         g_stats.gpuFillRect++;
+        storeBlank(c, false);
         c->dirty = true;
         return;
     }
-    syncToCpu(c);
-    if (s.hasPatternFill && s.patternCanvas)
-        syncToCpu(s.patternCanvas);
+    if (!syncToCpu(c)) return;
+    repaint::note(c, x, y, w, h);
+    if (s.hasPatternFill && s.patternCanvas && !syncToCpu(s.patternCanvas)) return;
 
     // Radial-gradient fills (TerraxLighting lightmask): precompute a radial
     // color profile indexed by squared distance once per fill, and cache the
     // whole result while the parameters stay identical (the plugin redraws
     // the same mask every frame). Any other draw to this canvas invalidates.
+    if (radialFill(c, x, y, w, h)) {
+        cpuModified(c);
+        return;
+    }
     if (s.hasGradientFill && s.isRadial && !s.hasTransform) {
         int x0 = std::max(0, x), y0 = std::max(0, y);
         int x1 = std::min(c->width, x + w), y1 = std::min(c->height, y + h);
@@ -485,7 +948,7 @@ void fillRect(dom::Canvas *c, int x, int y, int w, int h) {
                 if (!insideClip(c, i, j)) continue;
                 RGBA col = fillColorAt(c, i, j);
                 col.a = uint8_t(col.a * s.globalAlpha);
-                blendPixel(px(c, i, j), col, s.gco);
+                blendPixel(px(c, i, j), col, cpuGco(c));
             }
         }
         cpuModified(c);
@@ -660,17 +1123,9 @@ void fillRect(dom::Canvas *c, int x, int y, int w, int h) {
                     const uint32_t ar = (s.fillR * sa + 128u + ((s.fillR * sa + 128u) >> 8)) >> 8;
                     const uint32_t ag = (s.fillG * sa + 128u + ((s.fillG * sa + 128u) >> 8)) >> 8;
                     const uint32_t ab = (s.fillB * sa + 128u + ((s.fillB * sa + 128u) >> 8)) >> 8;
-                    for (int j = y0; j < y1; j++) {
-                        RGBA *row = &px(c, 0, j);
-                        for (int i = x0; i < x1; i++) {
-                            RGBA &d = row[i];
-                            uint32_t r = d.r + ar, g = d.g + ag, b = d.b + ab, a = d.a + sa;
-                            d.r = (uint8_t)(r > 255u ? 255u : r);
-                            d.g = (uint8_t)(g > 255u ? 255u : g);
-                            d.b = (uint8_t)(b > 255u ? 255u : b);
-                            d.a = (uint8_t)(a > 255u ? 255u : a);
-                        }
-                    }
+                    const RGBA add{(uint8_t)ar, (uint8_t)ag, (uint8_t)ab, (uint8_t)sa};
+                    for (int j = y0; j < y1; j++)
+                        addSaturated(&px(c, x0, j), add, x1 - x0);
                 } else if (s.gco == dom::Gco::DIFFERENCE && sa == 255u &&
                            s.fillR == 255u && s.fillG == 255u && s.fillB == 255u) {
                     // Common MV tone-negative inversion: difference with opaque white.
@@ -688,7 +1143,7 @@ void fillRect(dom::Canvas *c, int x, int y, int w, int h) {
                     for (int j = y0; j < y1; j++) {
                         for (int i = x0; i < x1; i++) {
                             RGBA col{s.fillR, s.fillG, s.fillB, (uint8_t)sa};
-                            blendPixel(px(c, i, j), col, s.gco);
+                            blendPixel(px(c, i, j), col, cpuGco(c));
                         }
                     }
                 }
@@ -703,7 +1158,7 @@ void fillRect(dom::Canvas *c, int x, int y, int w, int h) {
                     if (!insideClip(c, i, j)) continue;
                     RGBA col = fillColorAt(c, i, j);
                     col.a = uint8_t(col.a * s.globalAlpha);
-                    blendPixel(px(c, i, j), col, s.gco);
+                    blendPixel(px(c, i, j), col, cpuGco(c));
                 }
             }
             cpuModified(c);
@@ -748,16 +1203,18 @@ void fillRect(dom::Canvas *c, int x, int y, int w, int h) {
             // gradient evaluated in user space (source coords)
             RGBA col = fillColorAt(c, (int)sx, (int)sy);
             col.a = uint8_t(col.a * s.globalAlpha);
-            blendPixel(px(c, dx, dy), col, s.gco);
+            blendPixel(px(c, dx, dy), col, cpuGco(c));
         }
     }
     cpuModified(c);
 }
 
 void clearRect(dom::Canvas *c, int x, int y, int w, int h) {
+    settleRepaint();
     ScopeUs timer(g_stats.clearRectUs);
     g_stats.clearRectCalls++;
     if (w == 0 || h == 0) return;
+    if (isLazyBlank(c)) return;
 
     const CanvasStyle &s = c->state;
     c->version++;
@@ -778,13 +1235,22 @@ void clearRect(dom::Canvas *c, int x, int y, int w, int h) {
         ux0 <= 0.0f && uy0 <= 0.0f &&
         ux1 >= (float)c->width && uy1 >= (float)c->height) {
         if (c->width > 0 && c->height > 0) {
-            c->pixels.assign((size_t)c->width * (size_t)c->height, RGBA{0, 0, 0, 0});
+            // Queued draws may still read these pixels: a plugin that draws
+            // each text into one scratch bitmap, copies it to a window and
+            // clears it (MechPen_SharpText) lost the text.
+            syncBeforeCpuMutation(c);
+            if (!tryAllocPixels(c, (size_t)c->width * (size_t)c->height, true)) {
+                storeBlank(c, true);
+                c->coverage.reset();
+                c->dirty = true;
+                return;
+            }
         }
         cpuModified(c);
         return;
     }
 
-    syncToCpu(c);
+    if (!syncToCpu(c)) return;
 
     if (!s.hasTransform) {
         int x0 = std::max(0, (int)std::floor(ux0));
@@ -858,23 +1324,226 @@ void clearRect(dom::Canvas *c, int x, int y, int w, int h) {
     cpuModified(c);
 }
 
+static bool g_fastTone = true;
+void setFastTone(bool on) { g_fastTone = on; }
+
+// n premultiplied pixels drawn over n others.
+static void overRow(RGBA *drow, const RGBA *srow, int count) {
+    auto mul255 = [](uint32_t a, uint32_t b) -> uint32_t {
+        const uint32_t t = a * b + 128u;
+        return (t + (t >> 8)) >> 8;
+    };
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    auto mul255_u8x8 = [](uint8x8_t a, uint8x8_t b) -> uint8x8_t {
+        const uint16x8_t t = vaddq_u16(vmull_u8(a, b), vdupq_n_u16(128));
+        return vshrn_n_u16(vaddq_u16(t, vshrq_n_u16(t, 8)), 8);
+    };
+    const uint8x8_t v255 = vdup_n_u8(255);
+    for (; i + 8 <= count; i += 8) {
+        const uint8x8x4_t sp = vld4_u8(reinterpret_cast<const uint8_t *>(srow + i));
+        const uint8x8x4_t dp = vld4_u8(reinterpret_cast<const uint8_t *>(drow + i));
+        const uint8x8_t invSa = vsub_u8(v255, sp.val[3]);
+        uint8x8x4_t out;
+        for (int k = 0; k < 4; ++k) out.val[k] = vqadd_u8(sp.val[k], mul255_u8x8(dp.val[k], invSa));
+        vst4_u8(reinterpret_cast<uint8_t *>(drow + i), out);
+    }
+#endif
+    for (; i < count; ++i) {
+        const RGBA sp = srow[i];
+        if (sp.a == 0u) continue;
+        if (sp.a == 255u) { drow[i] = sp; continue; }
+        RGBA &d = drow[i];
+        if (d.a == 0u) { d = sp; continue; }
+        const uint32_t invSa = 255u - sp.a;
+        d.r = (uint8_t)std::min(255u, sp.r + mul255(d.r, invSa));
+        d.g = (uint8_t)std::min(255u, sp.g + mul255(d.g, invSa));
+        d.b = (uint8_t)std::min(255u, sp.b + mul255(d.b, invSa));
+        d.a = (uint8_t)std::min(255u, sp.a + mul255(d.a, invSa));
+    }
+}
+
+// Bilinear scaling of premultiplied pixels, clamped at the source's edges.
+static void scaleSmooth(const RGBA *in, int stride, int sw, int sh, RGBA *out, int dw, int dh) {
+    auto place = [](int i, int from, int to, int &lo, int &hi, uint32_t &f) {
+        const float at = std::max(0.f, (i + 0.5f) * from / to - 0.5f);
+        lo = std::min((int)at, from - 1);
+        hi = std::min(lo + 1, from - 1);
+        f = (uint32_t)((at - (int)at) * 256.f);
+    };
+    for (int y = 0; y < dh; ++y) {
+        int y0, y1; uint32_t fy;
+        place(y, sh, dh, y0, y1, fy);
+        const RGBA *a = in + (size_t)y0 * stride, *b = in + (size_t)y1 * stride;
+        for (int x = 0; x < dw; ++x, ++out) {
+            int x0, x1; uint32_t fx;
+            place(x, sw, dw, x0, x1, fx);
+            auto mix = [&](uint32_t p, uint32_t q, uint32_t r, uint32_t s) {
+                const uint32_t top = p * (256u - fx) + q * fx, bottom = r * (256u - fx) + s * fx;
+                return (uint8_t)((top * (256u - fy) + bottom * fy + 32768u) >> 16);
+            };
+            out->r = mix(a[x0].r, a[x1].r, b[x0].r, b[x1].r);
+            out->g = mix(a[x0].g, a[x1].g, b[x0].g, b[x1].g);
+            out->b = mix(a[x0].b, a[x1].b, b[x0].b, b[x1].b);
+            out->a = mix(a[x0].a, a[x1].a, b[x0].a, b[x1].a);
+        }
+    }
+}
+
+static bool g_fastPixels = true;
+void setFastPixels(bool on) { g_fastPixels = on; }
+static bool g_plainPaths = true;
+void setPlainPaths(bool on) { g_plainPaths = on; }
+static bool g_repeatPixels = true;
+void setRepeatPixels(bool on) { g_repeatPixels = on; }
+void setWebglMultiply(bool on) { g_webglMultiply = on; }
+
+// Lighting plugins draw a light and its shadow into textures of a few hundred
+// pixels a side for every step. On the CPU that was 160,000 pixels four times
+// over and an upload, each frame (#130). Such a texture goes to the GPU after 8
+// frames in a row, and back for good when the CPU keeps needing its pixels.
+static bool g_redrawnTextures = true;
+void setRedrawnTextures(bool on) { g_redrawnTextures = on; }
+static constexpr int kRedrawnFrames = 8, kRedrawnReadBacks = 3;
+static std::vector<dom::Canvas *> g_redrawn;   // at most kRedrawnMost: each is a render target
+static constexpr size_t kRedrawnMost = 8;
+static void forgetRedrawn(dom::Canvas *c) {
+    if (!c->redrawn) return;
+    c->redrawn = false;
+    g_redrawn.erase(std::remove(g_redrawn.begin(), g_redrawn.end(), c), g_redrawn.end());
+}
+static void noteReadBack(dom::Canvas *c) {
+    if (!c->redrawn) return;
+    if (c->drawnIntoFrame - c->readBackFrame > 300) c->readBacks = 0;   // a snapshot now and then is no reason
+    c->readBackFrame = c->drawnIntoFrame;
+    if (++c->readBacks >= kRedrawnReadBacks) forgetRedrawn(c);
+}
+void drawnInto(dom::Canvas *c, int frame) {
+    c->webglMultiply = g_webglMultiply;
+    if (!g_redrawnTextures || c->preferCpu || frame == c->drawnIntoFrame) return;
+    // A scene may draw every second or third frame only.
+    c->redrawnFrames = !c->redrawn && frame - c->drawnIntoFrame <= 4 ? c->redrawnFrames + 1 : 1;
+    c->drawnIntoFrame = frame;
+    if (c->redrawn || c->readBacks >= kRedrawnReadBacks) return;
+    if (c->redrawnFrames < kRedrawnFrames) return;
+    c->redrawnFrames = 0;
+    if ((int64_t)c->width * c->height >= dom::kGpuPixels || !dom::redrawnSize(c) ||
+        g_redrawn.size() >= kRedrawnMost) return;
+    settleRepaint();
+    c->redrawn = true;
+    g_redrawn.push_back(c);
+}
+
+// Blends where a source pixel without alpha changes nothing.
+static inline bool clearKeeps(dom::Gco g) {
+    return g == dom::Gco::LIGHTER || g == dom::Gco::MULTIPLY || g == dom::Gco::SCREEN ||
+           g == dom::Gco::DIFFERENCE || g == dom::Gco::DARKEN || g == dom::Gco::SUBTRACT ||
+           g == dom::Gco::MULTIPLY_WEBGL;
+}
+
+// blendPixel for the common pixels of light and shadow maps, in whole numbers.
+static inline void blendMapPixel(RGBA &d, RGBA col, dom::Gco g) {
+    if (col.a == 255) {
+        if (g == dom::Gco::LIGHTER) {
+            d.r = (uint8_t)std::min(255u, (unsigned)d.r + col.r);
+            d.g = (uint8_t)std::min(255u, (unsigned)d.g + col.g);
+            d.b = (uint8_t)std::min(255u, (unsigned)d.b + col.b);
+            d.a = 255;
+            return;
+        }
+        if ((g == dom::Gco::MULTIPLY && d.a == 255) || g == dom::Gco::MULTIPLY_WEBGL) {
+            auto times = [](unsigned a, unsigned b) { const unsigned p = a * b; return (uint8_t)((p + 1 + (p >> 8)) >> 8); };
+            d.r = times(d.r, col.r); d.g = times(d.g, col.g); d.b = times(d.b, col.b);
+            d.a = 255;
+            return;
+        }
+    }
+    blendPixel(d, col, g);
+}
+
+// The start of a multiply row whose pixels are all opaque on both sides, as
+// blendMapPixel does them; returns how many it did. webgl: only the source has
+// to be opaque.
+static int multiplyOpaque(RGBA *d, const RGBA *s, int n, bool webgl) {
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint16x8_t one = vdupq_n_u16(1);
+    for (; i + 8 <= n; i += 8) {
+        uint8x8x4_t a = vld4_u8(reinterpret_cast<const uint8_t *>(d + i));
+        const uint8x8x4_t b = vld4_u8(reinterpret_cast<const uint8_t *>(s + i));
+        if (webgl) a.val[3] = vdup_n_u8(255);
+        if (vget_lane_u64(vreinterpret_u64_u8(vand_u8(a.val[3], b.val[3])), 0) != ~0ull) break;
+        for (int k = 0; k < 3; ++k) {
+            const uint16x8_t p = vmull_u8(a.val[k], b.val[k]);
+            a.val[k] = vshrn_n_u16(vaddq_u16(vsraq_n_u16(p, p, 8), one), 8);
+        }
+        vst4_u8(reinterpret_cast<uint8_t *>(d + i), a);
+    }
+#else
+    auto times = [](unsigned a, unsigned b) { const unsigned p = a * b; return (uint8_t)((p + 1 + (p >> 8)) >> 8); };
+    for (; i < n && ((webgl ? 255 : d[i].a) & s[i].a) == 255; ++i) {
+        d[i].a = 255;
+        d[i].r = times(d[i].r, s[i].r); d[i].g = times(d[i].g, s[i].g); d[i].b = times(d[i].b, s[i].b);
+    }
+#endif
+    return i;
+}
+
+static bool g_clipSources = true;
+void setClipSources(bool on) { g_clipSources = on; }
+
+static bool insideSource(const DrawItem &it) {
+    return it.sx >= 0 && it.sy >= 0 && (int64_t)it.sx + it.sw <= it.src->width && (int64_t)it.sy + it.sh <= it.src->height;
+}
+
+// Cuts an item to the part its source has, as a browser does. False: it has
+// none and nothing is drawn. Tiles of a sheet a game leaves empty are such
+// draws, a thousand a frame; none of them could go through the draw queue
+// (#124, #125). A cut that would leave part of a canvas pixel is not made.
+static bool clipSource(DrawItem &it) {
+    if (it.sw <= 0 || it.sh <= 0 || it.dw <= 0 || it.dh <= 0 || insideSource(it)) return true;
+    const int64_t right = (int64_t)it.sx + it.sw, bottom = (int64_t)it.sy + it.sh;
+    if (it.sx >= it.src->width || it.sy >= it.src->height || right <= 0 || bottom <= 0) return false;
+    const int64_t l = std::max(0, -it.sx), t = std::max(0, -it.sy);
+    const int64_t r = std::max<int64_t>(0, right - it.src->width), b = std::max<int64_t>(0, bottom - it.src->height);
+    if (l * it.dw % it.sw || r * it.dw % it.sw || t * it.dh % it.sh || b * it.dh % it.sh) return true;
+    const int dl = (int)(l * it.dw / it.sw), dr = (int)(r * it.dw / it.sw);
+    const int dt = (int)(t * it.dh / it.sh), db = (int)(b * it.dh / it.sh);
+    it.sx += (int)l; it.sy += (int)t; it.sw -= (int)(l + r); it.sh -= (int)(t + b);
+    it.dx += dl; it.dy += dt; it.dw -= dl + dr; it.dh -= dt + db;
+    return true;
+}
+
 void drawImage(dom::Canvas *dst, const dom::Canvas *src,
                int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh) {
+    settleRepaint();
     ScopeUs timer(g_stats.drawImageUs);
     g_stats.drawImageCalls++;
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    if (isLazyBlank(src) && transparentSrcIsNoop(dst->state.gco) &&
+        !effects::active(dst->state)) return;
     if (effects::active(dst->state) &&
         effects::drawImage(dst, src, sx, sy, sw, sh, dx, dy, dw, dh)) return;
     const CanvasStyle &s = dst->state;
+    if (g_clipSources && src) {
+        DrawItem it;
+        it.src = src;
+        it.sx = sx; it.sy = sy; it.sw = sw; it.sh = sh;
+        it.dx = dx; it.dy = dy; it.dw = dw; it.dh = dh;
+        if (!clipSource(it)) return;
+        sx = it.sx; sy = it.sy; sw = it.sw; sh = it.sh;
+        dx = it.dx; dy = it.dy; dw = it.dw; dh = it.dh;
+    }
 
     dst->version++;
     if (g_backend && g_backend->drawImage(dst, src, sx, sy, sw, sh,
                                           dx, dy, dw, dh)) {
         g_stats.gpuDrawImage++;
+        storeBlank(dst, false);
         dst->dirty = true;
         return;
     }
-    syncToCpu(dst);
+    if (!syncToCpu(dst)) return;
     // A big source without CPU pixels (a tiled image) is read row band by
     // row band instead of being brought back whole: that needs one block of
     // its full size, which a fragmented heap may not have.
@@ -890,8 +1559,57 @@ void drawImage(dom::Canvas *dst, const dom::Canvas *src,
         }
     }
     if (!srcRows) {
-        syncToCpu(const_cast<dom::Canvas *>(src));
+        if (!syncToCpu(const_cast<dom::Canvas *>(src))) return;
         srcRows = src->pixels.data();
+    }
+
+    // Browsers smooth an enlarged image. Nearest-pixel steps showed as hard
+    // edges in small light maps that a plugin scales up (issue 118). Large ones
+    // are left to the GPU unless the context asks for them.
+    // The image is brought to its size on the canvas first; the transform then
+    // places it pixel for pixel.
+    // Only the part that shows: a map zoomed five times is 16 million pixels
+    // for one screen of them. Two source pixels stay around it for the blend.
+    if (s.hasTransform && s.m01 == 0.f && s.m10 == 0.f && s.m00 > 1.f && s.m11 > 1.f &&
+        dw == sw && dh == sh && src != dst &&
+        (double)dw * s.m00 * dh * s.m11 > 2.0 * dst->width * dst->height) {
+        auto cut = [](float scale, float move, int size, int &from, int &to, int &len) {
+            const int lo = std::max(0, (int)std::floor(-move / scale) - to - 2);
+            const int hi = std::min(len, (int)std::ceil((size - move) / scale) - to + 2);
+            if (hi <= lo) return false;
+            from += lo; to += lo; len = hi - lo;
+            return true;
+        };
+        if (!cut(s.m00, s.m02, dst->width, sx, dx, sw) ||
+            !cut(s.m11, s.m12, dst->height, sy, dy, sh)) {
+            cpuModified(dst);
+            return;
+        }
+        dw = sw; dh = sh;
+    }
+    int fw = dw, fh = dh;
+    if (s.hasTransform) {
+        fw = (int)std::lround(std::min(4096.f, dw * std::hypot(s.m00, s.m01)));
+        fh = (int)std::lround(std::min(4096.f, dh * std::hypot(s.m10, s.m11)));
+    }
+#ifdef __vita__
+    constexpr int64_t kSmoothMost = 65536;
+#else
+    constexpr int64_t kSmoothMost = 4 << 20;
+#endif
+    if (smoothScaling(s, src, sx, sy, sw, sh, dw, dh) && fw > 0 && fh > 0 &&
+        (s.imageSmoothingQuality == "high" || (int64_t)fw * fh <= kSmoothMost) &&
+        sx >= 0 && sx + sw <= src->width && sy >= rowLo && sy + sh <= rowHi) {
+        static dom::Canvas scaled;
+        std::vector<RGBA> out((size_t)fw * fh);
+        scaleSmooth(srcRows + (size_t)(sy - rowLo) * src->width + sx, src->width, sw, sh,
+                    out.data(), fw, fh);
+        scaled.pixels.swap(out);
+        scaled.width = fw; scaled.height = fh;
+        src = &scaled;
+        srcRows = scaled.pixels.data();
+        sx = sy = rowLo = 0;
+        sw = fw; sh = rowHi = fh;
     }
 
     // Fast path for unscaled 1:1 COPY (e.g. MV Sprite._executeTint): direct row memcpy.
@@ -987,37 +1705,6 @@ void drawImage(dom::Canvas *dst, const dom::Canvas *src,
             const uint16x8_t t = vaddq_u16(vmull_u8(a, b), vdupq_n_u16(128));
             return vshrn_n_u16(vaddq_u16(t, vshrq_n_u16(t, 8)), 8);
         };
-        auto blendPremulRowNeon = [&](RGBA *drow, const RGBA *srow, int count) {
-            int i = 0;
-            const uint8x8_t v255 = vdup_n_u8(255);
-            for (; i + 8 <= count; i += 8) {
-                const uint8x8x4_t sp = vld4_u8(reinterpret_cast<const uint8_t *>(srow + i));
-                const uint8x8x4_t dp = vld4_u8(reinterpret_cast<const uint8_t *>(drow + i));
-                const uint8x8_t invSa = vsub_u8(v255, sp.val[3]);
-                uint8x8x4_t out;
-                out.val[0] = vqadd_u8(sp.val[0], mul255_u8x8(dp.val[0], invSa));
-                out.val[1] = vqadd_u8(sp.val[1], mul255_u8x8(dp.val[1], invSa));
-                out.val[2] = vqadd_u8(sp.val[2], mul255_u8x8(dp.val[2], invSa));
-                out.val[3] = vqadd_u8(sp.val[3], mul255_u8x8(dp.val[3], invSa));
-                vst4_u8(reinterpret_cast<uint8_t *>(drow + i), out);
-            }
-            for (; i < count; ++i) {
-                const RGBA sp = srow[i];
-                if (sp.a == 0u) continue;
-                if (sp.a == 255u) { drow[i] = sp; continue; }
-                RGBA &d = drow[i];
-                if (d.a == 0u) { d = sp; continue; }
-                const uint32_t invSa = 255u - sp.a;
-                const uint32_t r = sp.r + mul255(d.r, invSa);
-                const uint32_t g = sp.g + mul255(d.g, invSa);
-                const uint32_t b = sp.b + mul255(d.b, invSa);
-                const uint32_t a = sp.a + mul255(d.a, invSa);
-                d.r = (uint8_t)(r > 255u ? 255u : r);
-                d.g = (uint8_t)(g > 255u ? 255u : g);
-                d.b = (uint8_t)(b > 255u ? 255u : b);
-                d.a = (uint8_t)(a > 255u ? 255u : a);
-            }
-        };
         auto blendPremulRowAlphaNeon = [&](RGBA *drow, const RGBA *srow, int count, uint8_t alpha8) {
             int i = 0;
             const uint8x8_t v255 = vdup_n_u8(255);
@@ -1076,7 +1763,7 @@ void drawImage(dom::Canvas *dst, const dom::Canvas *src,
                     const RGBA *srow = srcRows + (size_t)(srcY - rowLo) * src->width + srcX0;
                     RGBA *drow = &px(dst, minX, yy);
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-                    blendPremulRowNeon(drow, srow, count);
+                    overRow(drow, srow, count);
 #else
                     for (int i = 0; i < count; ++i) {
                         const RGBA sp = srow[i];
@@ -1181,7 +1868,7 @@ void drawImage(dom::Canvas *dst, const dom::Canvas *src,
                 lastSrcY = srcY;
             }
             if (ua == 255u) {
-                blendPremulRowNeon(drow + minX + validLo, scaledRow.data(), activeW);
+                overRow(drow + minX + validLo, scaledRow.data(), activeW);
             } else {
                 blendPremulRowAlphaNeon(drow + minX + validLo, scaledRow.data(), activeW, (uint8_t)ua);
             }
@@ -1338,6 +2025,58 @@ void drawImage(dom::Canvas *dst, const dom::Canvas *src,
         cpuModified(dst);
         return;
     }
+    if (g_fastPixels && m01 == 0.f && m10 == 0.f && minX < maxX) {
+        // Upright: a row's source pixels are the same places on every row.
+        static std::vector<int> cols;
+        cols.assign((size_t)(maxX - minX), -1);
+        for (int xx = minX; xx < maxX; ++xx) {
+            const float pxLocal = i00 * ((xx + 0.5f) - m02) - x0;
+            if (pxLocal < 0 || pxLocal >= dw) continue;
+            const int srcX = sx + (int)(pxLocal * sw / dw);
+            if (srcX >= 0 && srcX < src->width) cols[(size_t)(xx - minX)] = srcX;
+        }
+        const dom::Gco gco = cpuGco(dst);
+        const bool skipClear = clearKeeps(gco);
+        bool multiplyRow = g_repeatPixels && s.gco == dom::Gco::MULTIPLY && alpha == 1.f && !s.clipping && cols[0] >= 0;
+        for (int k = 1; k < maxX - minX && multiplyRow; ++k) multiplyRow = cols[(size_t)k] == cols[0] + k;
+        for (int yy = minY; yy < maxY; ++yy) {
+            const float pyLocal = i11 * ((yy + 0.5f) - m12) - y0;
+            if (pyLocal < 0 || pyLocal >= dh) continue;
+            const int srcY = sy + (int)(pyLocal * sh / dh);
+            if (srcY < rowLo || srcY >= rowHi) continue;
+            const RGBA *row = sourcePixels + (size_t)(srcY - rowLo) * src->width;
+            RGBA *out = &px(dst, 0, yy);
+            int xx = minX;
+            if (multiplyRow) xx += multiplyOpaque(out + minX, row + cols[0], maxX - minX, gco == dom::Gco::MULTIPLY_WEBGL);
+            // The same two pixels blend to the same result: worked out once for
+            // the pixels that need the slow blend in floats.
+            uint32_t lastSrc = 0, lastDst = 0;
+            RGBA lastOut{};
+            bool have = false;
+            for (; xx < maxX; ++xx) {
+                const int srcX = cols[(size_t)(xx - minX)];
+                if (srcX < 0 || (s.clipping && !insideClip(dst, xx, yy))) continue;
+                const RGBA sp = row[srcX];
+                if (sp.a == 0 && skipClear) continue;
+                if (g_repeatPixels && (sp.a != 255 || (out[xx].a != 255 && s.gco != dom::Gco::LIGHTER))) {
+                    uint32_t from, on;
+                    std::memcpy(&from, &sp, 4);
+                    std::memcpy(&on, &out[xx], 4);
+                    if (have && from == lastSrc && on == lastDst) { out[xx] = lastOut; continue; }
+                    RGBA col = straightPixel(sp);
+                    col.a = uint8_t(col.a * alpha);
+                    blendMapPixel(out[xx], col, gco);
+                    lastSrc = from; lastDst = on; lastOut = out[xx]; have = true;
+                    continue;
+                }
+                RGBA col = straightPixel(sp);
+                col.a = uint8_t(col.a * alpha);
+                blendMapPixel(out[xx], col, gco);
+            }
+        }
+        cpuModified(dst);
+        return;
+    }
     for (int yy = minY; yy < maxY; ++yy) {
         for (int xx = minX; xx < maxX; ++xx) {
             if (!insideClip(dst, xx, yy)) continue;
@@ -1354,7 +2093,7 @@ void drawImage(dom::Canvas *dst, const dom::Canvas *src,
                 continue;
             RGBA col = straightPixel(sourcePixels[(size_t)(srcY - rowLo) * src->width + srcX]);
             col.a = uint8_t(col.a * alpha);
-            blendPixel(px(dst, xx, yy), col, s.gco);
+            blendPixel(px(dst, xx, yy), col, cpuGco(dst));
         }
     }
     cpuModified(dst);
@@ -1362,9 +2101,47 @@ void drawImage(dom::Canvas *dst, const dom::Canvas *src,
 
 static bool g_batchRuns = true;
 void setBatchRuns(bool on) { g_batchRuns = on; }
+static bool g_trimDraws = true;
+void setFewGlyphs(bool on) { g_fewGlyphs = on; }
+void setTrimDraws(bool on) { g_trimDraws = on; }
 void noteBatchGlDraw() { g_stats.batchGlDraws++; }
 
-void drawImageBatch(dom::Canvas *dst, const DrawItem *items, size_t n) {
+// The part of a picture an item shows, its colours multiplied by the tint.
+static const dom::Canvas *tintedPart(const DrawItem &it) {
+    static dom::Canvas part;
+    const int w = it.src->width, h = it.src->height;
+    if (it.sw <= 0 || it.sh <= 0 || it.sx < 0 || it.sy < 0 || it.sx + it.sw > w || it.sy + it.sh > h) return nullptr;
+    if (!syncToCpu(const_cast<dom::Canvas *>(it.src))) return nullptr;
+    if (it.src->pixels.size() < (size_t)w * h) return nullptr;
+    const unsigned r = it.tint >> 16 & 255, g = it.tint >> 8 & 255, b = it.tint & 255;
+    part.width = it.sw; part.height = it.sh;
+    if (!tryAllocPixels(&part, (size_t)it.sw * (size_t)it.sh, false)) return nullptr;
+    for (int y = 0; y < it.sh; ++y) {
+        const RGBA *from = &it.src->pixels[(size_t)(it.sy + y) * w + it.sx];
+        RGBA *to = &part.pixels[(size_t)y * it.sw];
+        for (int x = 0; x < it.sw; ++x)
+            to[x] = {uint8_t(from[x].r * r / 255), uint8_t(from[x].g * g / 255), uint8_t(from[x].b * b / 255), from[x].a};
+    }
+    part.version++;
+    return &part;
+}
+
+// Has one drawImage smoothed exactly when its item asks for it.
+struct ItemSmoothing {
+    CanvasStyle &s;
+    const bool enabled;
+    std::string quality;
+    ItemSmoothing(CanvasStyle &style, bool smooth) : s(style), enabled(style.imageSmoothingEnabled) {
+        s.imageSmoothingEnabled = smooth;
+        if (smooth) { quality = "high"; quality.swap(s.imageSmoothingQuality); }
+    }
+    ~ItemSmoothing() {
+        if (s.imageSmoothingEnabled) quality.swap(s.imageSmoothingQuality);
+        s.imageSmoothingEnabled = enabled;
+    }
+};
+
+static void runImageBatch(dom::Canvas *dst, const DrawItem *items, size_t n) {
     g_stats.batchCalls++;
     g_stats.batchItems += n;
     size_t i = 0;
@@ -1379,6 +2156,7 @@ void drawImageBatch(dom::Canvas *dst, const DrawItem *items, size_t n) {
                 g_stats.drawImageCalls += k;
                 g_stats.gpuDrawImage += k;
                 dst->version += (uint32_t)k;
+                storeBlank(dst, false);
                 dst->dirty = true;
                 i += k;
                 continue;
@@ -1388,8 +2166,19 @@ void drawImageBatch(dom::Canvas *dst, const DrawItem *items, size_t n) {
         setTransform(dst, it.m[0], it.m[1], it.m[2], it.m[3], it.m[4], it.m[5]);
         dst->state.globalAlpha = it.alpha;
         dst->state.gco = it.gco;
+        ItemSmoothing asked(dst->state, it.smooth);
         // A source JS could not resolve draws nothing (as ctx.drawImage).
-        if (it.src)
+        if (it.src && it.tint != 0xFFFFFFu) {
+            // The backend never sees the part: it has no lasting identity.
+            if (const dom::Canvas *part = tintedPart(it)) {
+                Backend *held = g_backend;
+                if (syncToCpu(dst)) {
+                    g_backend = nullptr;
+                    drawImage(dst, part, 0, 0, it.sw, it.sh, it.dx, it.dy, it.dw, it.dh);
+                    g_backend = held;
+                }
+            }
+        } else if (it.src)
             drawImage(dst, it.src, it.sx, it.sy, it.sw, it.sh, it.dx, it.dy, it.dw, it.dh);
         ++i;
     }
@@ -1401,11 +2190,85 @@ void drawImageBatch(dom::Canvas *dst, const DrawItem *items, size_t n) {
     }
 }
 
+static bool g_groupAdditive = true;
+void setGroupAdditive(bool on) { g_groupAdditive = on; }
+
+static void drawOrderedBatch(dom::Canvas *dst, const DrawItem *items, size_t n);
+static void drawSortedBatch(dom::Canvas *dst, const DrawItem *items, size_t n);
+
+// The batch without what its sources do not have. False: nothing to change.
+static bool clipSources(const DrawItem *items, size_t n, std::vector<DrawItem> &out) {
+    if (!g_clipSources) return false;
+    bool changed = false;
+    for (size_t i = 0; i < n; ++i) {
+        const DrawItem &it = items[i];
+        if (!it.src || insideSource(it)) { if (changed) out.push_back(it); continue; }
+        DrawItem cut = it;
+        const bool drawn = clipSource(cut);
+        if (!changed && drawn && cut.sw == it.sw && cut.sh == it.sh) continue;
+        if (!changed) { out.assign(items, items + i); changed = true; }
+        if (drawn) out.push_back(cut);
+    }
+    return changed;
+}
+
+void drawImageBatch(dom::Canvas *dst, const DrawItem *items, size_t n) {
+    static std::vector<DrawItem> clipped;
+    if (!effects::active(dst->state) && clipSources(items, n, clipped)) {
+        drawSortedBatch(dst, clipped.data(), clipped.size());
+        n -= 1;   // the context is left as the last draw asked for
+        setTransform(dst, items[n].m[0], items[n].m[1], items[n].m[2], items[n].m[3], items[n].m[4], items[n].m[5]);
+        dst->state.globalAlpha = items[n].alpha;
+        dst->state.gco = items[n].gco;
+        return;
+    }
+    drawSortedBatch(dst, items, n);
+}
+
+static void drawSortedBatch(dom::Canvas *dst, const DrawItem *items, size_t n) {
+    static std::vector<DrawItem> grouped;
+    if (g_groupAdditive && n > 2 && !effects::active(dst->state) && groupAdditive(dst, items, n, grouped)) {
+        drawOrderedBatch(dst, grouped.data(), n);
+        n -= 1;   // the context is left as the last draw asked for
+        setTransform(dst, items[n].m[0], items[n].m[1], items[n].m[2], items[n].m[3], items[n].m[4], items[n].m[5]);
+        dst->state.globalAlpha = items[n].alpha;
+        dst->state.gco = items[n].gco;
+        return;
+    }
+    drawOrderedBatch(dst, items, n);
+}
+
+static void drawOrderedBatch(dom::Canvas *dst, const DrawItem *items, size_t n) {
+    settleRepaint();
+    static std::vector<DrawItem> trimmed;
+    trimmed.clear();
+    if (g_trimDraws && !effects::active(dst->state) &&
+        trimBatch(dst, items, n, g_backend && g_backend->exactQuadEdges(), trimmed)) {
+        runImageBatch(dst, trimmed.data(), trimmed.size());
+        n -= 1;   // the context is left as the whole batch leaves it
+        setTransform(dst, items[n].m[0], items[n].m[1], items[n].m[2], items[n].m[3], items[n].m[4], items[n].m[5]);
+        dst->state.globalAlpha = items[n].alpha;
+        dst->state.gco = items[n].gco;
+        return;
+    }
+    runImageBatch(dst, items, n);
+}
+
 void clearAndDrawImageBatch(dom::Canvas *dst, const ClearRect *clears, size_t clearCount,
                             const DrawItem *items, size_t n) {
     if (!dst) return;
+    settleRepaint();
     if (clearCount == 0) {
         if (n > 0) drawImageBatch(dst, items, n);
+        return;
+    }
+    static std::vector<DrawItem> clipped;
+    if (n > 0 && !effects::active(dst->state) && clipSources(items, n, clipped)) {
+        const DrawItem last = items[n - 1];
+        clearAndDrawImageBatch(dst, clears, clearCount, clipped.data(), clipped.size());
+        setTransform(dst, last.m[0], last.m[1], last.m[2], last.m[3], last.m[4], last.m[5]);
+        dst->state.globalAlpha = last.alpha;
+        dst->state.gco = last.gco;
         return;
     }
     if (g_backend && g_batchRuns && !effects::active(dst->state)) {
@@ -1425,6 +2288,7 @@ void clearAndDrawImageBatch(dom::Canvas *dst, const ClearRect *clears, size_t cl
             if (done > 0) {
                 g_stats.drawImageCalls += done;
                 g_stats.gpuDrawImage += done;
+                dst->blank = false;
             }
             dst->version += (uint32_t)(clearCount + done);
             dst->dirty = true;
@@ -1446,8 +2310,100 @@ void clearAndDrawImageBatch(dom::Canvas *dst, const ClearRect *clears, size_t cl
     if (n > 0) drawImageBatch(dst, items, n);
 }
 
+// Mix of the four pixels around u, v (premultiplied), the border repeated.
+static RGBA filteredPixel(const dom::Canvas *src, double u, double v) {
+    const double fx = u - 0.5, fy = v - 0.5;
+    const int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+    const float ax = (float)(fx - x0), ay = (float)(fy - y0);
+    float sum[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+    for (int k = 0; k < 4; ++k) {
+        const int x = std::max(0, std::min(src->width - 1, x0 + (k & 1)));
+        const int y = std::max(0, std::min(src->height - 1, y0 + (k >> 1)));
+        const float w = (k & 1 ? ax : 1 - ax) * (k >> 1 ? ay : 1 - ay);
+        const RGBA &p = src->pixels[(size_t)y * src->width + x];
+        sum[0] += p.r * w; sum[1] += p.g * w; sum[2] += p.b * w; sum[3] += p.a * w;
+    }
+    return {(uint8_t)sum[0], (uint8_t)sum[1], (uint8_t)sum[2], (uint8_t)sum[3]};
+}
+
+bool drawTriangles(dom::Canvas *dst, const dom::Canvas *src, const float *xyuv, size_t verts) {
+    settleRepaint();
+    if (!dst || !src || dst == src || effects::active(dst->state)) return false;
+    ScopeUs timer(g_stats.drawImageUs);
+    const CanvasStyle &s = dst->state;
+    static std::vector<float> out;
+    out.clear();
+    const float W = (float)dst->width, H = (float)dst->height;
+    for (size_t i = 0; i + 3 <= verts; i += 3) {
+        float t[12];
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        bool ok = true;
+        for (int k = 0; k < 3; ++k) {
+            const float *p = xyuv + (i + k) * 4;
+            t[k * 4] = s.m00 * p[0] + s.m10 * p[1] + s.m02;
+            t[k * 4 + 1] = s.m01 * p[0] + s.m11 * p[1] + s.m12;
+            t[k * 4 + 2] = p[2]; t[k * 4 + 3] = p[3];
+            for (int j = 0; j < 4; ++j) ok = ok && std::isfinite(t[k * 4 + j]);
+            x0 = std::min(x0, t[k * 4]); x1 = std::max(x1, t[k * 4]);
+            y0 = std::min(y0, t[k * 4 + 1]); y1 = std::max(y1, t[k * 4 + 1]);
+        }
+        if (!ok || x1 <= 0 || y1 <= 0 || x0 >= W || y0 >= H) continue;
+        out.insert(out.end(), t, t + 12);
+    }
+    if (out.empty() || src->width <= 0 || src->height <= 0) return true;
+    g_stats.drawImageCalls++;
+    dst->version++;
+    if (g_backend && g_backend->drawTriangles(dst, src, out.data(), out.size() / 4)) {
+        g_stats.gpuDrawImage++;
+        storeBlank(dst, false);
+        dst->dirty = true;
+        return true;
+    }
+    if (!syncToCpu(dst) || !syncToCpu(const_cast<dom::Canvas *>(src))) return true;
+    if (src->pixels.size() < (size_t)src->width * src->height) return true;
+    // The GPU always filters. Here only where asked for, as it is slow.
+    const bool smooth = s.imageSmoothingEnabled && s.imageSmoothingQuality == "high";
+    for (size_t i = 0; i < out.size(); i += 12) {
+        const float *a = &out[i], *b = a + 4, *c = a + 8;
+        double area = ((double)b[0] - a[0]) * ((double)c[1] - a[1]) - ((double)b[1] - a[1]) * ((double)c[0] - a[0]);
+        if (area == 0) continue;
+        if (area < 0) { std::swap(b, c); area = -area; }
+        const int minX = std::max(0, (int)std::floor(std::min({a[0], b[0], c[0]})));
+        const int maxX = std::min(dst->width, (int)std::ceil(std::max({a[0], b[0], c[0]})));
+        const int minY = std::max(0, (int)std::floor(std::min({a[1], b[1], c[1]})));
+        const int maxY = std::min(dst->height, (int)std::ceil(std::max({a[1], b[1], c[1]})));
+        // A pixel on an edge two triangles share belongs to one of them only.
+        auto side = [](const float *p, const float *q, double x, double y, bool &owned) {
+            const double dx = (double)q[0] - p[0], dy = (double)q[1] - p[1];
+            owned = dy < 0 || (dy == 0 && dx > 0);
+            return dx * (y - p[1]) - dy * (x - p[0]);
+        };
+        for (int yy = minY; yy < maxY; ++yy) {
+            for (int xx = minX; xx < maxX; ++xx) {
+                bool o0, o1, o2;
+                const double w0 = side(b, c, xx + 0.5, yy + 0.5, o0);
+                const double w1 = side(c, a, xx + 0.5, yy + 0.5, o1);
+                const double w2 = side(a, b, xx + 0.5, yy + 0.5, o2);
+                if (w0 < 0 || w1 < 0 || w2 < 0 || (w0 == 0 && !o0) || (w1 == 0 && !o1) || (w2 == 0 && !o2))
+                    continue;
+                if (!insideClip(dst, xx, yy)) continue;
+                const double fu = (w0 * a[2] + w1 * b[2] + w2 * c[2]) / area;
+                const double fv = (w0 * a[3] + w1 * b[3] + w2 * c[3]) / area;
+                const int u = (int)std::floor(fu), v = (int)std::floor(fv);
+                if (u < 0 || v < 0 || u >= src->width || v >= src->height) continue;
+                RGBA col = straightPixel(smooth ? filteredPixel(src, fu, fv) : src->pixels[(size_t)v * src->width + u]);
+                col.a = uint8_t(col.a * s.globalAlpha);
+                blendPixel(px(dst, xx, yy), col, cpuGco(dst));
+            }
+        }
+    }
+    cpuModified(dst);
+    return true;
+}
+
 bool drawRadialLightBatch(dom::Canvas *dst, float bgR, float bgG, float bgB,
                           const RadialLightItem *items, size_t n) {
+    settleRepaint();
     if (!dst) return false;
     bool ok = false;
     if (g_backend) {
@@ -1458,6 +2414,7 @@ bool drawRadialLightBatch(dom::Canvas *dst, float bgR, float bgG, float bgB,
         g_stats.fillRectCalls += n + 1;
         g_stats.gpuFillRect += n + 1;
         dst->version += (uint32_t)(n + 1);
+        storeBlank(dst, false);
         dst->dirty = true;
         return true;
     }
@@ -1465,7 +2422,8 @@ bool drawRadialLightBatch(dom::Canvas *dst, float bgR, float bgG, float bgB,
     const int W = dst->width, H = dst->height;
     if (W <= 0 || H <= 0 || (int64_t)W * H > 32768) return false;
     const size_t total = (size_t)W * (size_t)H;
-    if (dst->pixels.size() != total) dst->pixels.resize(total);
+    syncBeforeCpuMutation(dst);
+    if (!tryAllocPixels(dst, total, false)) return false;
     const uint8_t br = (uint8_t)std::max(0, std::min(255, (int)(bgR * 255.0f + 0.5f)));
     const uint8_t bg = (uint8_t)std::max(0, std::min(255, (int)(bgG * 255.0f + 0.5f)));
     const uint8_t bb = (uint8_t)std::max(0, std::min(255, (int)(bgB * 255.0f + 0.5f)));
@@ -1516,12 +2474,14 @@ bool drawRadialLightBatch(dom::Canvas *dst, float bgR, float bgG, float bgB,
 }
 
 void putImageData(dom::Canvas *c, const uint8_t *rgba, int x, int y, int w, int h) {
+    settleRepaint();
     g_stats.putImageDataCalls++;
     if (!rgba || w <= 0 || h <= 0) return;
 
     c->version++;
     if (g_backend && g_backend->putImageData(c, rgba, x, y, w, h)) {
         g_stats.gpuPutImageData++;
+        storeBlank(c, false);
         c->dirty = true;
         return;
     }
@@ -1533,13 +2493,13 @@ void putImageData(dom::Canvas *c, const uint8_t *rgba, int x, int y, int w, int 
     if (full) {
         syncBeforeCpuMutation(c);
         const size_t n = (size_t)c->width * (size_t)c->height;
-        if (c->pixels.size() != n) c->pixels.resize(n);
+        if (!tryAllocPixels(c, n, false)) return;
         const uint8_t *src = rgba;
         dom::RGBA *dst = c->pixels.data();
         for (size_t i = 0; i < n; ++i, src += 4)
             dst[i] = premultipliedPixel({src[0], src[1], src[2], src[3]});
     } else {
-        syncToCpu(c);
+        if (!syncToCpu(c)) return;
         const int i0 = std::max(0, -x), i1 = std::min(w, c->width - x);
         const int j0 = std::max(0, -y), j1 = std::min(h, c->height - y);
         if ((size_t)c->width * c->height <= c->pixels.size()) {
@@ -1560,6 +2520,7 @@ void putImageData(dom::Canvas *c, const uint8_t *rgba, int x, int y, int w, int 
 }
 
 bool exactPixel(dom::Canvas *c, int x, int y, uint32_t *rgba) {
+    settleRepaint();
     return c && rgba && g_backend && g_backend->exactPixel(c, x, y, rgba);
 }
 
@@ -1567,54 +2528,180 @@ bool exactPixel(dom::Canvas *c, int x, int y, uint32_t *rgba) {
 // pixel is read as straight RGBA (as getImageData does), the tone is added
 // with Uint8ClampedArray rounding and clamping, and the result is stored
 // premultiplied (as putImageData does). Alpha is unchanged.
+// Bitmap.adjustTone for a run of premultiplied pixels.
+struct ToneRow {
+    double r, g, b;
+    uint8_t lutR[256], lutG[256], lutB[256];
+    static uint32_t kStraightMul[256];
+    static bool kStraightInit;
+    ToneRow(double red, double green, double blue) : r(red), g(green), b(blue) {
+        auto clampAdd = [](int v, double t) -> uint8_t {
+            const double x = (double)v + t;
+            if (!(x > 0)) return 0;             // also NaN
+            if (x >= 255) return 255;
+            return (uint8_t)std::nearbyint(x);  // round half to even, like the clamped array
+        };
+        for (int i = 0; i < 256; ++i) {
+            lutR[i] = clampAdd(i, r);
+            lutG[i] = clampAdd(i, g);
+            lutB[i] = clampAdd(i, b);
+        }
+        // Division-free straight/premul helpers for semi-transparent window backs.
+        if (!kStraightInit) {
+            kStraightMul[0] = 0;
+            for (uint32_t a = 1; a < 256; ++a)
+                kStraightMul[a] = ((255u << 16) + (a >> 1)) / a;
+            kStraightInit = true;
+        }
+    }
+    void apply(RGBA *p, size_t count) const {
+        auto mul255T = [](uint32_t v, uint32_t a) -> uint8_t {
+            const uint32_t t = v * a + 128u;
+            return (uint8_t)((t + (t >> 8)) >> 8);
+        };
+        size_t done = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        // Eight pixels at a time for a tone in whole numbers, which is what games set.
+        if (g_fastTone && r == std::rint(r) && g == std::rint(g) && b == std::rint(b)) {
+            const double tone[3] = {r, g, b};
+            uint8x8_t up[3], down[3];
+            for (int k = 0; k < 3; ++k) {
+                const int t = (int)std::max(-255.0, std::min(255.0, tone[k]));
+                up[k] = vdup_n_u8((uint8_t)std::max(0, t));
+                down[k] = vdup_n_u8((uint8_t)std::max(0, -t));
+            }
+            const uint32x4_t half = vdupq_n_u32(0x8000u);
+            const uint16x8_t round = vdupq_n_u16(128);
+            for (; done + 8 <= count; done += 8) {
+                uint8_t *at = reinterpret_cast<uint8_t *>(p + done);
+                uint8x8x4_t v = vld4_u8(at);
+                const uint64_t alphas = vget_lane_u64(vreinterpret_u64_u8(v.val[3]), 0);
+                if (alphas == 0) continue;
+                if (alphas == ~0ull) {
+                    for (int k = 0; k < 3; ++k) v.val[k] = vqsub_u8(vqadd_u8(v.val[k], up[k]), down[k]);
+                    vst4_u8(at, v);
+                    continue;
+                }
+                uint32x4_t invLo, invHi;
+                if (alphas == (alphas & 255u) * 0x0101010101010101ull) {   // most windowskins: one alpha
+                    invLo = invHi = vdupq_n_u32(kStraightMul[alphas & 255u]);
+                } else {
+                    uint32_t inv[8];
+                    for (int k = 0; k < 8; ++k) inv[k] = kStraightMul[p[done + k].a];
+                    invLo = vld1q_u32(inv);
+                    invHi = vld1q_u32(inv + 4);
+                }
+                for (int k = 0; k < 3; ++k) {
+                    const uint16x8_t w = vmovl_u8(v.val[k]);
+                    const uint32x4_t lo = vmlaq_u32(half, vmovl_u16(vget_low_u16(w)), invLo);
+                    const uint32x4_t hi = vmlaq_u32(half, vmovl_u16(vget_high_u16(w)), invHi);
+                    const uint8x8_t straight = vqmovn_u16(vcombine_u16(vshrn_n_u32(lo, 16), vshrn_n_u32(hi, 16)));
+                    const uint8x8_t toned = vqsub_u8(vqadd_u8(straight, up[k]), down[k]);
+                    const uint16x8_t t = vaddq_u16(vmull_u8(toned, v.val[3]), round);
+                    v.val[k] = vshrn_n_u16(vsraq_n_u16(t, t, 8), 8);
+                }
+                // A pixel without alpha stays as it is.
+                const uint8x8_t none = vceq_u8(v.val[3], vdup_n_u8(0));
+                if (vget_lane_u64(vreinterpret_u64_u8(none), 0)) {
+                    const uint8x8x4_t old = vld4_u8(at);
+                    for (int k = 0; k < 3; ++k) v.val[k] = vbsl_u8(none, old.val[k], v.val[k]);
+                }
+                vst4_u8(at, v);
+            }
+        }
+#endif
+        for (size_t i = done; i < count; ++i) {
+            const RGBA px = p[i];
+            const uint32_t a = px.a;
+            if (a == 255u) {
+                p[i] = {lutR[px.r], lutG[px.g], lutB[px.b], 255};
+            } else if (a != 0u) {
+                const uint32_t inv = kStraightMul[a];
+                uint32_t sr = (px.r * inv + 0x8000u) >> 16; if (sr > 255u) sr = 255u;
+                uint32_t sg = (px.g * inv + 0x8000u) >> 16; if (sg > 255u) sg = 255u;
+                uint32_t sb = (px.b * inv + 0x8000u) >> 16; if (sb > 255u) sb = 255u;
+                p[i] = {mul255T(lutR[sr], a), mul255T(lutG[sg], a), mul255T(lutB[sb], a), (uint8_t)a};
+            }
+        }
+    }
+};
+uint32_t ToneRow::kStraightMul[256];
+bool ToneRow::kStraightInit = false;
+
 void adjustTone(dom::Canvas *c, double r, double g, double b) {
-    if (c->width <= 0 || c->height <= 0) return;
+    settleRepaint();
+    if (c->width <= 0 || c->height <= 0 || isLazyBlank(c)) return;
     if (r == 0.0 && g == 0.0 && b == 0.0) return;
     c->version++;
     if (g_backend && g_backend->adjustTone(c, r, g, b)) {
         c->dirty = true;
         return;
     }
-    syncToCpu(c);
-    auto clampAdd = [](int v, double t) -> uint8_t {
-        const double x = (double)v + t;
-        if (!(x > 0)) return 0;             // also NaN
-        if (x >= 255) return 255;
-        return (uint8_t)std::nearbyint(x);  // round half to even, like the clamped array
-    };
-    uint8_t lutR[256], lutG[256], lutB[256];
-    for (int i = 0; i < 256; ++i) {
-        lutR[i] = clampAdd(i, r);
-        lutG[i] = clampAdd(i, g);
-        lutB[i] = clampAdd(i, b);
+    if (!syncToCpu(c)) return;
+    ScopeUs timer(g_stats.windowBackUs);
+    ToneRow tone(r, g, b);
+    tone.apply(c->pixels.data(), (size_t)c->width * c->height);
+    cpuModified(c);
+}
+
+// The background of an RPG Maker MZ window in one go: the q x q gradient of the
+// windowskin stretched over the canvas, its 96x96 pattern tiled over that, and
+// the tone. Three passes over a large window cost the Vita three trips through
+// memory for each pixel; here a row stays in the cache. False: nothing drawn.
+bool windowBack(dom::Canvas *dst, dom::Canvas *skin, int q, double r, double g, double b) {
+    settleRepaint();
+    const CanvasStyle &s = dst->state;
+    const int w = dst->width, h = dst->height;
+    if (!g_fastTone || !dst->preferCpu || dst == skin || w <= 0 || h <= 0 || q <= 0 || q > 96 || skin->width < 96 ||
+        skin->height < 192 || s.hasTransform || s.clipping || s.globalAlpha < 1.f || s.gco != dom::Gco::SOURCE_OVER ||
+        smoothScaling(s, skin, 0, 0, q, q, w, h)) return false;
+    if (!isLazyBlank(dst)) return false;   // only a canvas nothing was drawn into
+    ScopeUs timer(g_stats.windowBackUs);
+    dst->version++;
+    if (!syncToCpu(dst)) return false;
+    const RGBA *rows = nullptr;
+    if (g_backend && skin->pixels.size() < (size_t)skin->width * skin->height)
+        rows = g_backend->sourceRows(skin, 0, 192);
+    if (!rows) {
+        if (!syncToCpu(skin)) return false;
+        rows = skin->pixels.data();
     }
-    // Division-free straight/premul helpers for semi-transparent window backs.
-    static uint32_t kStraightMul[256];
-    static bool kStraightInit = false;
-    if (!kStraightInit) {
-        kStraightMul[0] = 0;
-        for (uint32_t a = 1; a < 256; ++a)
-            kStraightMul[a] = ((255u << 16) + (a >> 1)) / a;
-        kStraightInit = true;
+    const ToneRow tone(r, g, b);
+    const bool toned = r != 0.0 || g != 0.0 || b != 0.0;
+    std::vector<int> cols((size_t)w);
+    const float across = (float)q / (float)w, down = (float)q / (float)h;
+    for (int x = 0; x < w; ++x) cols[(size_t)x] = std::min(skin->width - 1, (int)((x + 0.5f) * across));
+    std::vector<RGBA> wide((size_t)w);
+    int wideRow = -1;
+    for (int y = 0; y < h; ++y) {
+        const int from = (int)((y + 0.5f) * down);
+        if (from != wideRow) {
+            const RGBA *in = rows + (size_t)from * skin->width;
+            for (int x = 0; x < w; ++x) wide[(size_t)x] = in[cols[(size_t)x]];
+            wideRow = from;
+        }
+        RGBA *out = dst->pixels.data() + (size_t)y * w;
+        std::memcpy(out, wide.data(), (size_t)w * sizeof(RGBA));
+        const RGBA *pattern = rows + (size_t)(96 + y % 96) * skin->width;
+        for (int x = 0; x < w; x += 96) overRow(out + x, pattern, std::min(96, w - x));
+        if (toned) tone.apply(out, (size_t)w);
     }
-    auto mul255T = [](uint32_t v, uint32_t a) -> uint8_t {
-        const uint32_t t = v * a + 128u;
-        return (uint8_t)((t + (t >> 8)) >> 8);
-    };
-    const size_t count = (size_t)c->width * c->height;
+    cpuModified(dst);
+    return true;
+}
+
+void cutAlpha(dom::Canvas *c, int cut) {
+    settleRepaint();
+    if (c->width <= 0 || c->height <= 0 || isLazyBlank(c)) return;
+    c->version++;
+    if (!syncToCpu(c)) return;
+    const size_t count = std::min(c->pixels.size(), (size_t)c->width * c->height);
     RGBA *p = c->pixels.data();
     for (size_t i = 0; i < count; ++i) {
-        const RGBA px = p[i];
-        const uint32_t a = px.a;
-        if (a == 255u) {
-            p[i] = {lutR[px.r], lutG[px.g], lutB[px.b], 255};
-        } else if (a != 0u) {
-            const uint32_t inv = kStraightMul[a];
-            uint32_t sr = (px.r * inv + 0x8000u) >> 16; if (sr > 255u) sr = 255u;
-            uint32_t sg = (px.g * inv + 0x8000u) >> 16; if (sg > 255u) sg = 255u;
-            uint32_t sb = (px.b * inv + 0x8000u) >> 16; if (sb > 255u) sb = 255u;
-            p[i] = {mul255T(lutR[sr], a), mul255T(lutG[sg], a), mul255T(lutB[sb], a), (uint8_t)a};
-        }
+        const int a = p[i].a;
+        if (a == 0) p[i] = {0, 0, 0, 0};
+        else if (a < cut) p[i] = {0, 0, 0, 0};
+        else if (a != 255) p[i] = premultipliedPixel(straightPixel(p[i]));
     }
     cpuModified(c);
 }
@@ -1622,12 +2709,13 @@ void adjustTone(dom::Canvas *c, double r, double g, double b) {
 // Bitmap.rotateHue(offset) in-place on c->pixels without allocating JS
 // ImageData or a temporary getImageData copy buffer.
 void rotateHue(dom::Canvas *c, double offset) {
-    if (!c || c->width <= 0 || c->height <= 0) return;
+    settleRepaint();
+    if (!c || c->width <= 0 || c->height <= 0 || isLazyBlank(c)) return;
     if (offset == 0.0 || !std::isfinite(offset)) return;
     double off = std::fmod(std::fmod(offset, 360.0) + 360.0, 360.0);
     if (off == 0.0) return;
     c->version++;
-    syncToCpu(c);
+    if (!syncToCpu(c)) return;
     const size_t count = (size_t)c->width * c->height;
     if (c->pixels.size() < count) return;
     static uint32_t kStraightMul[256];
@@ -1642,71 +2730,74 @@ void rotateHue(dom::Canvas *c, double offset) {
         const uint32_t t = v * a + 128u;
         return (uint8_t)((t + (t >> 8)) >> 8);
     };
-    auto clampU8 = [](double x) -> uint8_t {
-        if (!(x > 0.0)) return 0;
-        if (x >= 255.0) return 255;
-        return (uint8_t)std::nearbyint(x);
-    };
+    hue_rotate::Rotator rot(off);
     RGBA *p = c->pixels.data();
     for (size_t i = 0; i < count; ++i) {
         const RGBA px = p[i];
         const uint32_t a = px.a;
         if (a == 0u) continue;
-        double r, g, b;
-        if (a == 255u) {
-            r = (double)px.r; g = (double)px.g; b = (double)px.b;
-        } else {
+        uint8_t v[3] = {px.r, px.g, px.b};
+        if (a != 255u) {
             const uint32_t inv = kStraightMul[a];
-            uint32_t sr = (px.r * inv + 0x8000u) >> 16; if (sr > 255u) sr = 255u;
-            uint32_t sg = (px.g * inv + 0x8000u) >> 16; if (sg > 255u) sg = 255u;
-            uint32_t sb = (px.b * inv + 0x8000u) >> 16; if (sb > 255u) sb = 255u;
-            r = (double)sr; g = (double)sg; b = (double)sb;
+            for (uint8_t &x : v) x = (uint8_t)std::min(255u, (x * inv + 0x8000u) >> 16);
         }
-        const double cmin = std::min(r, std::min(g, b));
-        const double cmax = std::max(r, std::max(g, b));
-        const double delta = cmax - cmin;
-        if (delta <= 0.0) continue;
-        const double l = (cmin + cmax) * 0.5;
-        double h = 0.0;
-        if (r == cmax) h = 60.0 * std::fmod((g - b) / delta + 6.0, 6.0);
-        else if (g == cmax) h = 60.0 * ((b - r) / delta + 2.0);
-        else h = 60.0 * ((r - g) / delta + 4.0);
-        const double denom = 255.0 - std::fabs(2.0 * l - 255.0);
-        if (denom <= 0.0) continue;
-        const double s = delta / denom;
-        h = std::fmod(h + off, 360.0);
-        if (h < 0.0) h += 360.0;
-        const double cc = denom * s;
-        const double x = cc * (1.0 - std::fabs(std::fmod(h / 60.0, 2.0) - 1.0));
-        const double m = l - cc * 0.5;
-        const double cm = cc + m, xm = x + m;
-        double nr, ng, nb;
-        if (h < 60.0)       { nr = cm; ng = xm; nb = m; }
-        else if (h < 120.0) { nr = xm; ng = cm; nb = m; }
-        else if (h < 180.0) { nr = m;  ng = cm; nb = xm; }
-        else if (h < 240.0) { nr = m;  ng = xm; nb = cm; }
-        else if (h < 300.0) { nr = xm; ng = m;  nb = cm; }
-        else                { nr = cm; ng = m;  nb = xm; }
-        const uint8_t ur = clampU8(nr), ug = clampU8(ng), ub = clampU8(nb);
-        if (a == 255u) {
-            p[i] = {ur, ug, ub, 255};
-        } else {
-            p[i] = {mul255T(ur, a), mul255T(ug, a), mul255T(ub, a), (uint8_t)a};
-        }
+        const uint8_t was[3] = {v[0], v[1], v[2]};
+        rot.colour(v);
+        if (v[0] == was[0] && v[1] == was[1] && v[2] == was[2]) continue;
+        if (a == 255u) p[i] = {v[0], v[1], v[2], 255};
+        else p[i] = {mul255T(v[0], a), mul255T(v[1], a), mul255T(v[2], a), (uint8_t)a};
     }
     cpuModified(c);
+}
+
+void matrixBlit(dom::Canvas *dst, const dom::Canvas *src, const float *from, const int *to, const float *m) {
+    settleRepaint();
+    if (!dst || !src || dst == src || !(from[2] > 0) || !(from[3] > 0) || to[2] <= 0 || to[3] <= 0) return;
+    if (!(from[0] >= -1 && from[1] >= -1 && from[0] + from[2] <= src->width + 1 && from[1] + from[3] <= src->height + 1)) return;
+    for (int i = 0; i < 13; ++i) if (!std::isfinite(m[i])) return;
+    if (isLazyBlank(src) && transparentSrcIsNoop(dst->state.gco)) return;
+    ScopeUs timer(g_stats.drawImageUs);
+    g_stats.drawImageCalls++;
+    dst->version++;
+    if (g_backend && g_backend->matrixBlit(dst, src, from, to, m)) {
+        g_stats.gpuDrawImage++;
+        storeBlank(dst, false);
+        dst->dirty = true;
+        return;
+    }
+    if (!syncToCpu(dst) || !syncToCpu(const_cast<dom::Canvas *>(src))) return;
+    if (src->pixels.size() < (size_t)src->width * src->height) return;
+    const float alpha = std::max(0.f, std::min(1.f, m[12] * dst->state.globalAlpha));
+    const auto channel = [](const float *r, const RGBA &q) {
+        const float v = r[0] * q.r + r[1] * q.g + r[2] * q.b + r[3] * 255.f;
+        return (uint8_t)(std::max(0.f, std::min(255.f, v)) + 0.5f);
+    };
+    for (int y = std::max(0, -to[1]); y < to[3] && to[1] + y < dst->height; ++y) {
+        const double v = from[1] + (y + 0.5) * from[3] / to[3];
+        for (int x = std::max(0, -to[0]); x < to[2] && to[0] + x < dst->width; ++x) {
+            if (!insideClip(dst, to[0] + x, to[1] + y)) continue;
+            const RGBA p = filteredPixel(src, from[0] + (x + 0.5) * from[2] / to[2], v);
+            if (!p.a) continue;
+            const RGBA q = p.a == 255 ? p : straightPixel(p);
+            const RGBA o = {channel(m, q), channel(m + 4, q), channel(m + 8, q), (uint8_t)(p.a * alpha + 0.5f)};
+            blendPixel(px(dst, to[0] + x, to[1] + y), o, cpuGco(dst));
+        }
+    }
+    cpuModified(dst);
 }
 
 void tintBlit(dom::Canvas *dst, const dom::Canvas *src,
               int sx, int sy, int sw, int sh,
               int br, int bg, int bb, int ba,
               int tr, int tg, int tb, int tgray) {
+    settleRepaint();
     if (!dst || !src || sw <= 0 || sh <= 0 ||
         dst->width <= 0 || dst->height <= 0) return;
     if (dst == src && (sx != 0 || sy != 0)) return;
     dst->version++;
     if (g_backend && g_backend->tintBlit(dst, src, sx, sy, sw, sh,
                                          br, bg, bb, ba, tr, tg, tb, tgray)) {
+        storeBlank(dst, false);
         dst->dirty = true;
         return;
     }
@@ -1718,9 +2809,7 @@ void tintBlit(dom::Canvas *dst, const dom::Canvas *src,
     const RGBA *srcRows = nullptr;
     int rowLo = 0, rowHi = src->height;
     if (dst == src) {
-        syncToCpu(dst);
-        const size_t dstCount = (size_t)dst->width * dst->height;
-        if (dst->pixels.size() < dstCount) dst->pixels.assign(dstCount, {0, 0, 0, 0});
+        if (!syncToCpu(dst)) return;
         srcRows = dst->pixels.data();
     } else {
         const size_t srcCount = (size_t)std::max(0, src->width) * std::max(0, src->height);
@@ -1731,12 +2820,12 @@ void tintBlit(dom::Canvas *dst, const dom::Canvas *src,
             if (srcRows) { rowLo = lo; rowHi = hi; }
         }
         if (!srcRows) {
-            syncToCpu(const_cast<dom::Canvas *>(src));
+            if (!syncToCpu(const_cast<dom::Canvas *>(src))) return;
             srcRows = src->pixels.data();
         }
         // Overwrites the target rect without reading old dst pixels back from GPU.
         const size_t dstCount = (size_t)dst->width * dst->height;
-        if (dst->pixels.size() < dstCount) dst->pixels.assign(dstCount, {0, 0, 0, 0});
+        if (dst->pixels.size() < dstCount && !tryAllocPixels(dst, dstCount, true)) return;
     }
 
     const int baClamped = std::max(0, std::min(255, ba));
@@ -1833,7 +2922,47 @@ void tintBlit(dom::Canvas *dst, const dom::Canvas *src,
     cpuModified(dst);
 }
 
+static void readImageData(dom::Canvas *c, int x, int y, int w, int h, uint8_t *out);
+
 void getImageData(dom::Canvas *c, int x, int y, int w, int h, uint8_t *out) {
+    settleRepaint();
+    if (w != 1 || h != 1) return readImageData(c, x, y, w, h, out);
+    if (c->readPixelVersion != c->version || c->readPixelW != c->width ||
+        c->readPixelH != c->height) {
+        c->readPixelCount = c->readPixelNext = 0;
+        c->readPixelVersion = c->version;
+        c->readPixelW = c->width;
+        c->readPixelH = c->height;
+    }
+    for (int i = 0; i < c->readPixelCount; ++i) {
+        const dom::Canvas::ReadPixel &p = c->readPixels[i];
+        if (p.x != x || p.y != y) continue;
+#ifdef HRPG_CHECK_READ_PIXELS
+        uint8_t now[4];
+        readImageData(c, x, y, 1, 1, now);
+        if (std::memcmp(now, p.rgba, 4) != 0) {
+            std::fprintf(stderr, "[read-pixel] STALE %d,%d of %dx%d\n", x, y, c->width, c->height);
+            std::abort();
+        }
+#endif
+        std::memcpy(out, p.rgba, 4);
+        return;
+    }
+    readImageData(c, x, y, 1, 1, out);
+    if (c->readPixelVersion != c->version) return;
+    dom::Canvas::ReadPixel &p = c->readPixels[c->readPixelNext];
+    p.x = x;
+    p.y = y;
+    std::memcpy(p.rgba, out, 4);
+    c->readPixelNext = (uint8_t)((c->readPixelNext + 1) % 8);
+    if (c->readPixelCount < 8) ++c->readPixelCount;
+}
+
+static void readImageData(dom::Canvas *c, int x, int y, int w, int h, uint8_t *out) {
+    if (isLazyBlank(c)) {
+        if (w > 0 && h > 0) std::memset(out, 0, (size_t)w * (size_t)h * 4u);
+        return;
+    }
     const double rbStart = g_readbackObserver ? readbackNowMs() : 0;
     if (g_backend && g_backend->readPixels(c, x, y, w, h, out)) {
         if (g_readbackObserver) g_readbackObserver(w, h, readbackNowMs() - rbStart, false);
@@ -1843,9 +2972,13 @@ void getImageData(dom::Canvas *c, int x, int y, int w, int h, uint8_t *out) {
         }
         g_stats.partialReadbacks++;
         g_stats.readbackPixels += (uint64_t)std::max(0, w) * std::max(0, h);
+        noteReadBack(c);
         return;
     }
-    syncToCpu(c);
+    if (!syncToCpu(c)) {
+        if (w > 0 && h > 0) std::memset(out, 0, (size_t)w * (size_t)h * 4u);
+        return;
+    }
     for (int j = 0; j < h; j++)
         for (int i = 0; i < w; i++) {
             int sx = x + i, sy = y + j;
@@ -1869,18 +3002,7 @@ void loadFont(const std::string &family, const std::string &ttfPath) {
     auto existing = g_fonts.find(family);
     if (existing != g_fonts.end() && !existing->second.ttf.empty()) return; // already loaded
 
-    std::vector<uint8_t> bytes;
-    FILE *f = fopen(ttfPath.c_str(), "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (sz > 64) {
-            bytes.resize((size_t)sz);
-            if (sz != (long)fread(bytes.data(), 1, sz, f)) bytes.clear();
-        }
-        fclose(f);
-    }
+    std::vector<uint8_t> bytes = font_file::read(ttfPath);
 
     stbtt_fontinfo probe;
     if (bytes.size() > 64 && stbtt_InitFont(&probe, bytes.data(), 0)) {
@@ -1893,6 +3015,7 @@ void loadFont(const std::string &family, const std::string &ttfPath) {
             int adv = 0, lsb = 0;
             stbtt_GetCodepointHMetrics(&atlas.font, ch, &adv, &lsb);
             atlas.hAdvance[ch - 32] = adv;
+            atlas.noAscii[ch - 32] = !stbtt_FindGlyphIndex(&atlas.font, ch);
         }
         ++g_fontCacheGen;
         g_fontLoaded[family] = true;
@@ -1907,12 +3030,52 @@ void loadFont(const std::string &family, const std::string &ttfPath) {
           family.c_str(), ttfPath.c_str());
 }
 
+void declareFont(const std::string &family, const std::string &path) {
+    if (isFontLoaded(family)) return;
+    std::string key = family;   // family names ignore case
+    for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+    g_declaredFonts[key] = path;
+    ++g_fontCacheGen;
+}
+
+bool loadCssFonts(const std::string &dir) {
+    std::string css;
+    if (FILE *f = fopen((dir + "gamefont.css").c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) css.append(buf, n);
+        fclose(f);
+    }
+    for (const font_file::Face &face : font_file::cssFaces(css)) {
+        if (face.family == "GameFont") loadFont(face.family, dir + face.url);
+        else declareFont(face.family, dir + face.url);
+    }
+    return isFontLoaded("GameFont");
+}
+
 void addFallbackFont(const std::string &path) {
+    FallbackGuard guard;
     for (const FallbackFont &f : g_fallbacks) if (f.path == path) return;
     FallbackFont f;
     f.path = path;
     g_fallbacks.push_back(std::move(f));
     ++g_fontCacheGen;
+}
+
+size_t trimFallbackFonts(size_t wantBytes) {
+    FallbackGuard guard(true); // non-blocking for vita_mem::reclaimCaches
+    if (!guard.locked) return 0;
+    size_t freed = 0;
+    for (FallbackFont &f : g_fallbacks) {
+        if (f.ttf.empty()) continue;
+        freed += f.ttf.size();
+        std::vector<uint8_t>().swap(f.ttf);
+        if (wantBytes > 0 && freed >= wantBytes) break;
+    }
+    if (freed > 0) {
+        logCA("[font] reclaim trimmed fallback TTFs: %u KB\n", (unsigned)(freed >> 10));
+    }
+    return freed;
 }
 
 bool isFontLoaded(const std::string &family) {
@@ -1923,7 +3086,117 @@ bool isFontLoaded(const std::string &family) {
 namespace {
 // (Re)start a pack at dim x dim with ASCII in it; the context stays open
 // for characters packed later.
+bool onGrid(float y, float grid) {
+    return std::fabs(y - std::round(y / grid) * grid) <= grid * 0.05f;
+}
+
+// Font units between two rows of a pixel font: every ASCII outline is made of
+// straight lines between rows an even part of the em apart (give or take a
+// drawing slip). 0 for any other font.
+float pixelGrid(FontAtlas &atlas) {
+    if (atlas.grid >= 0.f) return atlas.grid;
+    atlas.grid = 0.f;
+    std::vector<int> rows;
+    for (int ch = 33; ch <= 126; ch++) {
+        stbtt_vertex *v = nullptr;
+        const int n = stbtt_GetCodepointShape(&atlas.font, ch, &v);
+        bool straight = true;
+        for (int i = 0; i < n && straight; i++) {
+            straight = v[i].type == STBTT_vmove || v[i].type == STBTT_vline;
+            rows.push_back(v[i].y);
+        }
+        stbtt_FreeShape(&atlas.font, v);
+        if (!straight) return 0.f;
+    }
+    if (rows.empty()) return 0.f;
+    const float em = 1.f / stbtt_ScaleForMappingEmToPixels(&atlas.font, 1.f);
+    for (int parts = 5; parts <= 64; parts++) {
+        const float grid = em / parts;
+        if (std::all_of(rows.begin(), rows.end(), [grid](int y) { return onGrid((float)y, grid); })) {
+            atlas.grid = grid;
+            break;
+        }
+    }
+    return atlas.grid;
+}
+
+// Draw a packed pixel-font glyph again with its rows on whole pixels, as the
+// font hinting of a PC browser does. Without it a flat stroke is spread over
+// two faint rows, which pixel-font plugins then clear (#103).
+void fitPixelRows(FontAtlas &atlas, GlyphPack &pack, uint32_t cp, const stbtt_packedchar &pc) {
+    const float grid = pixelGrid(atlas);
+    if (!(grid > 0.f) || pack.size > 128.f) return;
+    const float scale = stbtt_ScaleForMappingEmToPixels(&atlas.font, pack.size);
+    const float row = grid * scale;
+    if (row < 1.f || std::fabs(row - std::round(row)) < 1e-3f) return;
+    const int w = pc.x1 - pc.x0, h = pc.y1 - pc.y0, over = pack.over;
+    if (w < over || h < over) return;
+    const int glyph = stbtt_FindGlyphIndex(&atlas.font, (int)cp);
+    stbtt_vertex *v = nullptr;
+    const int n = stbtt_GetGlyphShape(&atlas.font, glyph, &v);
+    bool fits = n > 0;
+    for (int i = 0; i < n && fits; i++)
+        fits = (v[i].type == STBTT_vmove || v[i].type == STBTT_vline) && onGrid(v[i].y, grid);
+    if (fits) {
+        // Halves go towards the baseline: that stays inside the packed box.
+        for (int i = 0; i < n; i++) {
+            const float y = std::fabs(std::round(v[i].y / grid)) * row, snapped = std::ceil(y - 0.5f - 1e-3f);
+            v[i].y = (stbtt_vertex_type)((v[i].y < 0 ? -snapped : snapped) * 64.f);
+        }
+        int x0, y0, x1, y1;
+        stbtt_GetGlyphBitmapBox(&atlas.font, glyph, scale * over, scale * over, &x0, &y0, &x1, &y1);
+        uint8_t *dst = pack.bitmap.data() + (size_t)pc.y0 * pack.atlasW + pc.x0;
+        for (int y = 0; y < h; y++) memset(dst + (size_t)y * pack.atlasW, 0, w);
+        stbtt__bitmap bm;
+        bm.w = w - over + 1; bm.h = h - over + 1; bm.stride = pack.atlasW; bm.pixels = dst;
+        stbtt_Rasterize(&bm, 0.35f, v, n, scale * over, over / 64.f, 0, 0, x0, y0, 1, atlas.font.userdata);
+        if (over > 1) {
+            stbtt__h_prefilter(dst, w, h, pack.atlasW, over);
+            stbtt__v_prefilter(dst, w, h, pack.atlasW, over);
+        }
+    }
+    stbtt_FreeShape(&atlas.font, v);
+}
+
+// A font size's 95 letters cost the Vita tens of milliseconds, and a menu brings
+// several sizes at once; most of their letters are never drawn.
+static stbtt_pack_range asciiRange(GlyphPack &pack, int first, int count) {
+    stbtt_pack_range range{};
+    range.first_unicode_codepoint_in_range = 32 + first;
+    range.num_chars = count;
+    range.chardata_for_range = pack.chars + first;
+    range.font_size = STBTT_POINT_SIZE(pack.size);
+    range.h_oversample = range.v_oversample = (unsigned char)pack.over;
+    return range;
+}
+
+static void drawAscii(FontAtlas &atlas, GlyphPack &pack, int i) {
+    ScopeUs timer(g_stats.glyphUs);
+    pack.todo[i] = false;
+    if (!pack.open) return;
+    stbtt_pack_range range = asciiRange(pack, i, 1);
+    stbtt_PackFontRangesRenderIntoRects(&pack.pc, &atlas.font, &range, 1, &pack.places[i]);
+    const stbtt_packedchar &pc = pack.chars[i];
+    if (i > 0) fitPixelRows(atlas, pack, 32 + i, pc);
+    if (pack.dirtyY1 <= pack.dirtyY0) { pack.dirtyY0 = pc.y0; pack.dirtyY1 = pc.y1; }
+    pack.dirtyY0 = std::min<int>(pack.dirtyY0, pc.y0);
+    pack.dirtyY1 = std::max<int>(pack.dirtyY1, pc.y1);
+}
+
+// An ASCII character of the pack's own font. The digits come together: numbers
+// change all the time, and each new glyph means an upload.
+static const stbtt_packedchar *asciiGlyph(FontAtlas &atlas, GlyphPack &pack, uint32_t cp) {
+    const int i = (int)cp - 32;
+    if (pack.todo[i]) {
+        if (cp >= '0' && cp <= '9') {
+            for (int d = '0' - 32; d <= '9' - 32; d++) if (pack.todo[d]) drawAscii(atlas, pack, d);
+        } else drawAscii(atlas, pack, i);
+    }
+    return &pack.chars[i];
+}
+
 bool packAscii(FontAtlas &atlas, GlyphPack &pack, int dim) {
+    ScopeUs timer(g_stats.glyphUs);
     if (pack.open) { stbtt_PackEnd(&pack.pc); pack.open = false; }
     pack.atlasW = pack.atlasH = dim;
     pack.bitmap.assign((size_t)dim * dim, 0);
@@ -1934,8 +3207,21 @@ bool packAscii(FontAtlas &atlas, GlyphPack &pack, int dim) {
     stbtt_PackSetOversampling(&pack.pc, pack.over, pack.over);
     // Canvas/CSS px sizes scale the font em square, not the font's full
     // ascender-to-descender height. STBTT_POINT_SIZE selects em mapping.
-    const int ok = stbtt_PackFontRange(&pack.pc, atlas.ttf.data(), 0, STBTT_POINT_SIZE(pack.size),
-                                       32, 95, pack.chars);
+    int ok = 1;
+    memset(pack.todo, 0, sizeof(pack.todo));
+    if (g_lazyGlyphs) {
+        stbtt_pack_range range = asciiRange(pack, 0, 95);
+        stbtt_PackFontRangesGatherRects(&pack.pc, &atlas.font, &range, 1, pack.places);
+        stbtt_PackFontRangesPackRects(&pack.pc, pack.places, 95);
+        for (const stbrp_rect &p : pack.places)
+            if (p.w != 0 && p.h != 0 && !p.was_packed) ok = 0;
+        for (int i = 0; i < 95; i++) pack.todo[i] = ok && atlas.ownAscii(32 + i);
+    } else {
+        ok = stbtt_PackFontRange(&pack.pc, atlas.ttf.data(), 0, STBTT_POINT_SIZE(pack.size),
+                                 32, 95, pack.chars);
+        if (ok)
+            for (int ch = 33; ch <= 126; ch++) fitPixelRows(atlas, pack, ch, pack.chars[ch - 32]);
+    }
     pack.rebuilt = true;
     pack.dirtyY0 = pack.dirtyY1 = 0;
     return ok != 0;
@@ -1993,7 +3279,13 @@ uint32_t nextCodepoint(const std::string &s, size_t &i) {
 
 // The font that draws cp for a text in `atlas`: the font itself, another
 // font the game loaded, then the fallback list. Null when none has it.
+// Caller must hold FallbackGuard while dereferencing the returned pointers.
 const stbtt_fontinfo *glyphSource(FontAtlas &atlas, uint32_t cp, const uint8_t **data) {
+    // Characters no font has, until another font is registered.
+    static std::unordered_set<uint32_t> nowhere;
+    static uint32_t nowhereGen = 0;
+    if (nowhereGen != g_fontCacheGen) { nowhere.clear(); nowhereGen = g_fontCacheGen; }
+    if (nowhere.count(cp)) return nullptr;
     if (stbtt_FindGlyphIndex(&atlas.font, (int)cp)) { *data = atlas.ttf.data(); return &atlas.font; }
     for (auto &kv : g_fonts) {
         FontAtlas &o = kv.second;
@@ -2001,9 +3293,14 @@ const stbtt_fontinfo *glyphSource(FontAtlas &atlas, uint32_t cp, const uint8_t *
         if (stbtt_FindGlyphIndex(&o.font, (int)cp)) { *data = o.ttf.data(); return &o.font; }
     }
     for (FallbackFont &f : g_fallbacks) {
-        if (!f.tried) {
-            f.tried = true;
-            FILE *fp = fopen(f.path.c_str(), "rb");
+        if (f.unusable || f.misses.count(cp)) continue;
+    again:
+        bool justLoaded = false;
+        if (f.ttf.empty()) {
+            if (!f.cmapTried) { f.cmapTried = true; readCmap(f); }
+            if (!f.cmap.empty() && !cmapHas(f, cp)) { f.misses.insert(cp); continue; }
+            const bool few = loadFewGlyphs(f);
+            FILE *fp = few ? nullptr : fopen(f.path.c_str(), "rb");
             if (fp) {
                 fseek(fp, 0, SEEK_END);
                 const long sz = ftell(fp);
@@ -2017,14 +3314,34 @@ const stbtt_fontinfo *glyphSource(FontAtlas &atlas, uint32_t cp, const uint8_t *
             const int off = f.ttf.size() > 64 ? stbtt_GetFontOffsetForIndex(f.ttf.data(), 0) : -1;
             if (off < 0 || !stbtt_InitFont(&f.font, f.ttf.data(), off)) {
                 std::vector<uint8_t>().swap(f.ttf);
+                if (f.few) { f.few = false; f.wholeOnly = true; goto again; }
+                f.unusable = true;
                 logCA("[font] fallback unusable: %s\n", f.path.c_str());
-            } else {
-                logCA("[font] fallback loaded for U+%04X: %s (%u KB)\n", (unsigned)cp,
-                      f.path.c_str(), (unsigned)(f.ttf.size() >> 10));
+                continue;
             }
+            justLoaded = true;
+            logCA("[font] fallback loaded for U+%04X: %s (%u KB)\n", (unsigned)cp,
+                  f.path.c_str(), (unsigned)(f.ttf.size() >> 10));
         }
-        if (!f.ttf.empty() && stbtt_FindGlyphIndex(&f.font, (int)cp)) { *data = f.ttf.data(); return &f.font; }
+        if (stbtt_FindGlyphIndex(&f.font, (int)cp)) {
+            if (f.few && !needGlyph(f, cp)) {
+                std::vector<uint8_t>().swap(f.ttf);
+                f.few = false;
+                f.wholeOnly = true;
+                goto again;
+            }
+            f.lastUse = ++g_fallbackUseSeq;
+            evictFallbackBudgetLocked(&f);
+            *data = f.ttf.data();
+            return &f.font;
+        }
+        f.misses.insert(cp);
+        // Do not keep a multi-MB fallback pinned in RAM when it lacks the glyph.
+        if (justLoaded && f.ttf.size() > (2u << 20)) {
+            std::vector<uint8_t>().swap(f.ttf);
+        }
     }
+    nowhere.insert(cp);
     return nullptr;
 }
 
@@ -2032,9 +3349,17 @@ const stbtt_fontinfo *glyphSource(FontAtlas &atlas, uint32_t cp, const uint8_t *
 float advanceEm(FontAtlas &atlas, uint32_t cp) {
     auto it = atlas.advEm.find(cp);
     if (it != atlas.advEm.end()) return it->second;
+    FallbackGuard guard;
     const uint8_t *data = nullptr;
-    const stbtt_fontinfo *f = glyphSource(atlas, cp, &data);
+    const stbtt_fontinfo *f = nullptr;
     float v = NAN;
+    if (cp == ' ') {
+        // The game's other font decides, as in MZ's font lists; without one,
+        // a quarter em, the usual width of a space (#110).
+        for (auto &kv : g_fonts)
+            if (!kv.second.ttf.empty() && stbtt_FindGlyphIndex(&kv.second.font, ' ')) { f = &kv.second.font; break; }
+        if (!f) return 0.25f;
+    } else f = glyphSource(atlas, cp, &data);
     if (f) {
         int adv = 0, lsb = 0;
         stbtt_GetCodepointHMetrics(f, (int)cp, &adv, &lsb);
@@ -2051,11 +3376,14 @@ float advanceEm(FontAtlas &atlas, uint32_t cp) {
 const stbtt_packedchar *packedGlyph(FontAtlas &atlas, GlyphPack &pack, uint32_t cp) {
     auto it = pack.extra.find(cp);
     if (it != pack.extra.end()) return &it->second;
-    const uint8_t *data = nullptr;
-    if (!glyphSource(atlas, cp, &data) || !pack.open) return nullptr;
+    if (!pack.open) return nullptr;
+    FallbackGuard guard;
     for (int attempt = 0; attempt < 3; attempt++) {
+        const uint8_t *data = nullptr;
+        if (!glyphSource(atlas, cp, &data)) return nullptr;
         stbtt_packedchar pc{};
         if (stbtt_PackFontRange(&pack.pc, data, 0, STBTT_POINT_SIZE(pack.size), (int)cp, 1, &pc)) {
+            if (data == atlas.ttf.data()) fitPixelRows(atlas, pack, cp, pc);
             if (pack.dirtyY1 <= pack.dirtyY0) { pack.dirtyY0 = pc.y0; pack.dirtyY1 = pc.y1; }
             else {
                 if (pc.y0 < pack.dirtyY0) pack.dirtyY0 = pc.y0;
@@ -2079,11 +3407,129 @@ const stbtt_packedchar *packedGlyph(FontAtlas &atlas, GlyphPack &pack, uint32_t 
             if (!glyphSource(atlas, k, &d2)) continue;
             stbtt_packedchar pk{};
             if (!stbtt_PackFontRange(&pack.pc, d2, 0, STBTT_POINT_SIZE(pack.size), (int)k, 1, &pk)) break;
+            if (d2 == atlas.ttf.data()) fitPixelRows(atlas, pack, k, pk);
             pack.extra.emplace(k, pk);
             pack.extraOrder.push_back(k);
         }
     }
     return nullptr;
+}
+
+// Spreads coverage by a disc of radius r: out(p) = max of in(q) near p.
+// Eight pixels of the disc at a time (NEON on the Vita), in a sheet with a
+// border as wide as the disc, so that nothing has to be cut off at the edges.
+void spread(const std::vector<uint8_t> &in, std::vector<uint8_t> &out, int w, int h, float r) {
+    typedef uint16_t Eight __attribute__((vector_size(16)));
+    const int n = (int)std::ceil(r + 1.f) - 1;
+    const int side = 2 * n + 1, blocks = (side + 7) / 8;
+    static std::vector<uint16_t> disc, sheet;
+    static float discRadius = -1.f;
+    if (discRadius != r) {
+        discRadius = r;
+        disc.assign((size_t)side * blocks * 8, 0);
+        for (int y = -n; y <= n; y++)
+            for (int x = -n; x <= n; x++) {
+                const float cover = r + 1.f - std::sqrt((float)(x * x + y * y));
+                disc[(size_t)(y + n) * blocks * 8 + x + n] =
+                    (uint16_t)(std::max(0.f, std::min(1.f, cover)) * 256.f);
+            }
+    }
+    const size_t stride = (size_t)w + blocks * 8;
+    sheet.assign(stride * (h + 2 * n), 0);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const int v = in[(size_t)y * w + x];
+            if (!v) continue;
+            // Pixels inside a covered area reach nothing its border does not. The
+            // sheet's own edge is no border: a glyph has more empty pixels around
+            // it than the disc reaches, and those are all covered or all clear.
+            const uint8_t *at = &in[(size_t)y * w + x];
+            if (!g_outlineEdge && (x == 0 || y == 0 || x == w - 1 || y == h - 1)) {
+                // the old way: every pixel of the edge spreads
+            } else if ((x == 0 || at[-1] >= v) && (x == w - 1 || at[1] >= v) &&
+                (y == 0 || at[-w] >= v) && (y == h - 1 || at[w] >= v)) continue;
+            const uint16_t *k = disc.data();
+            uint16_t *row = &sheet[(size_t)y * stride + x];
+            for (int j = 0; j < side; j++, row += stride)
+                for (int i = 0; i < blocks; i++, k += 8) {
+                    Eight c, o;
+                    std::memcpy(&c, k, sizeof c);
+                    std::memcpy(&o, row + i * 8, sizeof o);
+                    c = (c * (uint16_t)v) >> 8;   // at most 255 * 256
+                    o = c > o ? c : o;
+                    std::memcpy(row + i * 8, &o, sizeof o);
+                }
+        }
+    out.resize((size_t)w * h);
+    for (int y = 0; y < h; y++) {
+        const uint16_t *row = &sheet[(size_t)(y + n) * stride + n];
+        for (int x = 0; x < w; x++)
+            out[(size_t)y * w + x] = std::max(in[(size_t)y * w + x], (uint8_t)row[x]);
+    }
+}
+
+// The outline of a glyph of `pack`: everything within half the line width of
+// its edge, on both sides, as strokeText draws it.
+const OutlinePack::Cell *outlinedGlyph(const GlyphPack &pack, OutlinePack &o, uint32_t cp,
+                                       const stbtt_packedchar &g) {
+    auto it = o.cells.find(cp);
+    if (it != o.cells.end()) return &it->second;
+    ScopeUs timer(g_stats.outlineUs);
+    OutlinePack::Cell cell;
+    const int gw = g.x1 - g.x0, gh = g.y1 - g.y0;
+    cell.w = gw + 2 * o.pad;
+    cell.h = gh + 2 * o.pad;
+    if (gw <= 0 || gh <= 0) return nullptr;
+    if (o.x + cell.w > o.atlasW) { o.x = 0; o.y += o.rowH + 1; o.rowH = 0; }
+    if (o.bitmap.empty() || o.y + cell.h > o.atlasH || cell.w > o.atlasW) {
+        // Full: start again, larger up to a cap. Outlines come back as drawn.
+        if (!o.bitmap.empty() && o.atlasH < 2048) o.atlasW = o.atlasH = o.atlasH * 2;
+        if (cell.w > o.atlasW || cell.h > o.atlasH) return nullptr;
+        o.bitmap.assign((size_t)o.atlasW * o.atlasH, 0);
+        o.cells.clear();
+        o.x = o.y = o.rowH = 0;
+        o.rebuilt = true;
+    }
+    cell.x = o.x;
+    cell.y = o.y;
+    o.x += cell.w + 1;
+    o.rowH = std::max(o.rowH, cell.h);
+
+    const size_t count = (size_t)cell.w * cell.h;
+    static std::vector<uint8_t> in, outer, inner;
+    in.assign(count, 0);
+    for (int y = 0; y < gh; y++)
+        std::memcpy(&in[(size_t)(y + o.pad) * cell.w + o.pad],
+                    &pack.bitmap[(size_t)(g.y0 + y) * pack.atlasW + g.x0], (size_t)gw);
+    spread(in, outer, cell.w, cell.h, o.radius);
+    for (uint8_t &v : in) v = (uint8_t)(255 - v);
+    spread(in, inner, cell.w, cell.h, o.radius);
+    for (int y = 0; y < cell.h; y++)
+        for (int x = 0; x < cell.w; x++) {
+            const size_t i = (size_t)y * cell.w + x;
+            o.bitmap[(size_t)(cell.y + y) * o.atlasW + cell.x + x] = std::min(outer[i], inner[i]);
+        }
+    if (o.dirtyY1 <= o.dirtyY0) { o.dirtyY0 = cell.y; o.dirtyY1 = cell.y + cell.h; }
+    o.dirtyY0 = std::min(o.dirtyY0, cell.y);
+    o.dirtyY1 = std::max(o.dirtyY1, cell.y + cell.h);
+    return &o.cells.emplace(cp, cell).first->second;
+}
+
+// Points the run at a pack's bitmap and says which rows are new.
+template <class Pack> void useAtlas(TextRun &out, Pack &pack) {
+    out.atlasPixels = pack.bitmap.data();
+    out.atlasWidth = pack.atlasW;
+    out.atlasHeight = pack.atlasH;
+    if (pack.rebuilt) {
+        pack.version += 2;   // not consecutive: the whole atlas is uploaded
+        pack.rebuilt = false;
+    } else if (pack.dirtyY1 > pack.dirtyY0) {
+        pack.version += 1;
+    }
+    out.atlasVersion = pack.version;
+    out.dirtyY0 = pack.dirtyY0;
+    out.dirtyY1 = pack.dirtyY1;
+    pack.dirtyY0 = pack.dirtyY1 = 0;
 }
 
 struct ResolvedFont {
@@ -2134,6 +3580,18 @@ ResolvedFont resolveFont(const std::string &fontStr) {
                 if (a != b) { eq = false; break; }
             }
             if (eq) return &kv.second;
+        }
+        auto lower = [](std::string s) {
+            for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+            return s;
+        };
+        auto declared = g_declaredFonts.find(lower(name));
+        if (declared != g_declaredFonts.end()) {
+            const std::string path = declared->second;
+            g_declaredFonts.erase(declared);
+            loadFont(name, path);
+            it = g_fonts.find(name);
+            if (it != g_fonts.end()) return &it->second;
         }
         return nullptr;
     };
@@ -2215,22 +3673,12 @@ static inline void scalarBlendOver1(RGBA &dst, uint32_t cov,
 }
 
 void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
-                  float maxWidth, bool stroke, bool overrideColors,
-                  RGBA firstCol, bool hasSecond, RGBA secondCol) {
+                  float maxWidth, bool stroke, const RGBA *color) {
+    settleRepaint();
     if (effects::active(c->state)) {
-        if (hasSecond) {
-            const float prevAlpha = c->state.globalAlpha;
-            c->state.globalAlpha = 1.f;
-            if (!effects::text(c, text, x, y, maxWidth, true))
-                drawTextImpl(c, text, x, y, maxWidth, true, true, firstCol, false, {});
-            c->state.globalAlpha = prevAlpha;
-            if (!effects::text(c, text, x, y, maxWidth, false))
-                drawTextImpl(c, text, x, y, maxWidth, false, true, secondCol, false, {});
-            return;
-        }
         if (effects::text(c, text, x, y, maxWidth, stroke)) return;
     }
-    g_stats.textCalls += hasSecond ? 2 : 1;
+    g_stats.textCalls++;
     c->version++;
 
     // A canvas stored at render scale (e.g. 0.756 to fit a 960x720 game on
@@ -2243,33 +3691,21 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
     TextRun run;
     if (!buildTextRun(c, text, x, y, maxWidth, stroke, run, rasterScale))
         return;
-    if (overrideColors) run.color = firstCol;
+    if (color) run.color = *color;
 
     if (g_backend && g_backend->drawText(c, run)) {
         g_stats.gpuText++;
-        if (hasSecond) {
-            run.color = secondCol;
-            if (g_backend->drawText(c, run)) {
-                g_stats.gpuText++;
-                c->dirty = true;
-                return;
-            }
-            // Fall through for second pass only if GPU rejected the second draw.
-            overrideColors = true;
-            firstCol = secondCol;
-            hasSecond = false;
-        } else {
-            c->dirty = true;
-            return;
-        }
+        storeBlank(c, false);
+        c->dirty = true;
+        return;
     }
     if (rasterScale != 1.f) {
         if (!buildTextRun(c, text, x, y, maxWidth, stroke, run, 1.f))
             return;
-        if (overrideColors) run.color = firstCol;
+        if (color) run.color = *color;
     }
 
-    syncToCpu(c);
+    if (!syncToCpu(c)) return;
     const CanvasStyle &s = c->state;
     const bool fastOver = (s.gco == dom::Gco::SOURCE_OVER);
     const int cw = c->width, ch = c->height;
@@ -2283,23 +3719,22 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
     const bool fastSpan = fastOver;
 
     const uint32_t sr1 = baseCol.r, sg1 = baseCol.g, sb1 = baseCol.b, saBase1 = baseCol.a;
-    const uint32_t sr2 = secondCol.r, sg2 = secondCol.g, sb2 = secondCol.b, saBase2 = secondCol.a;
 #ifdef __ARM_NEON
     const uint8x8_t vr1 = vdup_n_u8(baseCol.r);
     const uint8x8_t vg1 = vdup_n_u8(baseCol.g);
     const uint8x8_t vb1 = vdup_n_u8(baseCol.b);
     const uint8x8_t va1 = vdup_n_u8(baseCol.a);
     const bool opaque1 = (baseCol.a == 255u);
-    const uint8x8_t vr2 = vdup_n_u8(secondCol.r);
-    const uint8x8_t vg2 = vdup_n_u8(secondCol.g);
-    const uint8x8_t vb2 = vdup_n_u8(secondCol.b);
-    const uint8x8_t va2 = vdup_n_u8(secondCol.a);
-    const bool opaque2 = (secondCol.a == 255u);
 #endif
 
     for (const TextGlyph &glyph : run.glyphs) {
-        const int x0 = (int)glyph.x0, y0 = (int)glyph.y0;
-        const int x1 = (int)glyph.x1, y1 = (int)glyph.y1;
+        // The pixels whose centre is inside the quad, each sampled at that
+        // centre. Cutting the corners to whole pixels moved every glyph by a
+        // different part of a pixel (small dots fell between two rows).
+        const float qw = glyph.x1 - glyph.x0, qh = glyph.y1 - glyph.y0;
+        if (!(qw > 0.f) || !(qh > 0.f)) continue;
+        const int x0 = (int)std::ceil(glyph.x0 - 0.5f), y0 = (int)std::ceil(glyph.y0 - 0.5f);
+        const int x1 = (int)std::ceil(glyph.x1 - 0.5f), y1 = (int)std::ceil(glyph.y1 - 0.5f);
         const int gw = x1 - x0, gh = y1 - y0;
         if (gw <= 0 || gh <= 0) continue;
 
@@ -2312,12 +3747,12 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
 
             // Fixed-point 16.16 atlas coordinates: eliminates per-pixel float
             // divides and software integer divides on ARMv7.
-            const float uStepF = (glyph.u1 - glyph.u0) * aw / (float)gw;
-            const float vStepF = (glyph.v1 - glyph.v0) * ah / (float)gh;
+            const float uStepF = (glyph.u1 - glyph.u0) * aw / qw;
+            const float vStepF = (glyph.v1 - glyph.v0) * ah / qh;
             const int32_t uStep = (int32_t)(uStepF * 65536.0f);
             const int32_t vStep = (int32_t)(vStepF * 65536.0f);
-            const int32_t uBase = (int32_t)((glyph.u0 * aw + (rx0 - x0 + 0.5f) * uStepF) * 65536.0f);
-            int32_t vCur = (int32_t)((glyph.v0 * ah + (ry0 - y0 + 0.5f) * vStepF) * 65536.0f);
+            const int32_t uBase = (int32_t)((glyph.u0 * aw + (rx0 + 0.5f - glyph.x0) * uStepF) * 65536.0f);
+            int32_t vCur = (int32_t)((glyph.v0 * ah + (ry0 + 0.5f - glyph.y0) * vStepF) * 65536.0f);
 
             const int spanW = rx1 - rx0;
             const int spanH = ry1 - ry0;
@@ -2342,8 +3777,6 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
                         const uint8x8_t vcov = vld1_u8(aRow + i);
                         uint8x8x4_t dst = vld4_u8(reinterpret_cast<const uint8_t *>(dstRow + i));
                         neonBlendOver8(dst, vcov, vr1, vg1, vb1, va1, opaque1);
-                        if (hasSecond)
-                            neonBlendOver8(dst, vcov, vr2, vg2, vb2, va2, opaque2);
                         vst4_u8(reinterpret_cast<uint8_t *>(dstRow + i), dst);
                     }
 #endif
@@ -2352,8 +3785,6 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
                         if (!cov) continue;
                         RGBA &dst = dstRow[i];
                         scalarBlendOver1(dst, cov, sr1, sg1, sb1, saBase1);
-                        if (hasSecond)
-                            scalarBlendOver1(dst, cov, sr2, sg2, sb2, saBase2);
                     }
                 }
                 continue;
@@ -2372,8 +3803,6 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
                     if (!cov) continue;
                     RGBA &dst = rowPtr[dxx];
                     scalarBlendOver1(dst, cov, sr1, sg1, sb1, saBase1);
-                    if (hasSecond)
-                        scalarBlendOver1(dst, cov, sr2, sg2, sb2, saBase2);
                 }
             }
             continue;
@@ -2387,8 +3816,8 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
                 if (dxx < 0 || dxx >= cw || !insideClip(c, dxx, dyy))
                     continue;
 
-                const float u = glyph.u0 + (glyph.u1 - glyph.u0) * (i + 0.5f) / gw;
-                const float v = glyph.v0 + (glyph.v1 - glyph.v0) * (j + 0.5f) / gh;
+                const float u = glyph.u0 + (glyph.u1 - glyph.u0) * (dxx + 0.5f - glyph.x0) / qw;
+                const float v = glyph.v0 + (glyph.v1 - glyph.v0) * (dyy + 0.5f - glyph.y0) / qh;
                 int au = (int)(u * aw);
                 int av = (int)(v * ah);
                 au = std::max(0, std::min(aw - 1, au));
@@ -2398,12 +3827,7 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
 
                 RGBA col = baseCol;
                 col.a = (uint8_t)textMul255u(col.a, coverage);
-                blendPixel(px(c, dxx, dyy), col, s.gco);
-                if (hasSecond) {
-                    RGBA col2 = secondCol;
-                    col2.a = (uint8_t)textMul255u(col2.a, coverage);
-                    blendPixel(px(c, dxx, dyy), col2, s.gco);
-                }
+                blendPixel(px(c, dxx, dyy), col, cpuGco(c));
             }
         }
     }
@@ -2412,7 +3836,7 @@ void drawTextImpl(dom::Canvas *c, const std::string &text, float x, float y,
 
 void drawTextCommon(dom::Canvas *c, const std::string &text, float x, float y,
                     float maxWidth, bool stroke) {
-    drawTextImpl(c, text, x, y, maxWidth, stroke, false, {}, false, {});
+    drawTextImpl(c, text, x, y, maxWidth, stroke, nullptr);
 }
 } // namespace
 
@@ -2424,7 +3848,12 @@ void strokeText(dom::Canvas *c, const std::string &text, float x, float y, float
 }
 void drawTextFused(dom::Canvas *c, const std::string &text, float x, float y,
                    float maxWidth, dom::RGBA strokeCol, dom::RGBA fillCol) {
-    drawTextImpl(c, text, x, y, maxWidth, true, true, strokeCol, true, fillCol);
+    // Stock MV strokes at full opacity and only fills with the context's.
+    const float alpha = c->state.globalAlpha;
+    c->state.globalAlpha = 1.f;
+    drawTextImpl(c, text, x, y, maxWidth, true, &strokeCol);
+    c->state.globalAlpha = alpha;
+    drawTextImpl(c, text, x, y, maxWidth, false, &fillCol);
 }
 
 float measureText(dom::Canvas *c, const std::string &text) {
@@ -2435,13 +3864,16 @@ float measureText(dom::Canvas *c, const std::string &text) {
     float extraEm = 0.f;
     for (size_t i = 0; i < text.size();) {
         const uint32_t cp = nextCodepoint(text, i);
-        if (cp >= 32 && cp <= 126) { totalAdv += rf.atlas->hAdvance[cp - 32]; continue; }
+        if (rf.atlas->ownAscii(cp)) { totalAdv += rf.atlas->hAdvance[cp - 32]; continue; }
         if (cp < 32) continue;
         const float em = advanceEm(*rf.atlas, cp);
         if (em == em) extraEm += em;
     }
     return totalAdv * rf.emScale + extraEm * rf.size;
 }
+
+// Larger scaled letters are stretched from this size instead of packed anew.
+static constexpr float kMaxScaledGlyphPx = 128.f;
 
 bool buildTextRun(dom::Canvas *c, const std::string &text, float x, float y,
                   float maxWidth, bool stroke, TextRun &out, float rasterScale) {
@@ -2453,16 +3885,43 @@ bool buildTextRun(dom::Canvas *c, const std::string &text, float x, float y,
     // Quantize so nearby scales share one atlas.
     const float rs = rasterScale < 0.99f
         ? std::max(0.25f, std::round(rasterScale * 64.f) / 64.f) : 1.f;
-    GlyphPack *pack = getPackForAtlas(*rf.atlas, s.font.c_str(), size * rs);
+    // scale() makes the letters larger or smaller too (PIXI.Text draws that way
+    // for a resolution other than 1). They are packed near the size they are
+    // drawn at, in steps so an animated scale does not need a pack per frame.
+    // Turned or mirrored text still keeps upright letters of the plain size.
+    float kx = 1.f, ky = 1.f, kr = 1.f;
+    if (s.hasTransform && s.m01 == 0.f && s.m10 == 0.f && s.m00 > 0.f && s.m11 > 0.f) {
+        kx = s.m00;
+        ky = s.m11;
+        kr = std::max(0.25f, std::ceil(ky * 4.f - 0.01f) / 4.f);
+        if (size * rs * kr > kMaxScaledGlyphPx)
+            kr = std::max(std::min(1.f, ky), kMaxScaledGlyphPx / (size * rs));
+    }
+    const float em = size * rs * kr;   // letter size in the pack
+    GlyphPack *pack = getPackForAtlas(*rf.atlas, s.font.c_str(), em);
     if (!pack) return false;
+    OutlinePack *outline = nullptr;
+    if (stroke) {
+        const int width = std::max(1, (int)std::lround(s.lineWidth * rs * kr * 8.f));
+        outline = &pack->outlines[width];
+        outline->radius = width / 16.f * pack->over;
+        // Whole pixels, so that the outline and the letter round alike.
+        outline->pad = ((int)std::ceil(outline->radius) / pack->over + 1) * pack->over;
+    }
 
     float penX = x;
     float baseline = y;
-    if (s.textAlign == "center") penX -= measureText(c, text) / 2;
-    else if (s.textAlign == "right") penX -= measureText(c, text);
+    // Text wider than maxWidth is squeezed to it, as browsers do.
+    float width = 0.f, squeeze = 1.f;
+    if (maxWidth > 0.f || s.textAlign == "center" || s.textAlign == "right")
+        width = measureText(c, text);
+    if (maxWidth > 0.f && width > maxWidth + 0.01f) {
+        squeeze = maxWidth / width;
+        width = maxWidth;
+    }
+    if (s.textAlign == "center") penX -= width / 2;
+    else if (s.textAlign == "right") penX -= width;
 
-    // Preserve the reference renderer's current transform behavior: it
-    // transforms the text origin rather than every glyph corner.
     if (s.hasTransform) {
         const float tx = s.m00 * penX + s.m10 * baseline + s.m02;
         const float ty = s.m01 * penX + s.m11 * baseline + s.m12;
@@ -2479,26 +3938,37 @@ bool buildTextRun(dom::Canvas *c, const std::string &text, float x, float y,
     out.glyphs.reserve(text.size());
 
     // Walk the pen in raster (target) pixels, emit quads in canvas pixels.
+    // gx, gy: how much larger a packed letter is drawn than it was packed.
     const float inv = 1.f / rs;
-    float rx = penX * rs, ry = baseline * rs;
+    const float gx = squeeze * (kx / kr), gy = ky / kr;
+    // Browsers put the baseline of upright text on a whole pixel row. Between
+    // two rows the flat strokes are spread over both, and a pixel-font plugin
+    // that clears every faint pixel then removes them (#103).
+    float rx = penX * rs, ry = std::floor(baseline * rs + 0.5f);
+    const float rowY = ry * inv;
     // Pack any new characters first. A full atlas restarts and drops glyphs
     // packed before it, so a second pass puts back this text's ones.
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0; i < text.size();) {
             const uint32_t cp = nextCodepoint(text, i);
-            if (cp > 126) packedGlyph(*rf.atlas, *pack, cp);
+            const stbtt_packedchar *g = rf.atlas->ownAscii(cp) ? asciiGlyph(*rf.atlas, *pack, cp)
+                                      : cp > ' ' ? packedGlyph(*rf.atlas, *pack, cp) : nullptr;
+            if (outline && g) outlinedGlyph(*pack, *outline, cp, *g);
         }
     }
     for (size_t i = 0; i < text.size();) {
         const uint32_t cp = nextCodepoint(text, i);
         stbtt_aligned_quad q;
-        if (cp >= 32 && cp <= 126) {
+        if (rf.atlas->ownAscii(cp)) {
             stbtt_GetPackedQuad(pack->chars, pack->atlasW, pack->atlasH,
                                 (int)cp - 32, &rx, &ry, &q, 0);
-        } else if (cp > 126) {
+        } else if (cp >= 32) {
             auto it = pack->extra.find(cp);
             if (it == pack->extra.end()) {
-                // No font has it: advance like the measurement does (nothing).
+                // A space the font lacks, or a character no font has: move on
+                // by what the measurement counts.
+                const float adv = advanceEm(*rf.atlas, cp);
+                if (adv == adv) rx += adv * em;
                 continue;
             }
             stbtt_GetPackedQuad(&it->second, pack->atlasW, pack->atlasH, 0, &rx, &ry, &q, 0);
@@ -2506,24 +3976,23 @@ bool buildTextRun(dom::Canvas *c, const std::string &text, float x, float y,
             continue;
         }
         if (q.x1 <= q.x0 || q.y1 <= q.y0) continue;
+        if (outline) {
+            auto it = outline->cells.find(cp);
+            if (it == outline->cells.end()) continue;
+            const OutlinePack::Cell &o = it->second;
+            const float border = (float)outline->pad / pack->over;
+            q.x0 -= border; q.y0 -= border; q.x1 += border; q.y1 += border;
+            q.s0 = (float)o.x / outline->atlasW; q.s1 = (float)(o.x + o.w) / outline->atlasW;
+            q.t0 = (float)o.y / outline->atlasH; q.t1 = (float)(o.y + o.h) / outline->atlasH;
+        }
         out.glyphs.push_back({
-            q.x0 * inv, q.y0 * inv, q.x1 * inv, q.y1 * inv,
+            penX + (q.x0 * inv - penX) * gx, gy == 1.f ? q.y0 * inv : rowY + (q.y0 * inv - rowY) * gy,
+            penX + (q.x1 * inv - penX) * gx, gy == 1.f ? q.y1 * inv : rowY + (q.y1 * inv - rowY) * gy,
             q.s0, q.t0, q.s1, q.t1
         });
     }
-    out.atlasPixels = pack->bitmap.data();
-    out.atlasWidth = pack->atlasW;
-    out.atlasHeight = pack->atlasH;
-    if (pack->rebuilt) {
-        pack->version += 2;   // not consecutive: the whole atlas is uploaded
-        pack->rebuilt = false;
-    } else if (pack->dirtyY1 > pack->dirtyY0) {
-        pack->version += 1;
-    }
-    out.atlasVersion = pack->version;
-    out.dirtyY0 = pack->dirtyY0;
-    out.dirtyY1 = pack->dirtyY1;
-    pack->dirtyY0 = pack->dirtyY1 = 0;
+    if (outline) useAtlas(out, *outline);
+    else useAtlas(out, *pack);
     return true;
 }
 
@@ -2898,7 +4367,7 @@ void rasterizeTriangles(dom::Canvas *c, const std::vector<float> &tris, RGBA col
     for (int y = y0; y <= y1; ++y)
         for (int x = x0; x <= x1; ++x)
             if (mask[(size_t)(y - y0) * w + (x - x0)] && insideClip(c, x, y))
-                blendPixel(px(c, x, y), color, c->state.gco);
+                blendPixel(px(c, x, y), color, cpuGco(c));
 }
 } // namespace
 
@@ -3096,6 +4565,7 @@ void closePath(dom::Canvas *c) {
 }
 
 void fillPath(dom::Canvas *c, bool evenOdd) {
+    settleRepaint();
     g_stats.pathCalls++;
     dom::CanvasStyle &s0 = c->state;
     normalizePath(s0);
@@ -3103,14 +4573,30 @@ void fillPath(dom::Canvas *c, bool evenOdd) {
     s0.fillEvenOdd = evenOdd;
     if (effects::active(s0) && effects::fillPath(c, evenOdd)) return;
     c->version++;
-    if (g_backend && g_backend->fillPath(c)) {
+    // Pixi 5 fills with a pattern of one colour. The GPU takes the colour.
+    RGBA plain;
+    const bool onePattern = g_plainPaths && g_backend && plainPattern(s0, plain);
+    const RGBA fill = {s0.fillR, s0.fillG, s0.fillB, s0.fillA};
+    const bool gradient = s0.hasGradientFill;
+    if (onePattern) {
+        const RGBA colour = straightPixel(plain);
+        s0.hasPatternFill = s0.hasGradientFill = false;
+        s0.fillR = colour.r; s0.fillG = colour.g; s0.fillB = colour.b; s0.fillA = colour.a;
+    }
+    const bool onGpu = g_backend && g_backend->fillPath(c);
+    if (onePattern) {
+        s0.hasPatternFill = true; s0.hasGradientFill = gradient;
+        s0.fillR = fill.r; s0.fillG = fill.g; s0.fillB = fill.b; s0.fillA = fill.a;
+    }
+    if (onGpu) {
         g_stats.gpuPath++;
+        storeBlank(c, false);
         c->dirty = true;
         return;
     }
-    syncToCpu(c);
-    if (c->state.hasPatternFill && c->state.patternCanvas)
-        syncToCpu(c->state.patternCanvas);
+    if (!syncToCpu(c)) return;
+    if (c->state.hasPatternFill && c->state.patternCanvas && !syncToCpu(c->state.patternCanvas))
+        return;
     std::vector<std::vector<Pt>> polys;
     devicePolygons(c->state, polys);
     if (polys.empty()) return;
@@ -3125,6 +4611,67 @@ void fillPath(dom::Canvas *c, bool evenOdd) {
     const CanvasStyle &s = c->state;
     const int y0 = std::max(0, (int)std::floor(minY)), y1 = std::min(c->height - 1, (int)std::ceil(maxY));
     const int x0 = std::max(0, (int)std::floor(minX)), x1 = std::min(c->width - 1, (int)std::ceil(maxX));
+    if (g_fastPixels && x0 <= x1) {
+        // insidePolygons for a whole row at once: where the row meets an edge
+        // is the same for all its pixels. Asking for each pixel cost pixels x
+        // edges (#130: 285 ms a frame for one shadow).
+        RGBA solid = {s.fillR, s.fillG, s.fillB, s.fillA}, one;
+        // Pixi's canvas Graphics fill with a pattern of one colour: the pattern
+        // was looked up and blended for each of the 160,000 pixels of a shadow
+        // (#130: 115 ms a frame).
+        const bool onePattern = g_plainPaths && plainPattern(s, one);
+        const bool plain = onePattern || (!s.hasPatternFill && !s.hasGradientFill);
+        if (onePattern) solid = straightPixel(one);
+        solid.a = uint8_t(solid.a * s.globalAlpha);
+        const bool covers = plain && solid.a == 255 && s.gco == dom::Gco::SOURCE_OVER && !s.clipping;
+        static std::vector<std::pair<float, int>> meets;
+        for (int j = y0; j <= y1; j++) {
+            const float y = j + 0.5f;
+            int winding = 0;
+            meets.clear();
+            for (const auto &poly : polys) {
+                const size_t n = poly.size();
+                for (size_t k = 0; k < n; ++k) {
+                    const Pt &a = poly[k], &b = poly[k + 1 < n ? k + 1 : 0];
+                    if ((a.y <= y) == (b.y <= y)) continue;
+                    const float xi = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x);
+                    if (!(xi > x0 + 0.5f)) continue;   // left of every pixel asked for
+                    const int way = b.y > a.y ? 1 : -1;
+                    meets.emplace_back(xi, way);
+                    winding += way;
+                }
+            }
+            if (meets.empty()) continue;
+            std::sort(meets.begin(), meets.end());
+            RGBA *row = &px(c, 0, j);
+            size_t next = 0;
+            for (int i = x0; i <= x1;) {
+                while (next < meets.size() && !(i + 0.5f < meets[next].first)) winding -= meets[next++].second;
+                if (next == meets.size()) break;   // nothing right of here
+                // Up to the next meeting every pixel is on the same side.
+                int end = i + 1;
+                while (end <= x1 && end + 0.5f < meets[next].first) ++end;
+                if (evenOdd ? (winding & 1) != 0 : winding != 0) {
+                    if (covers) {
+                        std::fill(row + i, row + end, solid);
+                    } else {
+                        for (int k = i; k < end; ++k) {
+                            if (!insideClip(c, k, j)) continue;
+                            RGBA col = solid;
+                            if (!plain) {
+                                col = fillColorAt(c, k + s.devOffX, j + s.devOffY);
+                                col.a = uint8_t(col.a * s.globalAlpha);
+                            }
+                            blendPixel(row[k], col, cpuGco(c));
+                        }
+                    }
+                }
+                i = end;
+            }
+        }
+        cpuModified(c);
+        return;
+    }
     for (int j = y0; j <= y1; j++) {
         for (int i = x0; i <= x1; i++) {
             if (!insideClip(c, i, j)) continue;
@@ -3132,7 +4679,7 @@ void fillPath(dom::Canvas *c, bool evenOdd) {
             // Paths sample gradients and patterns at device pixels.
             RGBA col = fillColorAt(c, i + s.devOffX, j + s.devOffY);
             col.a = uint8_t(col.a * s.globalAlpha);
-            blendPixel(px(c, i, j), col, s.gco);
+            blendPixel(px(c, i, j), col, cpuGco(c));
         }
     }
     cpuModified(c);
@@ -3175,6 +4722,7 @@ void buildStrokeTriangles(const dom::CanvasStyle &s, std::vector<float> &out) {
 }
 
 void strokePath(dom::Canvas *c) {
+    settleRepaint();
     g_stats.strokeCalls++;
     normalizePath(c->state);
     const CanvasStyle &s = c->state;
@@ -3184,11 +4732,12 @@ void strokePath(dom::Canvas *c) {
     c->version++;
     if (g_backend && g_backend->strokePath(c)) {
         g_stats.gpuStroke++;
+        storeBlank(c, false);
         c->dirty = true;
         return;
     }
 
-    syncToCpu(c);
+    if (!syncToCpu(c)) return;
     std::vector<float> tris;
     buildStrokeTriangles(s, tris);
     RGBA color = {s.strokeR, s.strokeG, s.strokeB, (uint8_t)(s.strokeA * s.globalAlpha)};

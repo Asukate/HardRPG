@@ -81,23 +81,48 @@ const NAMED_COLORS = {
     maroon: "#800000", olive: "#808000", navy: "#000080", purple: "#800080",
     teal: "#008080", orange: "#ffa500", pink: "#ffc0cb", brown: "#a52a2a"
 };
+const _hexCache = Object.create(null);
+let _hexCacheSize = 0;
 function toHexColor(spec) {
     if (typeof spec !== "string") return spec;
+    const noFast = typeof globalThis !== "undefined" && globalThis.__hrpgFlags && globalThis.__hrpgFlags.noRuntimeZeroAlloc;
+    if (!noFast) {
+        const len = spec.length;
+        if (len > 0) {
+            const c0 = spec.charCodeAt(0);
+            // #rgb / #rrggbb pass straight through without trim/toLowerCase/regex.
+            if (c0 === 35 && (len === 7 || len === 4)) return spec;
+            // rgba(...) passes straight through.
+            if (c0 === 114 && len >= 10 && spec.charCodeAt(1) === 103 &&
+                spec.charCodeAt(2) === 98 && spec.charCodeAt(3) === 97 && spec.charCodeAt(4) === 40) return spec;
+        }
+        const hit = _hexCache[spec];
+        if (hit !== undefined) return hit;
+    }
     const s = spec.trim().toLowerCase();
-    if (NAMED_COLORS[s]) return NAMED_COLORS[s];
-    let m = s.match(/^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/);
-    if (m) {
-        const hx = n => ("0" + Math.max(0, Math.min(255, +n)).toString(16)).slice(-2);
-        return "#" + hx(m[1]) + hx(m[2]) + hx(m[3]);
+    let res = spec;
+    if (NAMED_COLORS[s]) {
+        res = NAMED_COLORS[s];
+    } else {
+        let m = s.match(/^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/);
+        if (m) {
+            const hx = n => ("0" + Math.max(0, Math.min(255, +n)).toString(16)).slice(-2);
+            res = "#" + hx(m[1]) + hx(m[2]) + hx(m[3]);
+        } else {
+            m = s.match(/^#([0-9a-f]{8})$/);
+            if (m) {
+                const p = m[1];
+                const a = (parseInt(p.slice(6, 8), 16) / 255).toFixed(3);
+                res = "rgba(" + parseInt(p.slice(0, 2), 16) + "," + parseInt(p.slice(2, 4), 16) +
+                    "," + parseInt(p.slice(4, 6), 16) + "," + a + ")";
+            }
+        }
     }
-    m = s.match(/^#([0-9a-f]{8})$/);
-    if (m) {
-        const p = m[1];
-        const a = (parseInt(p.slice(6, 8), 16) / 255).toFixed(3);
-        return "rgba(" + parseInt(p.slice(0, 2), 16) + "," + parseInt(p.slice(2, 4), 16) +
-            "," + parseInt(p.slice(4, 6), 16) + "," + a + ")";
+    if (!noFast && _hexCacheSize < 256) {
+        _hexCache[spec] = res;
+        _hexCacheSize++;
     }
-    return spec; // #rgb / #rrggbb / rgba(...) pass through to native
+    return res; // #rgb / #rrggbb / rgba(...) pass through to native
 }
 const _nativeGetContext = nativeCanvasProto.getContext;
 function wrapGradient(grad) {

@@ -1,4 +1,5 @@
 #include "vita_mem.h"
+#include "vita_hurry.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #ifdef VITA
 #include <psp2/io/dirent.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <string>
 #include <unordered_set>
@@ -97,6 +99,10 @@ bool removeSlotLocked(uintptr_t addr, SceUID &uidOut, size_t &bytesOut) noexcept
 
 } // namespace
 
+#ifndef VITA
+HostKernel hostKernel;
+#endif
+
 void enableLargeAlloc(uintptr_t newlibLo, uintptr_t newlibHi) {
 #ifdef VITA
     if (g_mu < 0)
@@ -126,7 +132,7 @@ size_t kernelUserFreeBytes() noexcept {
     if (sceKernelGetFreeMemorySize(&info) < 0) return 0;
     return static_cast<size_t>(info.size_user);
 #else
-    return 0;
+    return hostKernel.freeBytes ? hostKernel.freeBytes() : 0;
 #endif
 }
 
@@ -134,6 +140,54 @@ size_t kernelUserHeadroomBytes() noexcept {
     const size_t freeB = kernelUserFreeBytes();
     return freeB > kKernelOsReserve ? (freeB - kKernelOsReserve) : 0;
 }
+
+bool inGameHeap(const void *p) noexcept {
+#ifdef VITA
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return a >= g_newlibLo.load(std::memory_order_relaxed) && a < g_newlibHi.load(std::memory_order_relaxed);
+#else
+    (void)p;
+    return false;
+#endif
+}
+
+#ifdef VITA
+static void *kernelBlock(size_t sz, size_t keep) noexcept {
+    if (kernelUserFreeBytes() < sz + keep) return nullptr;
+    SceUID uid = sceKernelAllocMemBlock("hrpg_big", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                                        static_cast<SceSize>(sz), nullptr);
+    if (uid < 0) return nullptr;
+    void *base = nullptr;
+    if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
+        sceKernelFreeMemBlock(uid);
+        return nullptr;
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t lo = g_newlibLo.load(std::memory_order_relaxed);
+    const uintptr_t hi = g_newlibHi.load(std::memory_order_relaxed);
+    if (addr >= lo && addr < hi) {
+        // Unexpected overlap with newlib range: refuse safely.
+        sceKernelFreeMemBlock(uid);
+        return nullptr;
+    }
+    const int own = vita_hurry::begin();
+    sceKernelLockMutex(g_mu, 1, nullptr);
+    const bool ok = (g_liveBlocks.load(std::memory_order_relaxed) < kMaxLargeBlocks) &&
+                    insertSlotLocked(addr, uid, sz);
+    sceKernelUnlockMutex(g_mu, 1);
+    vita_hurry::end(own);
+    if (!ok) {
+        sceKernelFreeMemBlock(uid);
+        return nullptr;
+    }
+    const size_t live = g_liveBytes.fetch_add(sz, std::memory_order_relaxed) + sz;
+    size_t peak = g_peakBytes.load(std::memory_order_relaxed);
+    while (live > peak && !g_peakBytes.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+    g_liveBlocks.fetch_add(1, std::memory_order_relaxed);
+    g_totalAllocs.fetch_add(1, std::memory_order_relaxed);
+    return base;
+}
+#endif
 
 void *allocLarge(size_t bytes) noexcept {
 #ifdef VITA
@@ -144,45 +198,11 @@ void *allocLarge(size_t bytes) noexcept {
     const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
     if (aligned < bytes) return nullptr; // overflow guard
 
-    auto tryAlloc = [&](size_t sz) -> void * {
-        if (kernelUserFreeBytes() < sz + kKernelOsReserve) return nullptr;
-        SceUID uid = sceKernelAllocMemBlock("hrpg_big", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
-                                            static_cast<SceSize>(sz), nullptr);
-        if (uid < 0) return nullptr;
-        void *base = nullptr;
-        if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
-            sceKernelFreeMemBlock(uid);
-            return nullptr;
-        }
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
-        const uintptr_t lo = g_newlibLo.load(std::memory_order_relaxed);
-        const uintptr_t hi = g_newlibHi.load(std::memory_order_relaxed);
-        if (addr >= lo && addr < hi) {
-            // Unexpected overlap with newlib range: refuse safely.
-            sceKernelFreeMemBlock(uid);
-            return nullptr;
-        }
-        sceKernelLockMutex(g_mu, 1, nullptr);
-        const bool ok = (g_liveBlocks.load(std::memory_order_relaxed) < kMaxLargeBlocks) &&
-                        insertSlotLocked(addr, uid, sz);
-        sceKernelUnlockMutex(g_mu, 1);
-        if (!ok) {
-            sceKernelFreeMemBlock(uid);
-            return nullptr;
-        }
-        const size_t live = g_liveBytes.fetch_add(sz, std::memory_order_relaxed) + sz;
-        size_t peak = g_peakBytes.load(std::memory_order_relaxed);
-        while (live > peak && !g_peakBytes.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
-        g_liveBlocks.fetch_add(1, std::memory_order_relaxed);
-        g_totalAllocs.fetch_add(1, std::memory_order_relaxed);
-        return base;
-    };
-
-    if (void *p = tryAlloc(aligned)) return p;
+    if (void *p = kernelBlock(aligned, kKernelOsReserve)) return p;
 
     // If kernel user pool is tight, trim non-destructive caches once and retry.
     if (reclaimCaches(aligned) > 0) {
-        if (void *p = tryAlloc(aligned)) return p;
+        if (void *p = kernelBlock(aligned, kKernelOsReserve)) return p;
     }
     return nullptr;
 #else
@@ -190,6 +210,39 @@ void *allocLarge(size_t bytes) noexcept {
     return nullptr;
 #endif
 }
+
+void *allocLast(size_t bytes, size_t keep) noexcept {
+#ifdef VITA
+    if (!g_enabled.load(std::memory_order_acquire) || !bytes) return nullptr;
+    const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
+    return aligned < bytes ? nullptr : kernelBlock(aligned, keep);
+#else
+    (void)bytes; (void)keep;
+    return nullptr;
+#endif
+}
+
+bool smallBlocks = true;
+void *allocSmall(size_t bytes) noexcept {
+#ifdef VITA
+    if (!smallBlocks || bytes < kSmallestBlock ||
+        g_liveBlocks.load(std::memory_order_relaxed) >= kMaxBlocksForSmall) return nullptr;
+    return allocLast(bytes, kKernelOsReserve);
+#else
+    (void)bytes;
+    return nullptr;
+#endif
+}
+
+#ifdef VITA
+bool holdsMutex(int id) noexcept {
+    SceKernelMutexInfo info;
+    std::memset(&info, 0, sizeof info);
+    info.size = sizeof info;
+    return id >= 0 && sceKernelGetMutexInfo(id, &info) >= 0 && info.currentCount > 0 &&
+           info.currentOwnerId == sceKernelGetThreadId();
+}
+#endif
 
 bool freeIfLarge(void *p) noexcept {
 #ifdef VITA
@@ -204,9 +257,11 @@ bool freeIfLarge(void *p) noexcept {
 
     SceUID uid = -1;
     size_t sz = 0;
+    const int own = vita_hurry::begin();
     sceKernelLockMutex(g_mu, 1, nullptr);
     const bool found = removeSlotLocked(addr, uid, sz);
     sceKernelUnlockMutex(g_mu, 1);
+    vita_hurry::end(own);
     if (!found) return false;
 
     sceKernelFreeMemBlock(uid);
@@ -219,37 +274,63 @@ bool freeIfLarge(void *p) noexcept {
 #endif
 }
 
+bool alwaysRoom = false;
+
+bool heapFits(size_t bytes) noexcept {
+    void *p = std::malloc(bytes);
+    // Without this the compiler drops malloc and free and assumes it worked.
+    __asm__ volatile("" : : "r"(p) : "memory");
+    std::free(p);
+    return p != nullptr;
+}
+
+size_t largestHeapBlock() noexcept {
+    size_t lo = 0, hi = (64u << 20) >> 14;
+    while (lo < hi) {
+        const size_t mid = (lo + hi + 1) / 2;
+        if (heapFits(mid << 14)) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo << 14;
+}
+
+static bool kernelFits(size_t bytes, size_t keep) noexcept {
+    const bool small = bytes < kLargeThreshold;
+#ifdef VITA
+    if (!g_enabled.load(std::memory_order_acquire) ||
+        g_liveBlocks.load(std::memory_order_relaxed) >= (small ? kMaxBlocksForSmall : kMaxLargeBlocks)) return false;
+#endif
+    if (bytes < kSmallestBlock || (small && !smallBlocks)) return false;
+    const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
+    return aligned >= bytes && kernelUserFreeBytes() >= aligned + keep;
+}
+
+// Asked many times while memory is short: emptying the caches again right after
+// it did not help only slows the game down.
+static bool reclaimIsDue(bool failed) noexcept {
+#ifdef VITA
+    static std::atomic<uint64_t> lastFail{0};
+    const uint64_t now = sceKernelGetProcessTimeWide();
+    if (failed) lastFail.store(now, std::memory_order_relaxed);
+    const uint64_t last = lastFail.load(std::memory_order_relaxed);
+    return !last || now - last >= 1000000u;
+#else
+    (void)failed;
+    return true;
+#endif
+}
+
 bool canAlloc(size_t bytes) noexcept {
-    if (bytes == 0) return true;
-#ifdef VITA
-    if (g_enabled.load(std::memory_order_acquire) && bytes >= kLargeThreshold &&
-        g_liveBlocks.load(std::memory_order_relaxed) < kMaxLargeBlocks) {
-        const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
-        if (aligned >= bytes && kernelUserFreeBytes() >= aligned + kKernelOsReserve)
-            return true;
-    }
-#endif
-    void *probe = std::malloc(bytes);
-    if (probe) {
-        std::free(probe);
-        return true;
-    }
-#ifdef VITA
-    if (reclaimCaches(bytes) > 0) {
-        if (g_enabled.load(std::memory_order_acquire) && bytes >= kLargeThreshold &&
-            g_liveBlocks.load(std::memory_order_relaxed) < kMaxLargeBlocks) {
-            const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
-            if (aligned >= bytes && kernelUserFreeBytes() >= aligned + kKernelOsReserve)
-                return true;
-        }
-        probe = std::malloc(bytes);
-        if (probe) {
-            std::free(probe);
-            return true;
-        }
-    }
-#endif
+    if (bytes == 0 || alwaysRoom) return true;
+    if (kernelFits(bytes, kKernelOsReserve) || heapFits(bytes)) return true;
+    if (!reclaimIsDue(false)) return false;
+    if (reclaimCaches(bytes) > 0 && (kernelFits(bytes, kKernelOsReserve) || heapFits(bytes))) return true;
+    reclaimIsDue(true);
     return false;
+}
+
+bool canAllocLast(size_t bytes) noexcept {
+    return canAlloc(bytes) || kernelFits(bytes, kLastReserve);
 }
 
 void registerReclaimHook(ReclaimFn fn) noexcept {
@@ -391,3 +472,14 @@ bool ux0DataMayExist(const char *path) noexcept {
 }
 
 } // namespace vita_mem
+
+#ifdef VITA
+// 1: `path` is a switch file (ux0:/data/*.flag) that was not there at the start.
+// Off with ux0:/data/runtime_look_for_flags.flag.
+extern "C" int hrpgNoSuchFlag(const char *path) {
+    const size_t n = path ? std::strlen(path) : 0;
+    if (n <= 5 || std::strcmp(path + n - 5, ".flag") != 0 || vita_mem::ux0DataMayExist(path)) return 0;
+    static const bool on = !vita_mem::ux0DataMayExist("ux0:/data/runtime_look_for_flags.flag");
+    return on;
+}
+#endif

@@ -12,6 +12,8 @@ namespace hostimpl {
 
 void setGameRoot(const std::string &root);
 const std::string &gameRoot();
+// What is wrong with the game's hardrpg.pak, or "".
+const char *packedProblem();
 
 } // namespace hostimpl
 } // namespace host

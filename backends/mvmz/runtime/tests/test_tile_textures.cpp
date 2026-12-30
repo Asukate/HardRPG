@@ -1,15 +1,30 @@
 // c++ -std=c++17 -I src tests/test_tile_textures.cpp
 #include "tile_textures.h"
+#undef NDEBUG
 #include <cassert>
 
 int main() {
     using namespace canvas2d;
-    std::vector<uint8_t> a(1276314, 42), b(a);
-    assert(sameEncodedTiles(a,b.data(),b.size()));
-    b.back() = 40;
-    assert(!sameEncodedTiles(a,b.data(),b.size()));
-    assert(!sameEncodedTiles(a,b.data(),b.size()-1));
-    assert(!sameEncodedTiles({}, nullptr, 0));
+    const auto bytes = [](std::vector<uint8_t> v) { return SharedBytes(std::move(v)); };
+    std::vector<uint8_t> v(1276314, 42);
+    const SharedBytes a = bytes(v), b = bytes(v);
+    assert(sameEncodedTiles(a, b));
+    v.back() = 40;
+    assert(!sameEncodedTiles(a, bytes(v)));
+    v.back() = 42; v.pop_back();
+    assert(!sameEncodedTiles(a, bytes(v)));
+    assert(!sameEncodedTiles({}, {}));
+    // Tiles without their blank parts count with what they hold.
+    {
+        TileTextures t, u;
+        t.take({5, 0}, {{8, 2, 16, 10}, {}}, 320);
+        assert(t.attributedBytes(4096) == 320 && t[1] == 0);
+        assert(t.box(0, 64, 32).x == 8 && t.box(1, 64, 32).w == 0);
+        u = t;
+        assert(u.attributedBytes(4096) == 160);
+        t.take({6});
+        assert(t.box(0, 64, 32).w == 64 && t.attributedBytes(4096) == 4096);
+    }
     for (int first=0; first<3; ++first) {
         TileTextures t[3];
         assert(t[0].empty() && t[0].attributedBytes(99)==0);

@@ -50,13 +50,9 @@ Mixer-thread text diagnostics are opt-in through
 `ux0:/data/audio_mixer_trace.flag`. Atomic audio counters remain available when
 the trace is disabled; normal playback avoids repeated mixer text output.
 
-Run `node vita-runtime/tests/native/mz_canvas_screen.js` to check Canvas screen
-brightness attenuation, draw ordering, renderer guards, and context restoration
-on failure. MZ screen fade commands use a WebGL ColorFilter; the Canvas adapter
-paints the corresponding black overlay over map/battle spritesets, below message
-windows. This restores brightness fades for opaque viewport scenes; arbitrary
-shader color tones, flash filters, and transparent filtered subtrees remain
-outside this adapter.
+Run `node tests/test_canvas_filters.js` to check the canvas versions of Pixi
+filters (`src/canvas_filters.js`): MZ's screen tint, flash and fades, sprite
+colours, blurs, glitch, and the restored renderer state after each.
 
 Run `node vita-runtime/tests/native/mz_canvas_tiles.js` for tile-cache invalidation,
 blend/opacity fallback, shared memory budget, failed-image recovery, and disposal.

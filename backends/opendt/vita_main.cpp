@@ -49,6 +49,9 @@
 
 int _newlib_heap_size_user = 96 * 1024 * 1024;
 
+// The in-game menu asks whether tap to walk works in this game: Dante 98 has none.
+int vitaTapToWalkStatus() { return -1; }
+
 namespace {
 constexpr const char *kRequest = "ux0:/data/hardrpg/selection.json";
 constexpr const char *kStats = "ux0:/data/hardrpg/reports/opendt-stats.txt";

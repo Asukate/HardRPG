@@ -23,6 +23,10 @@ for i,line in enumerate(lines):
 s=''.join(lines)
 old='int r = setup_render_target(&active_write_fb->target, active_write_fb->width, active_write_fb->height, MAX_SCENES_PER_FRAME);'
 assert s.count(old)==1;s=s.replace(old,old+failure,1)
+# A creation that failed can leave the address of a target that no longer exists:
+# the next draw would skip the creation and begin a scene on it.
+old='    fh_scene_error_log("CreateRenderTarget", result, w, h, *rt);\n'
+assert s.count(old)==1;s=s.replace(old,old+'    if (result) *rt = NULL;\n',1)
 old='\t\tupdate_scissor_test();\n\t}\n}'
 assert s.count(old)==1;s=s.replace(old,'\t\tupdate_scissor_test();\n\t}\n\treturn GL_TRUE;\n}',1)
 p.write_text(s)

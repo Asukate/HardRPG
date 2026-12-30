@@ -1,0 +1,235 @@
+patched pinned vitaGL dedicated FBO scenesPerFrame: 1 -> MAX_SCENES_PER_FRAME (8)
+scene-reset reentrancy state: patched
+scene-reset reentrancy guard: patched
+scene active-state end transition: patched
+display BeginScene active-state transition: patched
+FBO BeginScene active-state transition: patched
+scene-reset guard release: patched
+glFinish reentrancy guard: patched
+pool capacities: patched
+shared RT GC guard: patched
+plain RT GC guard: patched
+framebuffer allocation guard: patched
+scene reentrancy/state fix: patched
+vitaGL texture replacement OOM guards verified
+vitaGL allocation collection waits: ready
+vitaGL: shared hidden depth surface patched
+vitaGL: texture RAM preference patched
+vitaGL: render targets kept for reuse
+vitaGL spill pool: patched
+make: Entering directory '/ws/vitaGL'
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/blending.o source/blending.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/buffers.o source/buffers.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/custom_shaders.o source/custom_shaders.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/debug.o source/debug.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/display_lists.o source/display_lists.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/draw.o source/draw.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/egl.o source/egl.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/ffp.o source/ffp.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/framebuffers.o source/framebuffers.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/get_info.o source/get_info.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/gxm.o source/gxm.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/lookup.o source/lookup.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/matrices.o source/matrices.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/misc.o source/misc.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/splashscreen.o source/splashscreen.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/tests.o source/tests.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/texture_callbacks.o source/texture_callbacks.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/textures.o source/textures.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/vgl.o source/vgl.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/utils/atitc_utils.o source/utils/atitc_utils.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/utils/eac_utils.o source/utils/eac_utils.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/utils/etc1_utils.o source/utils/etc1_utils.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/utils/etc_utils.o source/utils/etc_utils.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/utils/glsl_utils.o source/utils/glsl_utils.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/utils/gpu_utils.o source/utils/gpu_utils.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/utils/gxm_utils.o source/utils/gxm_utils.c
+arm-vita-eabi-gcc -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN   -c -o source/utils/mem_utils.o source/utils/mem_utils.c
+arm-vita-eabi-g++ -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN -fexceptions -std=gnu++11 -Wno-write-strings   -c -o source/utils/texture_swizzler.o source/utils/texture_swizzler.cpp
+cc1plus: warning: command-line option '-Wno-incompatible-pointer-types' is valid for C/ObjC but not for C++
+arm-vita-eabi-g++ -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN -fexceptions -std=gnu++11 -Wno-write-strings   -c -o source/utils/preprocessor/expression.o source/utils/preprocessor/expression.cpp
+cc1plus: warning: command-line option '-Wno-incompatible-pointer-types' is valid for C/ObjC but not for C++
+arm-vita-eabi-g++ -g -Wl,-q -O3 -ffast-math -mtune=cortex-a9 -mfpu=neon -Wno-incompatible-pointer-types -Wno-stringop-overflow -mfp16-format=ieee -DVGL_GIT_HASH='"e8f01bf"' -DSKIP_ERROR_HANDLING -DSKIP_SPLASHSCREEN -fexceptions -std=gnu++11 -Wno-write-strings   -c -o source/utils/preprocessor/preprocessor.o source/utils/preprocessor/preprocessor.cpp
+cc1plus: warning: command-line option '-Wno-incompatible-pointer-types' is valid for C/ObjC but not for C++
+arm-vita-eabi-gcc-ar -rc libvitaGL.a source/blending.o source/buffers.o source/custom_shaders.o source/debug.o source/display_lists.o source/draw.o source/egl.o source/ffp.o source/framebuffers.o source/get_info.o source/gxm.o source/lookup.o source/matrices.o source/misc.o source/splashscreen.o source/tests.o source/texture_callbacks.o source/textures.o source/vgl.o source/utils/atitc_utils.o source/utils/eac_utils.o source/utils/etc1_utils.o source/utils/etc_utils.o source/utils/glsl_utils.o source/utils/gpu_utils.o source/utils/gxm_utils.o source/utils/mem_utils.o source/utils/texture_swizzler.o source/utils/preprocessor/expression.o source/utils/preprocessor/preprocessor.o
+make: Leaving directory '/ws/vitaGL'
+-- The CXX compiler identification is GNU 15.2.0
+-- The C compiler identification is GNU 15.2.0
+-- The ASM compiler identification is GNU
+-- Found assembler: /usr/local/vitasdk/bin/arm-vita-eabi-gcc
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/local/vitasdk/bin/arm-vita-eabi-g++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/local/vitasdk/bin/arm-vita-eabi-gcc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Configuring done (0.8s)
+-- Generating done (0.0s)
+CMake Warning:
+  Manually-specified variables were not used by the project:
+
+    FH_HARDWARE_BUILD
+
+
+-- Build files have been written to: /ws/build
+[  1%] Building CXX object CMakeFiles/runtime.dir/src/svg_image.cpp.obj
+[  3%] Building CXX object CMakeFiles/runtime.dir/src/canvas_encode.cpp.obj
+[  5%] Building CXX object CMakeFiles/runtime.dir/src/canvas2d.cpp.obj
+[  6%] Building CXX object CMakeFiles/runtime.dir/src/apng_player.cpp.obj
+[  8%] Building C object CMakeFiles/vitashark_compat.dir/third_party/vitashark/vitashark.c.obj
+[ 10%] Building CXX object CMakeFiles/runtime.dir/src/jsbridge.cpp.obj
+[ 11%] Building CXX object CMakeFiles/runtime.dir/src/host_fs.cpp.obj
+[ 13%] Building CXX object CMakeFiles/hardrpg_menu.dir/src/vita_menu_layer.cpp.obj
+[ 15%] Linking C static library libvitashark_compat.a
+[ 15%] Built target vitashark_compat
+[ 16%] Building CXX object CMakeFiles/runtime.dir/src/vita_mem.cpp.obj
+[ 18%] Building CXX object CMakeFiles/runtime.dir/src/v8_fast_runtime.cc.obj
+In file included from /v8/include/v8-array-buffer.h:12,
+                 from /v8/include/v8.h:24,
+                 from /hardrpg/backends/mvmz/runtime/src/v8shim/v8_fast_bridge.h:6,
+                 from /hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:15:
+/v8/include/v8-local-handle.h:401:30: warning: template-id not allowed for constructor in C++20 [-Wtemplate-id-cdtor]
+  401 |   V8_INLINE explicit Local<T>(const LocalBase<T>& other)
+      |                              ^
+/v8/include/v8-local-handle.h:401:30: note: remove the '< >'
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc: In function 'void v8_fast_runtime::{anonymous}::v8_canvas_getContext(const v8::FunctionCallbackInfo<v8::Value>&)':
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:289:19: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  289 |     (void)obj->Set(ctx, key(iso, K.s_canvasOwner), self);
+      |           ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /v8/include/v8-array-buffer.h:13:
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:290:19: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  290 |     (void)obj->Set(ctx, key(iso, K.s_canvas), self);
+      |           ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:291:19: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  291 |     (void)obj->Set(ctx, key(iso, K.s_patternOwnerStack), Array::New(iso));
+      |           ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:292:19: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  292 |     (void)obj->Set(ctx, key(iso, K.s_fillPatternOwner), v8::Undefined(iso));
+      |           ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc: In function 'void v8_fast_runtime::{anonymous}::v8_ctx_save(const v8::FunctionCallbackInfo<v8::Value>&)':
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:610:23: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, uint32_t, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  610 |         (void)arr->Set(ctx, arr->Length(), cur);
+      |               ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:243:37: note: declared here
+  243 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context, uint32_t index,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc: In function 'void v8_fast_runtime::{anonymous}::v8_ctx_restore(const v8::FunctionCallbackInfo<v8::Value>&)':
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:633:32: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  633 |                 (void)self->Set(ctx, key(iso, K.s_fillPatternOwner), prior);
+      |                       ~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:635:27: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  635 |             (void)arr->Set(ctx, intern(iso, "length"), v8::Integer::NewFromUnsigned(iso, len - 1));
+      |                   ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:637:28: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  637 |             (void)self->Set(ctx, key(iso, K.s_fillPatternOwner), v8::Undefined(iso));
+      |                   ~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc: In function 'void v8_fast_runtime::{anonymous}::v8_ctx_set_fillStyle(const v8::FunctionCallbackInfo<v8::Value>&)':
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:750:35: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  750 |             (void)info.This()->Set(ctx, key(iso, K.s_fillPatternOwner), v8::Undefined(iso));
+      |                   ~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:764:35: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  764 |             (void)info.This()->Set(ctx, key(iso, K.s_fillPatternOwner), val);
+      |                   ~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:783:39: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  783 |                 (void)info.This()->Set(ctx, key(iso, K.s_fillPatternOwner), v8::Undefined(iso));
+      |                       ~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc: In function 'void v8_fast_runtime::{anonymous}::v8_ctx_measureText(const v8::FunctionCallbackInfo<v8::Value>&)':
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:973:19: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+  973 |     (void)obj->Set(ctx, key(iso, K.s_width), v8::Number::New(iso, (double)w));
+      |           ~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc: In function 'void v8_fast_runtime::{anonymous}::flushPixiBatch(v8::Isolate*, v8::Local<v8::Context>, v8::Local<v8::Object>)':
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:1564:32: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+ 1564 |             (void)renderer->Set(ctx, key(iso, K.s_activeBlendMode),
+      |                   ~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1565 |                                 v8::Integer::New(iso, g_prs.lastBlendMode));
+      |                                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc: In function 'bool v8_fast_runtime::{anonymous}::drawNodeOwn(WalkCtx&, v8::Local<v8::Object>, double, double, double, double, double, double, double)':
+/hardrpg/backends/mvmz/runtime/src/v8_fast_runtime.cc:2040:34: warning: ignoring return value of 'v8::Maybe<bool> v8::Object::Set(v8::Local<v8::Context>, v8::Local<v8::Value>, v8::Local<v8::Value>)', declared with attribute 'warn_unused_result' [-Wunused-result]
+ 2040 |                     (void)bm->Set(W.ctx, key(W.iso, K.s_hrpgTouchFrame),
+      |                           ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 2041 |                                   v8::Integer::New(W.iso, g_prs.frameCount));
+      |                                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/v8/include/v8-object.h:240:37: note: declared here
+  240 |   V8_WARN_UNUSED_RESULT Maybe<bool> Set(Local<Context> context,
+      |                                     ^~~
+[ 20%] Building CXX object CMakeFiles/runtime.dir/src/webp_memory.cpp.obj
+[ 22%] Building CXX object CMakeFiles/runtime.dir/src/vita_render_thread.cpp.obj
+[ 23%] Building CXX object CMakeFiles/hardrpg_menu.dir/hardrpg/src/native_launcher/model.cpp.obj
+[ 25%] Building CXX object CMakeFiles/hardrpg_menu.dir/hardrpg/src/native_launcher/ui.cpp.obj
+[ 27%] Building CXX object CMakeFiles/runtime.dir/src/vita_canvas_backend.cpp.obj
+[ 28%] Building CXX object CMakeFiles/hardrpg_menu.dir/hardrpg/src/native_launcher/save_backups.cpp.obj
+/hardrpg/backends/mvmz/runtime/src/vita_canvas_backend.cpp: In member function 'bool vita_canvas_backend::{anonymous}::VitaBackend::drawTextRows(dom::Canvas*, const canvas2d::TextRun&, const std::vector<unsigned char>*)':
+/hardrpg/backends/mvmz/runtime/src/vita_canvas_backend.cpp:6920:23: warning: capture of variable 'verts' with non-automatic storage duration
+ 6920 |         auto emit = [&verts](float x, float y, float u, float v) {
+      |                       ^~~~~
+/hardrpg/backends/mvmz/runtime/src/vita_canvas_backend.cpp:6917:35: note: 'std::vector<float> verts' declared here
+ 6917 |         static std::vector<float> verts;   // kept: one text after another, on one thread
+      |                                   ^~~~~
+[ 30%] Building CXX object CMakeFiles/hardrpg_menu.dir/hardrpg/src/native_launcher/achievements.cpp.obj
+[ 32%] Building CXX object CMakeFiles/hardrpg_menu.dir/hardrpg/src/native_launcher/achievement_fetch.cpp.obj
+In file included from /usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/algorithm:63,
+                 from /hardrpg/backends/mvmz/runtime/src/radial_light_bounds.h:3,
+                 from /hardrpg/backends/mvmz/runtime/src/vita_canvas_backend.cpp:9:
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h: In function 'void std::__unguarded_linear_insert(_RandomAccessIterator, _Compare) [with _RandomAccessIterator = __gnu_cxx::__normal_iterator<picture_room::Candidate*, vector<picture_room::Candidate> >; _Compare = __gnu_cxx::__ops::_Val_comp_iter<picture_room::choose(std::vector<Candidate>, uint64_t, size_t)::<lambda(const picture_room::Candidate&, const picture_room::Candidate&)> >]':
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h:1751:5: note: parameter passing for argument of type '__gnu_cxx::__normal_iterator<picture_room::Candidate*, std::vector<picture_room::Candidate> >' changed in GCC 7.1
+ 1751 |     __unguarded_linear_insert(_RandomAccessIterator __last,
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h: In function 'void std::__insertion_sort(_RandomAccessIterator, _RandomAccessIterator, _Compare) [with _RandomAccessIterator = __gnu_cxx::__normal_iterator<picture_room::Candidate*, vector<picture_room::Candidate> >; _Compare = __gnu_cxx::__ops::_Iter_comp_iter<picture_room::choose(std::vector<Candidate>, uint64_t, size_t)::<lambda(const picture_room::Candidate&, const picture_room::Candidate&)> >]':
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h:1771:5: note: parameter passing for argument of type '__gnu_cxx::__normal_iterator<picture_room::Candidate*, std::vector<picture_room::Candidate> >' changed in GCC 7.1
+ 1771 |     __insertion_sort(_RandomAccessIterator __first,
+      |     ^~~~~~~~~~~~~~~~
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h:1771:5: note: parameter passing for argument of type '__gnu_cxx::__normal_iterator<picture_room::Candidate*, std::vector<picture_room::Candidate> >' changed in GCC 7.1
+In file included from /usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h:61:
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_heap.h: In function 'void std::__adjust_heap(_RandomAccessIterator, _Distance, _Distance, _Tp, _Compare) [with _RandomAccessIterator = __gnu_cxx::__normal_iterator<picture_room::Candidate*, vector<picture_room::Candidate> >; _Distance = int; _Tp = picture_room::Candidate; _Compare = __gnu_cxx::__ops::_Iter_comp_iter<picture_room::choose(std::vector<Candidate>, uint64_t, size_t)::<lambda(const picture_room::Candidate&, const picture_room::Candidate&)> >]':
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_heap.h:224:5: note: parameter passing for argument of type '__gnu_cxx::__normal_iterator<picture_room::Candidate*, std::vector<picture_room::Candidate> >' changed in GCC 7.1
+  224 |     __adjust_heap(_RandomAccessIterator __first, _Distance __holeIndex,
+      |     ^~~~~~~~~~~~~
+[ 33%] Building CXX object CMakeFiles/runtime.dir/src/vita_effekseer.cpp.obj
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h: In function 'void std::__introsort_loop(_RandomAccessIterator, _RandomAccessIterator, _Size, _Compare) [with _RandomAccessIterator = __gnu_cxx::__normal_iterator<picture_room::Candidate*, vector<picture_room::Candidate> >; _Size = int; _Compare = __gnu_cxx::__ops::_Iter_comp_iter<picture_room::choose(std::vector<Candidate>, uint64_t, size_t)::<lambda(const picture_room::Candidate&, const picture_room::Candidate&)> >]':
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h:1877:5: note: parameter passing for argument of type '__gnu_cxx::__normal_iterator<picture_room::Candidate*, std::vector<picture_room::Candidate> >' changed in GCC 7.1
+ 1877 |     __introsort_loop(_RandomAccessIterator __first,
+      |     ^~~~~~~~~~~~~~~~
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h:1877:5: note: parameter passing for argument of type '__gnu_cxx::__normal_iterator<picture_room::Candidate*, std::vector<picture_room::Candidate> >' changed in GCC 7.1
+/usr/local/vitasdk/arm-vita-eabi/include/c++/15.2.0/bits/stl_algo.h:1891:32: note: parameter passing for argument of type '__gnu_cxx::__normal_iterator<picture_room::Candidate*, std::vector<picture_room::Candidate> >' changed in GCC 7.1
+ 1891 |           std::__introsort_loop(__cut, __last, __depth_limit, __comp);
+      |           ~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

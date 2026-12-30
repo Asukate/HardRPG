@@ -3,9 +3,19 @@
 // One isolate and one context per process, both entered for the life of the
 // runtime: the MV runtime runs all JS on one thread. Every entry point opens a
 // HandleScope; owned results outlive it as v8::Global slots.
+#include "../code_pack.h"
+#include "../note_tags.h"
+#include "../script_compact.h"
 #include "quickjs.h"
 
+#include <chrono>
+#include <condition_variable>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <thread>
 #include <math.h>
+#include <atomic>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +26,7 @@
 #include <time.h>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -31,8 +42,11 @@
 #include <time.h>
 #endif
 
+#include <functional>
 #include "libplatform/libplatform.h"
 #include "v8.h"
+#include "turbofan_turns.h"
+#include "../gc_rules.h"
 
 using v8::Local;
 using v8::Value;
@@ -45,6 +59,7 @@ static uint64_t shimNowUs() {
 static uint64_t g_gcStartUs = 0, g_gcMinorUs = 0, g_gcMajorUs = 0;
 static uint32_t g_gcMinorCount = 0, g_gcMajorCount = 0;
 static int g_gcStartType = 0;
+static bool g_marking = false;   // a major GC marks step by step
 static uint64_t g_finalUs = 0;
 static uint32_t g_finalCount = 0;
 
@@ -66,16 +81,113 @@ struct JSContext {
     bool hasPending = false;
 };
 
+#ifdef VITA
+// The 16 MB VM code window (v8_vita_code_bytes) holds V8's code range only; half
+// a megabyte stays free for the range's own alignment.
+constexpr unsigned kCodeRangeBytes = (15u << 20) + (512u << 10);
+extern "C" size_t v8_vita_data_live_bytes();
+extern "C" int v8_vita_heap_pages __attribute__((weak));   // platform-vita.cc, since v8-lib5
+#endif
+
+static void zoneMemory(unsigned *used, unsigned *peak);   // 32 KB pieces, see below
+
+// In our V8 build (v8-12.4.254.21-vita.patch); missing in others.
+extern "C" {
+extern unsigned hrpg_v8_switches __attribute__((weak));
+extern unsigned hrpg_v8_stub_sets __attribute__((weak));
+extern unsigned hrpg_v8_code_trial __attribute__((weak));
+extern unsigned hrpg_v8_trial_functions __attribute__((weak));
+extern unsigned hrpg_v8_trial_returned __attribute__((weak));
+int hrpg_v8_sweep_pages(void *heap, int pages) __attribute__((weak));
+void hrpg_v8_code_census(void *heap, unsigned *bytes, unsigned *counts, unsigned *deoptimized) __attribute__((weak));
+const char *hrpg_v8_code_kind(int kind) __attribute__((weak));
+void hrpg_v8_code_holders(void *heap, unsigned *out) __attribute__((weak));
+// Functions compiled when first called, that time, and the time the optimizing
+// compilers took on the main thread.
+extern unsigned hrpg_v8_lazy_count __attribute__((weak));
+extern uint64_t hrpg_v8_lazy_us __attribute__((weak)), hrpg_v8_optimize_us __attribute__((weak));
+// Time marking may still take inside the script in this frame, see JS_V8_MarkingShare.
+extern int hrpg_v8_alloc_mark_left_us __attribute__((weak));
+extern int64_t hrpg_v8_alloc_mark_until_us __attribute__((weak));
+// Marking since the start, in steps between frames [0], in steps while the
+// script allocates [1] and with the game stopped [2].
+extern uint64_t hrpg_v8_mark_us[3] __attribute__((weak)), hrpg_v8_mark_bytes[3] __attribute__((weak));
+extern unsigned hrpg_v8_mark_objects[3] __attribute__((weak)), hrpg_v8_mark_steps[3] __attribute__((weak));
+}
 namespace {
+
+uint32_t compiledLazy() { return &hrpg_v8_lazy_count ? hrpg_v8_lazy_count : 0; }
 
 static_assert(sizeof(v8::Global<Value>) == sizeof(void *), "Global is one pointer");
 static_assert(sizeof(Local<Value>) == sizeof(void *), "Local is one pointer");
 
 std::unique_ptr<v8::Platform> g_platform;
+// V8's slowest compiler gets fewer turns (turbofan_turns.h). Off, each on its own:
+// ux0:/data/v8runtime_two_turbofans.flag (it may use both helper threads) and
+// ux0:/data/v8runtime_no_turbofan_hold.flag (it also works while a scene loads).
+// PC: FH_TWO_TURBOFANS, FH_NO_TURBOFAN_HOLD.
+turbofan_turns::Platform *g_turns = nullptr;
+bool g_turnsHold = false;
+v8::Platform *compilePlatform() {
+#if defined(__vita__) || defined(VITA)
+    const auto asked = [](const char *path) {
+        FILE *f = fopen(path, "rb");
+        if (f) fclose(f);
+        return f != nullptr;
+    };
+    const bool one = !asked("ux0:/data/v8runtime_two_turbofans.flag");
+    g_turnsHold = !asked("ux0:/data/v8runtime_no_turbofan_hold.flag");
+#else
+    const bool one = getenv("FH_TWO_TURBOFANS") == nullptr;
+    g_turnsHold = getenv("FH_NO_TURBOFAN_HOLD") == nullptr;
+#endif
+    if (!one && !g_turnsHold) return g_platform.get();
+    // Never freed: V8's threads may still ask it for the time while the program ends.
+    g_turns = new turbofan_turns::Platform(g_platform.get(), one);
+    return g_turns;
+}
 v8::Isolate *g_iso = nullptr;
 JSRuntime *g_rt = nullptr;
 JSContext *g_ctx = nullptr;
 std::string g_flags;
+bool g_oldGc = false;                     // --hrpg-old-gc (JS_V8_SetFlags)
+bool g_sweepSome = true;                  // off: --hrpg-sweep-at-once
+bool g_sweepLeft = false;                 // pages of the last full collection wait for sweeping
+bool g_startWaits = false;                // a collection in steps starts once those are swept
+bool g_oldSteps = false;                  // --hrpg-old-steps
+bool g_shortRest = false;                 // --hrpg-short-rest
+bool g_markInScript = false;              // --hrpg-mark-in-script
+uint64_t g_markStartUs = 0;
+// Marking inside the script per frame: [0] with the limit, [1] without.
+struct { uint64_t us; unsigned frames; uint64_t longestUs; } g_markFrames[2];
+bool g_earlyCleanups = false;             // --hrpg-early-cleanups
+bool g_oldSceneStop = false;              // --hrpg-old-scene-stop
+std::string g_ourFlags;                   // the --hrpg- switches given, for the log
+uint64_t g_taskUs = 0, g_sweepUs = 0, g_startUs = 0;   // JS_V8_TaskTimes
+bool g_slowStacks = false;                // --hrpg-slow-stacks
+bool g_codeCensus = false;                // --hrpg-code-census
+bool g_codeHolders = false;               // --hrpg-code-holders
+bool g_codeTrials = true;                 // off: --hrpg-keep-cold-code
+// Compiled functions V8 found no room for in the code window (any thread).
+std::atomic<unsigned> g_codeRefused{0}, g_codeRefusedBytes{0};
+unsigned g_codeBansSkipped = 0;           // main thread: functions V8 may compile again later
+int64_t g_fullGcBefore = 0, g_fullGcFreed = 0;   // script memory, last mark-compact
+uint32_t g_fullGcCount = 0;
+void *g_heap = nullptr;                   // v8::internal::Heap of the isolate (its first page sets it)
+std::atomic<void *> g_codeHeap{nullptr};  // v8::internal::Heap of the isolate
+bool g_codeNoRoom = false;             // main thread: no room since the last full collection
+std::atomic<int> g_codeMustFit{0};     // the main thread is allocating code that must fit
+size_t g_codeRangeLimit = 0;           // the code range, 0: V8's default (no reserve)
+#ifdef VITA
+// Why the last collection started and, after marking in steps, why it was
+// finished (v8::internal::GarbageCollectionReason; -1: not set).
+int g_gcReason = -1, g_gcFinishReason = -1;
+#endif
+// Script text before and after compactScript(), for the log.
+size_t g_scriptTextBefore = 0, g_scriptTextAfter = 0;
+double g_scriptTextMs = 0;             // time it took
+note_tags::Stats g_noteTags;  // loops over note tags made quicker (note_tags.h), for the log
+bool noteTagsOff();
 void (*g_log)(const char *msg) = nullptr;
 uint8_t g_emptyBuffer[8];
 
@@ -675,6 +787,39 @@ void onFatal(const char *location, const char *message)
     V8SHIM_FATAL(what);
 }
 
+// The script memory limit is nearly reached: V8 ends the program at it, also
+// with much memory left (Karryn's Prison after a long session). A little more
+// room lets this frame finish; the frame loop then frees pictures and collects,
+// and the old limit counts again once half of it is free. Off:
+// ux0:/data/runtime_hard_script_limit.flag.
+constexpr size_t kLimitStep = 8u << 20;
+constexpr unsigned kLimitSteps = 3;
+unsigned g_limitRaised = 0;
+bool g_limitAsks = false;
+
+bool hardScriptLimit()
+{
+#if defined(__vita__) || defined(VITA)
+    static const char kFlag[] = "ux0:/data/runtime_hard_script_limit.flag";
+    if (!vita_mem::ux0DataMayExist(kFlag)) return false;
+    FILE *f = fopen(kFlag, "rb");
+    if (f) fclose(f);
+    return f != nullptr;
+#else
+    return getenv("FH_HARD_LIMIT") != nullptr;
+#endif
+}
+
+size_t onNearLimit(void *, size_t current, size_t initial)
+{
+    g_limitAsks = true;
+    if (current >= initial + kLimitSteps * kLimitStep) return current;
+    ++g_limitRaised;
+    logf("[v8] script memory limit %uMB nearly reached: %uMB for now, cleaning up after this frame",
+         (unsigned)(current >> 20), (unsigned)((current + kLimitStep) >> 20));
+    return current + kLimitStep;
+}
+
 void onOOM(const char *location, const v8::OOMDetails &details)
 {
     logf("[v8] OUT OF MEMORY at %s (%s heap)%s%s", location ? location : "?",
@@ -708,17 +853,29 @@ const char *typedArrayCtor(JSTypedArrayEnum t)
 // Route large JS ArrayBuffers (>= 256 KB) through global operator new(nothrow)
 // so Vita routes them to the zero-fragmentation kernel MMU allocator (vita_mem)
 // with automatic cache reclaim instead of exhausting the 200 MB newlib heap.
+#ifndef VITA
+// Tests: no more than this many bytes for the buffers of scripts.
+extern "C" { size_t hrpg_test_buffer_limit = SIZE_MAX; std::atomic<size_t> hrpg_test_buffer_bytes{0}; }
+#endif
 class HrpgArrayBufferAllocator final : public v8::ArrayBuffer::Allocator {
 public:
     void *Allocate(size_t length) override {
-        void *p = ::operator new(length ? length : 1, std::nothrow);
+        void *p = AllocateUninitialized(length);
         if (p && length) memset(p, 0, length);
         return p;
     }
     void *AllocateUninitialized(size_t length) override {
+#ifndef VITA
+        if (hrpg_test_buffer_bytes + length > hrpg_test_buffer_limit) return nullptr;
+        hrpg_test_buffer_bytes += length;
+#endif
         return ::operator new(length ? length : 1, std::nothrow);
     }
-    void Free(void *data, size_t) override {
+    void Free(void *data, size_t length) override {
+#ifndef VITA
+        hrpg_test_buffer_bytes -= length;
+#endif
+        (void)length;
         ::operator delete(data);
     }
 };
@@ -796,11 +953,63 @@ int JS_IsArray(JSContext *, JSValueConst val) { return jsv8_is(val, JSV8_KIND_AR
 
 // ==== runtime / context ================================================================================
 
+
+// Takes `name` out of the flags; true when it was there.
+static bool takeOurFlag(std::string &text, const char *name)
+{
+    bool found = false;
+    for (size_t at; (at = text.find(name)) != std::string::npos; found = true)
+        text.erase(at, strlen(name));
+    if (found) (g_ourFlags += ' ') += name;
+    return found;
+}
+
 void JS_V8_SetFlags(const char *flags)
 {
     if (!flags) return;
+    // Ours, not V8's (V8 stops reading at a flag it does not know), to compare
+    // on the same build:
+    std::string text = flags;
+    // collects as before
+    if (takeOurFlag(text, "--hrpg-old-gc")) g_oldGc = true;
+    // sweeps everything in one go when the next marking starts
+    if (takeOurFlag(text, "--hrpg-sweep-at-once")) g_sweepSome = false;
+    // a collection in steps starts before the last one is swept, and slow
+    // frames give it 60 ms
+    if (takeOurFlag(text, "--hrpg-old-steps")) g_oldSteps = true;
+    // the next collection may start 5 s after the last, however much memory is left
+    if (takeOurFlag(text, "--hrpg-short-rest")) g_shortRest = true;
+    // clean-ups start as early with plenty of memory left as with little
+    if (takeOurFlag(text, "--hrpg-early-cleanups")) g_earlyCleanups = true;
+    // a scene change stops the game for all that such a change took in 20 s
+    if (takeOurFlag(text, "--hrpg-old-scene-stop")) g_oldSceneStop = true;
+    // V8 stops the game when no memory is left outside the game heap
+    const bool never = takeOurFlag(text, "--hrpg-no-heap-pages");
+    const bool first = takeOurFlag(text, "--hrpg-heap-pages-first");   // for tests
+#if defined(__vita__) || defined(VITA)
+    if (&v8_vita_heap_pages && (never || first)) v8_vita_heap_pages = never ? 0 : 2;
+#else
+    (void)never;
+    (void)first;
+#endif
+    // small collections read the whole marking queue
+    if (takeOurFlag(text, "--hrpg-slow-queue") && &hrpg_v8_switches) hrpg_v8_switches |= 1;
+    // marking takes as much of the script's time as V8 likes
+    if (takeOurFlag(text, "--hrpg-mark-in-script")) g_markInScript = true;
+    // marking reads the clock for every second object, as in V8
+    if (takeOurFlag(text, "--hrpg-clock-per-object") && &hrpg_v8_switches) hrpg_v8_switches |= 4;
+    // the shared property lookup table behaves like V8's own size
+    if (takeOurFlag(text, "--hrpg-small-lookup") && &hrpg_v8_switches) hrpg_v8_switches |= 2;
+    // optimized code stays as long as its function lives, as in V8
+    if (takeOurFlag(text, "--hrpg-keep-cold-code")) g_codeTrials = false;
+    // logs what the code window holds after each full collection
+    if (takeOurFlag(text, "--hrpg-code-census")) g_codeCensus = true;
+    // and what keeps the optimized part alive: walks the whole heap each time
+    if (takeOurFlag(text, "--hrpg-code-holders")) g_codeHolders = true;
+    // logs where the script is while a frame takes longer than 0.3 s
+    if (takeOurFlag(text, "--hrpg-slow-stacks")) g_slowStacks = true;
     g_flags += ' ';
-    g_flags += flags;
+    g_flags += text;
 }
 
 void JS_V8_SetLogger(void (*log)(const char *msg)) { g_log = log; }
@@ -810,38 +1019,188 @@ void JS_V8_AdjustExternalMemory(JSContext *, int64_t delta)
     if (g_iso) g_iso->AdjustAmountOfExternalAllocatedMemory(delta);
 }
 
+extern "C" size_t _ZN2v88internal4Heap25CommittedMemoryExecutableEv(void *heap);
+
+static void codeWindow(v8::Isolate *iso, size_t *used, size_t *pages)
+{
+    *used = *pages = 0;
+    for (size_t i = 0; i < iso->NumberOfHeapSpaces(); ++i) {
+        v8::HeapSpaceStatistics sp;
+        if (!iso->GetHeapSpaceStatistics(&sp, i) || strncmp(sp.space_name(), "code_", 5)) continue;
+        *used += sp.space_used_size();
+        *pages += sp.space_size();
+    }
+}
+
+// Before a full collection marks: what it does with optimized code. V8 frees
+// that only with its function, so a long game fills the window with code that
+// ran once. From two thirds of the window on, a collection puts all of it on
+// trial (marking-visitor-inl.h): what is not called until the next one goes.
+// Collections that follow within 10 s, and all others, keep what is on trial.
+static uint64_t g_trialUs = 0;
+static uint64_t codeWaitUs(unsigned seconds)
+{
+#ifndef VITA
+    // Tests: a PC plays several times as many frames in the same time.
+    static const char *faster = getenv("FH_CODE_FASTER");
+    if (faster) return seconds * 1000000ull / (unsigned)atoi(faster);
+#endif
+    return seconds * 1000000ull;
+}
+static size_t g_codePagesAfterGc = 0;     // code pages after the last full collection
+static void chooseCodeTrial(v8::Isolate *iso)
+{
+    if (!&hrpg_v8_code_trial) return;
+    hrpg_v8_code_trial = 0;
+    hrpg_v8_trial_functions = 0;
+    size_t used, pages;
+    codeWindow(iso, &used, &pages);
+    if (g_codeCensus && &hrpg_v8_trial_returned)
+        logf("[v8-code] before: used %u KB, pages %u KB, called again since the trial: %u", (unsigned)(used >> 10),
+             (unsigned)(pages >> 10), hrpg_v8_trial_returned);
+    hrpg_v8_trial_returned = 0;
+    if (!g_codeTrials || !g_codeRangeLimit) return;
+    const uint64_t now = shimNowUs();
+    const bool filling = pages > g_codeRangeLimit / 3 * 2;
+    if (filling && (!g_trialUs || now - g_trialUs > codeWaitUs(10))) {
+        hrpg_v8_code_trial = 1;
+        g_trialUs = now;
+    } else {
+        hrpg_v8_code_trial = 2;
+    }
+}
+
+static void logCodeWindow(v8::Isolate *iso)
+{
+    if (g_codeHeap) g_codePagesAfterGc = _ZN2v88internal4Heap25CommittedMemoryExecutableEv(g_codeHeap);
+    if (!g_codeCensus) return;
+    size_t used, pages;
+    codeWindow(iso, &used, &pages);
+    logf("[v8-code] used %u KB, pages %u KB, mode %u, on trial %u functions, refused so far %u",
+         (unsigned)(used >> 10), (unsigned)(pages >> 10),
+         &hrpg_v8_code_trial ? hrpg_v8_code_trial : 0,
+         &hrpg_v8_trial_functions ? hrpg_v8_trial_functions : 0, g_codeRefused.load());
+    if (!hrpg_v8_code_census || !g_heap) return;
+    unsigned bytes[16] = {}, counts[16] = {}, dead = 0;
+    hrpg_v8_code_census(g_heap, bytes, counts, &dead);
+    char line[300];
+    int n = 0;
+    for (int k = 0; k < 16; ++k)
+        if (counts[k] && n < 250)
+            n += snprintf(line + n, sizeof(line) - n, "%s %u KB (%u), ", hrpg_v8_code_kind(k), bytes[k] >> 10, counts[k]);
+    logf("[v8-code] %sdeoptimized %u KB", line, dead >> 10);
+}
+
+// Room runs out at 14.2 of 15.5 MB, and functions refused then stay slow for a
+// while. So start a collection in steps before that: from four fifths on, when
+// a megabyte was added since the last one.
+static bool codeWindowFilling()
+{
+    if (!g_codeTrials || !&hrpg_v8_code_trial || !g_codeRangeLimit || !g_codeHeap || g_marking) return false;
+    const size_t pages = _ZN2v88internal4Heap25CommittedMemoryExecutableEv(g_codeHeap);
+    return pages > g_codeRangeLimit / 5 * 4 && pages >= g_codePagesAfterGc + (1u << 20);
+}
+
+static int64_t scriptMemory(v8::Isolate *iso)
+{
+    v8::HeapStatistics h;
+    iso->GetHeapStatistics(&h);
+    return (int64_t)h.used_heap_size() + (int64_t)h.external_memory();
+}
+
+// During a collection V8 sets how far the script heap may grow before the next
+// one starts by itself: about 30 %. Termina used that up with every map change
+// or two, and paid for it while the map was played. With plenty of memory left
+// (gc_rules.h, growPercent) it may grow by 60 or 100 %. When memory gets short
+// later, our rules start one. The flag is back at its default after each collection: the
+// code cache is only accepted with the flags it was written with.
+static int g_growPercent = 0;
+static void letHeapGrow(bool on)
+{
+    static int is = 0;
+    const int percent = on && !g_earlyCleanups ? g_growPercent : 0;
+    if (percent == is) return;
+    is = percent;
+    v8::V8::SetFlagsFromString(("--heap-growing-percent=" + std::to_string(percent)).c_str());
+}
+
+// What marking cost in the full collection that just ended.
+static void logMarking()
+{
+    if (!hrpg_v8_mark_us) return;
+    static uint64_t us[3], bytes[3];
+    static unsigned objects[3], steps[3];
+    static const char *const kWhere[3] = {"between frames", "in script", "stopped"};
+    char line[320];
+    int n = 0;
+    line[0] = 0;
+    for (int i = 0; i < 3; ++i) {
+        n += snprintf(line + n, sizeof(line) - n, "%s %s: %.0f ms, %.1f MB, %u objects, %u steps", i ? " |" : "",
+                      kWhere[i], (hrpg_v8_mark_us[i] - us[i]) / 1000.0,
+                      (hrpg_v8_mark_bytes[i] - bytes[i]) / 1048576.0,
+                      hrpg_v8_mark_objects[i] - objects[i], hrpg_v8_mark_steps[i] - steps[i]);
+        us[i] = hrpg_v8_mark_us[i];
+        bytes[i] = hrpg_v8_mark_bytes[i];
+        objects[i] = hrpg_v8_mark_objects[i];
+        steps[i] = hrpg_v8_mark_steps[i];
+    }
+    logf("[v8-marking]%s", line);
+    logf("[v8-marking] in script, frames with the limit: %.0f ms in %u, longest %.1f | without: %.0f ms in %u, longest %.1f",
+         g_markFrames[0].us / 1000.0, g_markFrames[0].frames, g_markFrames[0].longestUs / 1000.0,
+         g_markFrames[1].us / 1000.0, g_markFrames[1].frames, g_markFrames[1].longestUs / 1000.0);
+    for (auto &f : g_markFrames) f = {};
+}
+
 JSRuntime *JS_NewRuntime(void)
 {
     if (g_rt) return nullptr;   // one isolate per process
     if (!g_platform) {
 #if defined(__vita__) || defined(VITA)
-        // Pin the main V8 game thread exclusively to Core 0; all background
-        // engine threads (audio, image decode, XHR, logging, input) are pinned
-        // to Cores 1 and 2 so Core 0 is never preempted mid-frame.
-        // Vita's sceKernelOpenVMDomain is exclusive to a single thread, so V8
-        // stays --single-threaded with Maglev (--max-opt=2) and 2 MB young gen.
+        // Pin the main V8 game thread exclusively to Core 0; V8 background
+        // compiler & parallel-scavenge workers (and engine audio/IO/image/render
+        // threads) run on Cores 1 and 2 so Core 0 is never preempted mid-frame.
+        // Concurrent TurboFan + Turboshaft + Maglev + parallel Scavenge run on
+        // Cores 1-2; concurrent marking/sweeping stay off because they acquire
+        // CodePageHeaderModificationScope (Vita's exclusive VM domain) while
+        // Core 0 may request a safepoint. Keep compiled bytecode & baseline
+        // code across GCs, drop --always-sparkplug so the 14 MB RX code range
+        // focuses on hot Maglev/TurboFan code, lower post-IC tier-up delay for
+        // per-frame loops, and widen polymorphic ICs to 6 for RPG Maker
+        // Sprite/Window/Character subclass loops.
         int mainAffRc = sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_0);
         logf("[v8-main] pinned tid=0x%x core=0 aff_rc=%d",
              (unsigned)sceKernelGetThreadId(), mainAffRc);
-        std::string flags = "--single-threaded --expose-gc --no-memory-reducer "
-                            "--no-flush-bytecode --no-flush-baseline-code "
-                            "--max-opt=2 --max-semi-space-size=2 "
-                            "--always-sparkplug "
+        std::string flags = "--no-concurrent-marking --no-concurrent-sweeping "
+                            "--no-parallel-marking --no-parallel-compaction "
+                            "--no-parallel-pointer-update --no-parallel-weak-ref-clearing "
+                            "--parallel-scavenge "
+                            "--expose-gc --no-memory-reducer "
+                            "--no-flush-bytecode --flush-baseline-code --bytecode-old-age=3 "
+                            "--max-opt=3 --max-semi-space-size=2 "
+                            "--no-always-sparkplug "
+                            "--no-maglev-build-code-on-background "
+                            "--maglev-inline-api-calls "
                             "--invocation-count-for-feedback-allocation=4 "
                             "--invocation-count-for-maglev=60 --invocation-count-for-maglev-osr=30 "
+                            "--invocation-count-for-turbofan=400 "
+                            "--minimum-invocations-after-ic-update=120 "
+                            "--max-inlined-bytecode-size-cumulative=1380 "
+                            "--max-valid-polymorphic-map-count=6 "
                             "--no-baseline-batch-compilation "
                             // V8's own CHECK failures call abort() (reported
                             // to the launcher) instead of trapping the CPU.
-                            "--no-hard-abort" + g_flags;
-        g_platform = v8::platform::NewDefaultPlatform(1);
+                            "--no-hard-abort --no-freeze-flags-after-init" + g_flags;
+        g_platform = v8::platform::NewDefaultPlatform(2);
 #else
-        std::string flags = "--expose-gc" + g_flags;
+        std::string flags = "--expose-gc --no-freeze-flags-after-init" + g_flags;
         g_platform = v8::platform::NewDefaultPlatform();
 #endif
         v8::V8::SetFlagsFromString(flags.c_str());
-        v8::V8::InitializePlatform(g_platform.get());
+        v8::V8::InitializePlatform(compilePlatform());
         v8::V8::Initialize();
         logf("[v8] V8 %s, flags:%s", v8::V8::GetVersion(), flags.c_str());
+        // Two runs can only be compared when this line shows what differs.
+        logf("[v8] our switches:%s", g_ourFlags.empty() ? " none" : g_ourFlags.c_str());
     }
     JSRuntime *rt = new JSRuntime;
     rt->allocator = new HrpgArrayBufferAllocator();
@@ -849,32 +1208,81 @@ JSRuntime *JS_NewRuntime(void)
     params.array_buffer_allocator = rt->allocator;
 #if defined(__vita__) || defined(VITA)
     // Inside the V8 data region (v8_vita_data_bytes, 136 MB in vita_main.cpp).
-    params.constraints.set_code_range_size_in_bytes(12u << 20);
+    params.constraints.set_code_range_size_in_bytes(kCodeRangeBytes);
+    g_codeRangeLimit = kCodeRangeBytes;
     params.constraints.set_max_old_generation_size_in_bytes(112u << 20);
+#else
+    if (const char *mb = getenv("FH_HEAP_MB"))   // tests: a small script memory limit
+        params.constraints.set_max_old_generation_size_in_bytes((size_t)atoi(mb) << 20);
+    // Tests: a code range as small as the Vita's (V8's minimum is 3 MB).
+    if (const char *mb = getenv("FH_CODE_RANGE_MB")) {
+        params.constraints.set_code_range_size_in_bytes((size_t)atoi(mb) << 20);
+        if (!getenv("FH_CODE_RETRY")) g_codeRangeLimit = (size_t)atoi(mb) << 20;
+    }
 #endif
     rt->iso = v8::Isolate::New(params);
     // GC time, for the runtime's per-frame split (JS_HrpgGcStats).
-    rt->iso->AddGCPrologueCallback([](v8::Isolate *, v8::GCType type, v8::GCCallbackFlags) {
+    rt->iso->AddGCPrologueCallback([](v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags) {
         g_gcStartUs = shimNowUs();
         g_gcStartType = (int)type;
+        letHeapGrow(type == v8::kGCTypeMarkSweepCompact || type == v8::kGCTypeScavenge);
+        if (type == v8::kGCTypeIncrementalMarking ||
+            (type == v8::kGCTypeMarkSweepCompact && !g_marking)) chooseCodeTrial(iso);
+        if (type == v8::kGCTypeIncrementalMarking) {
+            g_marking = true;
+            g_markStartUs = g_gcStartUs;
+        }
+        if (type == v8::kGCTypeIncrementalMarking || type == v8::kGCTypeMarkSweepCompact) g_startWaits = false;
+        if (type == v8::kGCTypeMarkSweepCompact) g_fullGcBefore = scriptMemory(iso);
     });
     rt->iso->AddGCEpilogueCallback([](v8::Isolate *iso, v8::GCType type, v8::GCCallbackFlags flags) {
+        letHeapGrow(false);
+        if (type == v8::kGCTypeMarkSweepCompact) {
+            g_marking = false;
+            g_sweepLeft = true;
+            g_fullGcFreed = g_fullGcBefore - scriptMemory(iso);
+            ++g_fullGcCount;
+            logCodeWindow(iso);
+            logMarking();
+        }
         if (!g_gcStartUs) return;
         const uint64_t us = shimNowUs() - g_gcStartUs;
         g_gcStartUs = 0;
         if (type == v8::kGCTypeScavenge) { g_gcMinorUs += us; ++g_gcMinorCount; }
         else { g_gcMajorUs += us; ++g_gcMajorCount; }
+        if (type == v8::kGCTypeMarkSweepCompact) g_codeNoRoom = false;
         // Long pauses only: what kind of GC it was and why (flags: 0x2 forced,
         // 0x8 synchronous weak callbacks, 0x10 all available garbage,
         // 0x20 all external memory, 0x40 idle). Types: 1 scavenge,
         // 2 minor mark-sweep, 4 mark-compact, 8 incremental marking, 16 weak callbacks.
         if (us >= 100000) {
+            unsigned zoneUsed, zonePeak;
+            zoneMemory(&zoneUsed, &zonePeak);
             v8::HeapStatistics h;
             iso->GetHeapStatistics(&h);
-            logf("[v8-gc] pause_ms=%.1f type=%d/%d flags=0x%x used=%.1fMB total=%.1fMB external=%.1fMB",
+#ifdef VITA
+            // The code window is small and separate: a full one shows here.
+            unsigned used = 0, committed = 0, large = 0;
+            for (size_t i = 0; i < iso->NumberOfHeapSpaces(); ++i) {
+                v8::HeapSpaceStatistics sp;
+                if (!iso->GetHeapSpaceStatistics(&sp, i)) continue;
+                if (!strcmp(sp.space_name(), "code_space")) {
+                    used = sp.space_used_size() >> 10;
+                    committed = sp.space_size() >> 10;
+                } else if (!strcmp(sp.space_name(), "code_large_object_space")) {
+                    large = sp.space_size() >> 10;
+                }
+            }
+            logf("[v8-gc-why] started_for=%d finished_for=%d code_used=%uKB code_committed=%uKB "
+                 "code_large=%uKB code_range=%uKB v8_data=%uMB",
+                 g_gcReason, g_gcFinishReason, used, committed, large, kCodeRangeBytes >> 10,
+                 (unsigned)(v8_vita_data_live_bytes() >> 20));
+#endif
+            logf("[v8-gc] pause_ms=%.1f type=%d/%d flags=0x%x used=%.1fMB total=%.1fMB external=%.1fMB zone=%uKB zone_peak=%uKB",
                  us / 1000.0, g_gcStartType, (int)type, (unsigned)flags,
                  h.used_heap_size() / 1048576.0, h.total_heap_size() / 1048576.0,
-                 h.external_memory() / 1048576.0);
+                 h.external_memory() / 1048576.0,
+                 zoneUsed * 32, zonePeak * 32);
         }
     });
     g_iso = rt->iso;
@@ -883,6 +1291,10 @@ JSRuntime *JS_NewRuntime(void)
     g_iso->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
     g_iso->SetFatalErrorHandler(onFatal);
     g_iso->SetOOMErrorHandler(onOOM);
+    if (!hardScriptLimit()) {
+        g_iso->AddNearHeapLimitCallback(onNearLimit, nullptr);
+        g_iso->AutomaticallyRestoreInitialHeapLimit(0.5);
+    }
     g_iso->AddMessageListener(onMessage);
     g_atoms.emplace_back();   // atom 0 = JS_ATOM_NULL
 #if defined(__vita__) || defined(VITA)
@@ -957,11 +1369,18 @@ int JS_V8_StackSummary(char *buf, int len)
     return n;
 }
 
+// The code cache. On the PC only for tests, in the folder FH_CODE_CACHE.
 #if defined(__vita__) || defined(VITA)
 static const char kCodeCacheDir[] = "ux0:/data/hardrpg/v8cache";
+#else
+static const char *const kCodeCacheDir = getenv("FH_CODE_CACHE");
+#endif
 // ux0:/data/v8runtime_no_code_cache.flag turns the code cache off.
 // Evaluated lazily after preloadUx0DataIndex() so process init avoids a FAT32 scan.
 static bool codeCacheOff() {
+#if !defined(__vita__) && !defined(VITA)
+    return !kCodeCacheDir;
+#else
     static int off = -1;
     if (off < 0) {
         if (!vita_mem::ux0DataMayExist("ux0:/data/v8runtime_no_code_cache.flag")) {
@@ -973,28 +1392,46 @@ static bool codeCacheOff() {
         }
     }
     return off == 1;
+#endif
 }
+static void makeCacheDir() {
+#if defined(__vita__) || defined(VITA)
+    mkdir("ux0:/data/hardrpg", 0777);
+#endif
+    mkdir(kCodeCacheDir, 0777);
+}
+// On the Vita: beside the audio and picture workers, never on the game's core.
+static void onCacheCore(int priority) {
+#if defined(__vita__) || defined(VITA)
+    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_2);
+    sceKernelChangeThreadPriority(0, priority);
+#else
+    (void)priority;
+#endif
+}
+#if !defined(__vita__) && !defined(VITA)
+// The few Vita file calls the cache uses.
+typedef int SceUID;
+typedef unsigned SceSize;
+typedef off_t SceOff;
+enum { SCE_O_RDONLY = O_RDONLY, SCE_O_WRONLY = O_WRONLY, SCE_O_CREAT = O_CREAT, SCE_O_TRUNC = O_TRUNC,
+       SCE_SEEK_SET = SEEK_SET, SCE_SEEK_END = SEEK_END };
+static int sceIoOpen(const char *p, int f, int m) { return open(p, f, m); }
+static int sceIoClose(int fd) { return close(fd); }
+static int sceIoWrite(int fd, const void *p, unsigned n) { return (int)write(fd, p, n); }
+static int sceIoRead(int fd, void *p, unsigned n) { return (int)read(fd, p, n); }
+static off_t sceIoLseek(int fd, off_t o, int w) { return lseek(fd, o, w); }
+#endif
 
-struct V8PackKey {
-    uint64_t hash;
-    uint32_t len;
-    bool operator==(const V8PackKey &o) const { return hash == o.hash && len == o.len; }
-};
-struct V8PackKeyHash {
-    size_t operator()(const V8PackKey &k) const {
-        return (size_t)(k.hash ^ ((uint64_t)k.len * 0x9e3779b97f4a7c15ULL));
-    }
-};
-struct V8PackSpan {
-    uint32_t offset;
-    uint32_t size;
-};
+using V8PackKey = code_pack::Key;
+using V8PackKeyHash = code_pack::KeyHash;
+using V8PackSpan = code_pack::Span;
 
 static bool g_packActive = false;
 static bool g_packDirty = false;
 static std::string g_packPath;
 static std::vector<uint8_t> g_packBuf;
-static std::unordered_map<V8PackKey, V8PackSpan, V8PackKeyHash> g_packIndex;
+static code_pack::Index g_packIndex, g_packUsed;  // used: by a script of this start
 static std::unordered_map<V8PackKey, std::vector<uint8_t>, V8PackKeyHash> g_packNew;
 static uint32_t g_packHits = 0;
 static uint32_t g_packMisses = 0;
@@ -1025,14 +1462,13 @@ static void writeAllSce(SceUID fd, const uint8_t *p, size_t n, bool &ok) {
     }
 }
 
-static bool loadPackFromDisk(const char *path, std::vector<uint8_t> &outBuf,
-                             std::unordered_map<V8PackKey, V8PackSpan, V8PackKeyHash> &outIdx) {
+static bool loadPackFromDisk(const char *path, std::vector<uint8_t> &outBuf, code_pack::Index &outIdx) {
     outBuf.clear();
     outIdx.clear();
     SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0) return false;
     const SceOff sz = sceIoLseek(fd, 0, SCE_SEEK_END);
-    if (sz >= 16 && sz <= 32 * 1024 * 1024) {
+    if (sz >= (SceOff)code_pack::kHeader && sz <= (SceOff)code_pack::kMaxRead) {
         sceIoLseek(fd, 0, SCE_SEEK_SET);
         outBuf.resize((size_t)sz);
         size_t got = 0;
@@ -1042,38 +1478,17 @@ static bool loadPackFromDisk(const char *path, std::vector<uint8_t> &outBuf,
             if (r <= 0) break;
             got += (size_t)r;
         }
-        if (got == (size_t)sz && memcmp(outBuf.data(), "V8PK", 4) == 0) {
-            uint32_t ver = 0, count = 0;
-            memcpy(&ver, outBuf.data() + 4, 4);
-            memcpy(&count, outBuf.data() + 8, 4);
-            if (ver == 1 && count <= 4096) {
-                size_t pos = 16;
-                outIdx.reserve(count);
-                for (uint32_t i = 0; i < count && pos + 16 <= outBuf.size(); ++i) {
-                    uint64_t sh = 0;
-                    uint32_t sl = 0, bl = 0;
-                    memcpy(&sh, outBuf.data() + pos, 8);
-                    memcpy(&sl, outBuf.data() + pos + 8, 4);
-                    memcpy(&bl, outBuf.data() + pos + 12, 4);
-                    pos += 16;
-                    if (pos + bl > outBuf.size()) break;
-                    outIdx[{sh, sl}] = {(uint32_t)pos, bl};
-                    pos += bl;
-                }
-            } else {
-                outBuf.clear();
-            }
-        } else {
-            outBuf.clear();
-        }
+        unsigned damaged = 0;
+        outIdx = code_pack::parse(outBuf.data(), got, damaged);
+        if (damaged) logf("[v8-pack] %u damaged entries left out", damaged);
+        if (outIdx.empty()) std::vector<uint8_t>().swap(outBuf);
     }
     sceIoClose(fd);
     return true;
 }
 
 static void *packPreloadWorker(void *) {
-    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_2);
-    sceKernelChangeThreadPriority(0, 176);
+    onCacheCore(176);
     const uint64_t t0 = shimNowUs();
     g_packPreloadFound = loadPackFromDisk(g_packPreloadPath.c_str(),
                                           g_packPreloadBuf, g_packPreloadIndex);
@@ -1100,14 +1515,12 @@ void JS_V8_PreloadCodeCachePackAsync(const char *packKey) {
 }
 
 static void *packFlushWorker(void *) {
-    sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_2);
-    sceKernelChangeThreadPriority(0, 182);
+    onCacheCore(182);
     const uint64_t t0 = shimNowUs();
     bool ok = false;
     const size_t totalBytes = g_packFlushBuf.size();
     if (!g_packFlushPath.empty() && totalBytes > 0) {
-        mkdir("ux0:/data/hardrpg", 0777);
-        mkdir(kCodeCacheDir, 0777);
+        makeCacheDir();
         std::string tmp = g_packFlushPath + ".tmp";
         SceUID fd = sceIoOpen(tmp.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
         if (fd >= 0) {
@@ -1164,6 +1577,7 @@ void JS_V8_BeginCodeCachePack(const char *packKey) {
     g_packHits = g_packMisses = g_packRejected = 0;
     g_packBuf.clear();
     g_packIndex.clear();
+    g_packUsed.clear();
     g_packNew.clear();
     if (codeCacheOff() || !packKey || !packKey[0]) {
         if (g_packPreloadRunning) {
@@ -1221,78 +1635,38 @@ void JS_V8_EndCodeCachePack(void) {
     const uint64_t t0 = shimNowUs();
     size_t queuedBytes = 0;
     if (g_packDirty && !g_packPath.empty()) {
-        // Count merged entries & exact serialized byte size so we assemble one
-        // contiguous buffer in RAM (~5 ms) and defer the SD write to Core 2
+        // One contiguous buffer in RAM (~5 ms); the SD write waits for Core 2
         // after Scene_Boot completes (zero cold-boot stall + 1-3 big writes).
-        uint32_t totalCount = 0;
-        size_t totalBytes = 16;
-        for (const auto &kv : g_packIndex) {
-            if (g_packNew.find(kv.first) != g_packNew.end()) continue;
-            if (kv.second.offset + kv.second.size <= g_packBuf.size()) {
-                ++totalCount;
-                totalBytes += 16u + kv.second.size;
-            }
-        }
-        for (const auto &kv : g_packNew) {
-            ++totalCount;
-            totalBytes += 16u + kv.second.size();
-        }
-        if (totalBytes <= 24u * 1024u * 1024u) {
-            try {
-                std::vector<uint8_t> out;
-                out.resize(totalBytes);
-                uint8_t *dst = out.data();
-                memcpy(dst, "V8PK", 4);
-                const uint32_t ver = 1, res = 0;
-                memcpy(dst + 4, &ver, 4);
-                memcpy(dst + 8, &totalCount, 4);
-                memcpy(dst + 12, &res, 4);
-                size_t pos = 16;
-                auto appendEntry = [&](const V8PackKey &k, const uint8_t *blob, uint32_t blen) {
-                    memcpy(dst + pos, &k.hash, 8);
-                    memcpy(dst + pos + 8, &k.len, 4);
-                    memcpy(dst + pos + 12, &blen, 4);
-                    pos += 16;
-                    if (blen > 0) {
-                        memcpy(dst + pos, blob, blen);
-                        pos += blen;
-                    }
-                };
-                for (const auto &kv : g_packIndex) {
-                    if (g_packNew.find(kv.first) != g_packNew.end()) continue;
-                    if (kv.second.offset + kv.second.size <= g_packBuf.size())
-                        appendEntry(kv.first, g_packBuf.data() + kv.second.offset, kv.second.size);
-                }
-                for (const auto &kv : g_packNew) {
-                    appendEntry(kv.first, kv.second.data(), (uint32_t)kv.second.size());
-                }
-                g_packFlushPath = g_packPath;
-                g_packFlushBuf.swap(out);
-                queuedBytes = pos;
-            } catch (...) {
-                g_packFlushPath.clear();
-                std::vector<uint8_t>().swap(g_packFlushBuf);
-            }
+        try {
+            g_packFlushBuf = code_pack::build(g_packIndex, g_packBuf, g_packNew);
+            // Too large with what older versions of the scripts left behind.
+            if (g_packFlushBuf.empty()) g_packFlushBuf = code_pack::build(g_packUsed, g_packBuf, g_packNew);
+            g_packFlushPath = g_packFlushBuf.empty() ? std::string() : g_packPath;
+            queuedBytes = g_packFlushBuf.size();
+        } catch (...) {
+            g_packFlushPath.clear();
+            std::vector<uint8_t>().swap(g_packFlushBuf);
         }
     }
     const uint64_t t1 = shimNowUs();
+    if (g_scriptTextBefore)
+        logf("[v8] script text %uKB -> %uKB, outside the script heap, in %.0f ms",
+             (unsigned)(g_scriptTextBefore >> 10), (unsigned)(g_scriptTextAfter >> 10), g_scriptTextMs);
+    if (g_noteTags.functions || noteTagsOff())
+        logf("[note-tags] %s: functions=%u notes=%u tests=%u", noteTagsOff() ? "off" : "on",
+             g_noteTags.functions, g_noteTags.splits, g_noteTags.matches);
     logf("[v8-pack] end hits=%u misses=%u rejected=%u queued=%uKB flush_ms=%.1f",
          g_packHits, g_packMisses, g_packRejected,
          (unsigned)(queuedBytes >> 10), (t1 - t0) / 1000.0);
     std::vector<uint8_t>().swap(g_packBuf);
-    std::unordered_map<V8PackKey, V8PackSpan, V8PackKeyHash>().swap(g_packIndex);
+    code_pack::Index().swap(g_packIndex);
+    code_pack::Index().swap(g_packUsed);
     std::unordered_map<V8PackKey, std::vector<uint8_t>, V8PackKeyHash>().swap(g_packNew);
     g_packPath.clear();
     g_packActive = false;
     g_packDirty = false;
 }
-#else
-void JS_V8_PreloadCodeCachePackAsync(const char *) {}
-void JS_V8_BeginCodeCachePack(const char *) {}
-void JS_V8_EndCodeCachePack(void) {}
-void JS_V8_TriggerPendingCodeCacheFlush(void) {}
-void JS_V8_WaitPendingCodeCacheFlush(void) {}
-#endif
+
 static uint64_t g_pumpBudgetUs = 4000;   // V8 task time per frame (JS_V8_SetPumpBudgetUs)
 static uint32_t g_pumpSaturated = 0;     // frames whose V8 tasks used the whole budget
 
@@ -1308,17 +1682,243 @@ void JS_V8_SetPumpBudgetUs(uint64_t us)
 
 void JS_V8_FlushReleases(void) { flushReleases(); }
 
+bool JS_V8_MarkingInSteps(void) { return g_marking; }
+
+uint32_t JS_V8_FullGcCount(int64_t *freedBytes)
+{
+    if (freedBytes) *freedBytes = g_fullGcFreed;
+    return g_fullGcCount;
+}
+
+void JS_V8_ScriptMemory(int64_t *now, int64_t *afterLast)
+{
+    *now = g_iso ? scriptMemory(g_iso) : 0;
+    *afterLast = g_fullGcCount ? g_fullGcBefore - g_fullGcFreed : 0;
+}
+
+int JS_V8_PumpTasksNow(uint64_t budgetUs)
+{
+    if (!g_iso || !g_platform) return 0;
+    const uint64_t start = shimNowUs();
+    int ran = 0;
+    while (shimNowUs() - start < budgetUs &&
+           v8::platform::PumpMessageLoop(g_platform.get(), g_iso)) ++ran;
+    return ran;
+}
+
+static void startMarking();
+
+int JS_V8_SweepSome(uint64_t frameUs)
+{
+    // Marking may only start once every page of the last full collection is
+    // swept. Without sweeper threads V8 did that all at once, at the start of
+    // the next marking: 0.6 s in Karryn's Prison. Now each frame sweeps a page
+    // or two (about 2 ms each), slow frames more, near-full frames only some.
+    if (!g_sweepLeft || !g_sweepSome || g_marking || !g_heap || !hrpg_v8_sweep_pages) return 0;
+    // With the next collection waiting it is quicker about it.
+    static unsigned busy = 0;
+    if (!g_startWaits && frameUs >= 8000 && frameUs < 20000 && ++busy % 3) return 0;
+    const uint64_t budget = g_startWaits ? std::min<uint64_t>(std::max<uint64_t>(frameUs / 6, 2000), 15000)
+                                         : std::min<uint64_t>(frameUs / 16, 15000);
+    const uint64_t start = shimNowUs();
+    int swept = 0;
+    do {
+        if (!hrpg_v8_sweep_pages(g_heap, 1)) {
+            g_sweepLeft = false;
+            break;
+        }
+        ++swept;
+    } while (shimNowUs() - start < budget);
+    g_sweepUs += shimNowUs() - start;
+    if (!g_sweepLeft && g_startWaits) startMarking();
+    return swept;
+}
+
+uint32_t JS_V8_LookupRefills(void) { return &hrpg_v8_stub_sets ? hrpg_v8_stub_sets : 0; }
+
+// --hrpg-slow-stacks: a thread asks V8 every 100 ms of a slow frame where the
+// script is. V8 answers at the next loop or function start, so a late answer
+// means the time went into one native or engine call.
+static std::atomic<uint64_t> g_frameStartUs{0};
+static void slowStackAnswer(v8::Isolate *, void *asked)
+{
+    char stack[600];
+    const uint64_t now = shimNowUs(), frame = g_frameStartUs.load();
+    if (!JS_V8_StackSummary(stack, sizeof(stack))) stack[0] = 0;
+    logf("[slow-stack] %u ms into the frame, answered after %u ms, lookups refilled %u: %s",
+         (unsigned)((now - frame) / 1000), (unsigned)((now - (uint64_t)(uintptr_t)asked * 1000) / 1000),
+         JS_V8_LookupRefills(), stack);
+}
+static void slowStackThread()
+{
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const uint64_t frame = g_frameStartUs.load(), now = shimNowUs();
+        if (frame && now > frame + 300000)
+            g_iso->RequestInterrupt(slowStackAnswer, (void *)(uintptr_t)(now / 1000));
+    }
+}
+// A frame starts: how long V8 may mark in it while the script allocates. V8
+// does 5 ms at every 64 KB, without end: 32 ms in each frame of Snowman's
+// Miracle (13.7 instead of 34 frames a second) and 0.45 s in the frames that
+// build a battle in Karryn's Prison. The steps between frames take a sixth of
+// the frame anyway; here it is as much again. No limit when memory is short or
+// when marking took 30 s: then it has to end.
+void JS_V8_MarkingShare(uint64_t lastFrameUs, bool memoryShort)
+{
+    if (!&hrpg_v8_alloc_mark_left_us) return;
+    const uint64_t now = shimNowUs();
+    // What the frame that just ended had of it, for the log.
+    static uint64_t before = 0;
+    const uint64_t took = hrpg_v8_mark_us[1] - before;
+    before = hrpg_v8_mark_us[1];
+    if (took) {
+        auto &f = g_markFrames[hrpg_v8_alloc_mark_left_us < 0 || lastFrameUs >= 2000000];
+        f.us += took;
+        ++f.frames;
+        f.longestUs = std::max(f.longestUs, took);
+    }
+    if (g_markInScript || memoryShort || (g_marking && now - g_markStartUs > 30000000)) {
+        hrpg_v8_alloc_mark_left_us = -1;
+        return;
+    }
+    hrpg_v8_alloc_mark_left_us = (int)std::min<uint64_t>(std::max<uint64_t>(lastFrameUs / 6, 3000), 15000);
+    hrpg_v8_alloc_mark_until_us = (int64_t)now + 2000000;
+}
+
+void JS_V8_FrameStarts(void)
+{
+    if (!g_slowStacks || !g_iso) return;
+    if (!g_frameStartUs.exchange(shimNowUs())) std::thread(slowStackThread).detach();
+}
+
+// v8::internal::Heap::StartIncrementalMarking(flags, reason, callback flags, collector)
+// and FinalizeIncrementalMarkingAtomically(reason). The flags are one byte.
+extern "C" void _ZN2v88internal4Heap23StartIncrementalMarkingENS_4base5FlagsINS0_6GCFlagEhhEENS0_23GarbageCollectionReasonENS_15GCCallbackFlagsENS0_16GarbageCollectorE(
+    void *heap, uint8_t flags, int reason, int callbackFlags, int collector);
+extern "C" void _ZN2v88internal4Heap36FinalizeIncrementalMarkingAtomicallyENS0_23GarbageCollectionReasonE(
+    void *heap, int reason);
+// v8::internal::EmbedderStackStateScope: tells V8, while it lives, that no
+// JavaScript is running below. V8 takes "maybe" otherwise and then never
+// compacts compiled code, so the code window stays full of half-empty pages.
+extern "C" void _ZN2v88internal23EmbedderStackStateScopeC1EPNS0_4HeapENS0_24EmbedderStackStateOriginEN5cppgc18EmbedderStackStateE(
+    void *scope, void *heap, int origin, int state);
+extern "C" void _ZN2v88internal23EmbedderStackStateScopeD1Ev(void *scope);
+namespace {
+struct NoJsBelow {
+    alignas(8) char scope[48];   // Heap*, state, optional origin: 16 or 24 bytes
+    explicit NoJsBelow(void *heap) {
+        _ZN2v88internal23EmbedderStackStateScopeC1EPNS0_4HeapENS0_24EmbedderStackStateOriginEN5cppgc18EmbedderStackStateE(
+            scope, heap, 1 /* explicit */, 1 /* no heap pointers */);
+    }
+    ~NoJsBelow() { _ZN2v88internal23EmbedderStackStateScopeD1Ev(scope); }
+};
+constexpr int kReasonFinalizeViaTask = 9, kReasonMemoryPressure = 16;
+}
+
+static bool jsRunning()
+{
+    v8::HandleScope hs(g_iso);
+    return v8::StackTrace::CurrentStackTrace(g_iso, 1)->GetFrameCount() != 0;
+}
+
+static void startMarking()
+{
+    g_startWaits = false;
+    if (g_marking) return;
+    const uint64_t start = shimNowUs();
+    _ZN2v88internal4Heap23StartIncrementalMarkingENS_4base5FlagsINS0_6GCFlagEhhEENS0_23GarbageCollectionReasonENS_15GCCallbackFlagsENS0_16GarbageCollectorE(
+        g_heap, 0, kReasonMemoryPressure, 0, 1 /* mark-compact */);
+    g_startUs += shimNowUs() - start;
+}
+
+int JS_V8_TakeLimitWarning(void)
+{
+    const bool asks = g_limitAsks;
+    g_limitAsks = false;
+    return asks;
+}
+
 void JS_V8_StartIncrementalGc(JSContext *)
 {
     // Starts incremental marking if none is running; V8 then marks in small
     // steps (allocation and the pumped task queue) instead of one long pause.
-    if (g_iso) g_iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
+    // V8's own request for this (moderate memory pressure) also asks for the
+    // smallest heap, which moves up to 12 MB per space inside the final pause.
+    // (Compiled code of a finished scene is still dropped either way: see
+    // tests/test_v8_gc_keeps_code.cpp.)
+    // V8 stops the program when asked for one with this test switch on.
+    if (!g_iso || g_flags.find("--no-incremental-marking") != std::string::npos) return;
+    if (!g_heap || g_oldGc) {
+        g_iso->MemoryPressureNotification(v8::MemoryPressureLevel::kModerate);
+    } else if (g_sweepLeft && g_sweepSome && !g_oldSteps && &hrpg_v8_sweep_pages) {
+        // V8 would sweep what the last collection left all at once first: 0.2
+        // to 0.5 s in Karryn's Prison when one follows soon after another.
+        // JS_V8_SweepSome does that over the next frames, then starts this one.
+        g_startWaits = true;
+    } else {
+        startMarking();
+    }
+}
+
+void JS_V8_CompileStats(uint32_t *count, uint64_t *compileUs, uint64_t *optimizeUs)
+{
+    *count = compiledLazy();
+    *compileUs = &hrpg_v8_lazy_us ? hrpg_v8_lazy_us : 0;
+    *optimizeUs = &hrpg_v8_optimize_us ? hrpg_v8_optimize_us : 0;
+}
+
+bool JS_V8_OldSteps(void) { return g_oldSteps; }
+bool JS_V8_ShortRest(void) { return g_shortRest; }
+bool JS_V8_OldSceneStop(void) { return g_oldSceneStop; }
+bool JS_V8_EarlyCleanups(void) { return g_earlyCleanups; }
+bool JS_V8_TurbofanCanWait(void) { return g_turnsHold; }
+void JS_V8_TurbofanWaits(bool loading)
+{
+    if (!g_turnsHold) return;
+    static turbofan_turns::HoldRule rule;
+    static uint32_t busy = 0;
+    const uint64_t ms = shimNowUs() / 1000;
+    static uint64_t since = ms;
+    const bool hold = rule.next(loading, ms);
+    if (hold == g_turns->held()) return;
+    g_turns->hold(hold);
+    const uint32_t now = g_turns->busyMs();
+    logf("[v8-turbofan] %s after %llu ms, at work for %u ms of those%s", hold ? "waits" : "goes on",
+         (unsigned long long)(ms - since), now - busy, g_turns->found() ? "" : " (its job was not found)");
+    since = ms;
+    busy = now;
+}
+void JS_V8_SetHeapGrowth(int percent) { g_growPercent = percent; }
+
+void JS_V8_TaskTimes(uint64_t *tasksUs, uint64_t *sweepUs, uint64_t *startUs)
+{
+    *tasksUs = g_taskUs;
+    *sweepUs = g_sweepUs;
+    *startUs = g_startUs;
+}
+
+bool JS_V8_FinishIncrementalGc(void)
+{
+    if (!g_iso || !g_heap || !g_marking || jsRunning()) return false;
+    NoJsBelow scope(g_heap);
+    v8::HandleScope hs(g_iso);
+    _ZN2v88internal4Heap36FinalizeIncrementalMarkingAtomicallyENS0_23GarbageCollectionReasonE(
+        g_heap, kReasonFinalizeViaTask);
+    return !g_marking;
 }
 
 void JS_RunGC(JSRuntime *rt)
 {
     // A forced full GC runs the finalizers before it returns, as QuickJS does.
     rt->iso->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection);
+}
+
+void JS_V8_RunGcBetweenFrames(JSRuntime *rt)
+{
+    if (g_oldGc || jsRunning()) { JS_RunGC(rt); return; }
+    rt->iso->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection,
+                                                v8::StackState::kNoHeapPointers);
 }
 
 void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
@@ -1386,11 +1986,47 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     // one frame; the rest now waits for the next frames.
     // The runtime raises the budget during long loading frames
     // (JS_V8_SetPumpBudgetUs) so a marking pass can finish while a scene loads.
+    // How much one compile took at once: each new high of 2 MB or more.
+    static unsigned zoneLogged = 0;
+    unsigned zoneUsed, zonePeak;
+    zoneMemory(&zoneUsed, &zonePeak);
+    if (zonePeak >= zoneLogged + 64) {
+        logf("[v8-zone] compiler memory: %u KB now, %u KB at most", zoneUsed * 32, zonePeak * 32);
+        zoneLogged = zonePeak;
+    }
+    // The code window filled up: collect once in small steps, which drops the
+    // compiled code of functions that have not run lately (--flush-baseline-code).
+    static unsigned refusedSeen = 0;
+    static uint64_t lastCodeGcUs = 0;
+    static unsigned heldAt = 0;
+    if (g_codeHolders && hrpg_v8_code_holders && g_heap && !g_marking && heldAt != g_fullGcCount) {
+        heldAt = g_fullGcCount;
+        unsigned h[16] = {};
+        hrpg_v8_code_holders(g_heap, h);
+        static const char *const who[7] = {"other", "function", "function+link", "link only", "loop link",
+                                           "deoptimized on a function", "deoptimized, rest"};
+        char line[400];
+        int n = 0;
+        for (int k = 0; k < 7; ++k)
+            n += snprintf(line + n, sizeof(line) - n, "%s %u KB (%u), ", who[k], h[k] >> 10, h[8 + k]);
+        logf("[v8-held] %sfunctions %u, without vector %u", line, h[7], h[15]);
+    }
+    const unsigned refused = g_codeRefused.load();
+    const bool full = refused != refusedSeen;
+    if ((full || codeWindowFilling()) && (!lastCodeGcUs || shimNowUs() - lastCodeGcUs > codeWaitUs(20))) {
+        if (!full) logf("[v8-code] window filling up, collecting in steps");
+        else logf("[v8-code] window full: %u functions refused (%u KB), collecting in steps; %u may compile again",
+             refused - refusedSeen, g_codeRefusedBytes.exchange(0) >> 10, g_codeBansSkipped);
+        refusedSeen = refused;
+        lastCodeGcUs = shimNowUs();
+        JS_V8_StartIncrementalGc(rt->ctx);   // pctx may be null
+    }
     if (g_pumpBudgetUs > 0) {
         const uint64_t pumpStart = shimNowUs();
         while (v8::platform::PumpMessageLoop(g_platform.get(), rt->iso)) {
             if (shimNowUs() - pumpStart >= g_pumpBudgetUs) { ++g_pumpSaturated; break; }
         }
+        g_taskUs += shimNowUs() - pumpStart;
     }
     rt->iso->PerformMicrotaskCheckpoint();
     if (g_nativeProf) dumpNativeProfile();
@@ -1756,12 +2392,101 @@ JSValue JS_CallConstructor(JSContext *ctx, JSValueConst func_obj, int argc, JSVa
     return fromOwned(r);
 }
 
+namespace {
+class ExtOneByte : public v8::String::ExternalOneByteStringResource {
+public:
+    ExtOneByte(char *d, size_t n) : d_(d), n_(n) {}
+    const char *data() const override { return d_; }
+    size_t length() const override { return n_; }
+    void Dispose() override { free(d_); delete this; }
+private:
+    char *d_; size_t n_;
+};
+
+// ux0:/data/runtime_note_tags_off.txt (PC: FH_NOTE_TAGS_OFF) leaves the loops
+// over note tags as the plugins have them.
+bool noteTagsOff()
+{
+    static int off = -1;
+    if (off < 0) {
+#if defined(__vita__) || defined(VITA)
+        FILE *f = vita_mem::ux0DataMayExist("ux0:/data/runtime_note_tags_off.txt")
+                      ? fopen("ux0:/data/runtime_note_tags_off.txt", "rb") : nullptr;
+        if (f) fclose(f);
+        off = f != nullptr;
+#else
+        off = getenv("FH_NOTE_TAGS_OFF") != nullptr;
+#endif
+    }
+    return off == 1;
+}
+
+// __hrpgNoteLines has to be there before a changed script runs.
+bool noteTagsHelper(v8::Isolate *iso, Local<v8::Context> c)
+{
+    Local<v8::String> name = v8::String::NewFromUtf8Literal(iso, "__hrpgNoteLines");
+    if (c->Global()->HasOwnProperty(c, name).FromMaybe(false)) return true;
+    v8::TryCatch tc(iso);
+    Local<v8::String> src;
+    Local<v8::Script> script;
+    return v8::String::NewFromUtf8(iso, note_tags::kHelper).ToLocal(&src) &&
+           v8::Script::Compile(c, src).ToLocal(&script) && !script->Run(c).IsEmpty();
+}
+
+// Text of a game script as V8 keeps it for the rest of the session: smaller
+// (script_compact.h) and in C memory instead of the script heap. Empty when
+// the original has to be used.
+// `changed` tells whether its loops over note tags were made quicker.
+Local<v8::String> compactScript(v8::Isolate *iso, Local<v8::Context> c, const char *input, size_t len,
+                                const char *filename, bool &changed)
+{
+    changed = false;
+    if (!filename || filename[0] == '<') return {};
+    const bool notes = !noteTagsOff() && note_tags::worthALook(input, len);
+    if (len < 4096 && !notes) return {};
+    struct Clock {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Clock() { g_scriptTextMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
+    } clock;
+    std::string text;
+    std::vector<script_compact::Span> spans;
+    const bool shorter = script_compact::compact(input, len, text, notes ? &spans : nullptr);
+    if (notes && !text.empty()) {
+        std::string quick;
+        note_tags::Stats st;
+        if (note_tags::Rewriter(text, spans).run(quick, &st) && noteTagsHelper(iso, c)) {
+            changed = true;
+            text.swap(quick);
+            g_noteTags.functions += st.functions;
+            g_noteTags.splits += st.splits;
+            g_noteTags.matches += st.matches;
+        }
+    }
+    if (!shorter && !changed) return {};
+    const size_t before = script_compact::Compactor::originalBytes(input, len);
+    char *d = (char *)malloc(text.size());
+    if (!d) return {};
+    memcpy(d, text.data(), text.size());
+    const size_t n = text.size();
+    std::string().swap(text);
+    ExtOneByte *r = new (std::nothrow) ExtOneByte(d, n);
+    if (!r) { free(d); return {}; }
+    Local<v8::String> out;
+    if (!v8::String::NewExternalOneByte(iso, r).ToLocal(&out)) { r->Dispose(); return {}; }
+    g_scriptTextBefore += before;
+    g_scriptTextAfter += n;
+    return out;
+}
+}  // namespace
+
 JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len, const char *filename, int)
 {
     ENTER(ctx);
     v8::TryCatch tc(iso);
-    Local<v8::String> src;
-    if (!v8::String::NewFromUtf8(iso, input, v8::NewStringType::kNormal, (int)input_len).ToLocal(&src))
+    bool noteTagsChanged = false;
+    Local<v8::String> src = compactScript(iso, c, input, input_len, filename, noteTagsChanged);
+    if (src.IsEmpty() &&
+        !v8::String::NewFromUtf8(iso, input, v8::NewStringType::kNormal, (int)input_len).ToLocal(&src))
         return throwMsg(ctx, kRangeError, "script source too large");
     Local<v8::String> name;
     if (!v8::String::NewFromUtf8(iso, filename ? filename : "<eval>").ToLocal(&name))
@@ -1769,7 +2494,6 @@ JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len, const char 
     v8::ScriptOrigin origin(name);
     Local<v8::Script> script;
     Local<Value> r;
-#if defined(__vita__) || defined(VITA)
     // Code cache for game scripts: when a per-game .v8pack is loaded, serve
     // every script >= 4 KB directly from RAM (zero SD opens) and flush new
     // bytecode entries once at end of bootGame. Outside bootGame, keep the
@@ -1796,7 +2520,8 @@ JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len, const char 
         }
         h1 ^= h2 >> 7;
         h2 ^= h1 >> 11;
-        const uint64_t h = ((uint64_t)h1 << 32) | (uint64_t)h2;
+        // V8 itself only compares the length of the text.
+        const uint64_t h = (((uint64_t)h1 << 32) | (uint64_t)h2) ^ (noteTagsChanged ? 0x6e6f746554616731ULL : 0);
         const V8PackKey pk{h, (uint32_t)input_len};
 
         v8::ScriptCompiler::CachedData *cached = nullptr;
@@ -1815,6 +2540,7 @@ JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len, const char 
                 if (it != g_packIndex.end() &&
                     it->second.offset + it->second.size <= g_packBuf.size() &&
                     it->second.size > 0) {
+                    g_packUsed[pk] = it->second;
                     uint8_t *buf = new (std::nothrow) uint8_t[it->second.size];
                     if (buf) {
                         memcpy(buf, g_packBuf.data() + it->second.offset, it->second.size);
@@ -1878,8 +2604,7 @@ JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len, const char 
                     g_packNew[pk] = std::move(blob);
                     g_packDirty = true;
                 } else {
-                    mkdir("ux0:/data/hardrpg", 0777);
-                    mkdir(kCodeCacheDir, 0777);
+                    makeCacheDir();
                     char tmp[170];
                     snprintf(tmp, sizeof tmp, "%s.tmp", path);
                     SceUID wfd = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
@@ -1900,7 +2625,6 @@ JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len, const char 
                  (t2 - t1) / 1000.0, (t3 - t2) / 1000.0);
         return fromOwned(r);
     }
-#endif
     if (!v8::Script::Compile(c, src, &origin).ToLocal(&script) || !script->Run(c).ToLocal(&r))
         return caught(ctx, tc);
     return fromOwned(r);
@@ -2038,18 +2762,35 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst v, JS_BO
 
 void JS_FreeCString(JSContext *, const char *ptr) { free((void *)ptr); }
 
+bool JS_V8_HasLoneSurrogate(JSContext *ctx, JSValueConst v)
+{
+    ENTER(ctx);
+    Local<Value> l = toLocal(v);
+    if (!l->IsString()) return false;
+    Local<v8::String> s = l.As<v8::String>();
+    if (s->IsOneByte()) return false;
+    const int len = s->Length();
+    if (len <= 0) return false;
+    std::vector<uint16_t> buf((size_t)len);
+    s->Write(iso, buf.data(), 0, len, v8::String::NO_NULL_TERMINATION);
+    for (int i = 0; i < len; ++i) {
+        const uint16_t u = buf[(size_t)i];
+        if (u >= 0xD800u && u <= 0xDBFFu) {
+            if (i + 1 < len && buf[(size_t)i + 1] >= 0xDC00u && buf[(size_t)i + 1] <= 0xDFFFu) {
+                ++i;
+            } else {
+                return true;
+            }
+        } else if (u >= 0xDC00u && u <= 0xDFFFu) {
+            return true;
+        }
+    }
+    return false;
+}
+
 namespace {
 // Text kept in C memory: V8 frees it when the string dies, and it does not
 // count against the JS heap limit.
-class ExtOneByte : public v8::String::ExternalOneByteStringResource {
-public:
-    ExtOneByte(char *d, size_t n) : d_(d), n_(n) {}
-    const char *data() const override { return d_; }
-    size_t length() const override { return n_; }
-    void Dispose() override { free(d_); delete this; }
-private:
-    char *d_; size_t n_;
-};
 class ExtTwoByte : public v8::String::ExternalStringResource {
 public:
     ExtTwoByte(uint16_t *d, size_t n) : d_(d), n_(n) {}
@@ -2081,10 +2822,12 @@ inline uint32_t utf8Next(const uint8_t *s, size_t n, size_t &i)
 }
 }  // namespace
 
-JSValue JS_V8_NewExternalStringUtf8(JSContext *ctx, const char *str, size_t len)
+namespace {
+// Returns JS_UNDEFINED when the text cannot be kept in C memory.
+JSValue tryExternalStringUtf8(JSContext *ctx, const char *str, size_t len)
 {
     const uint8_t *s = reinterpret_cast<const uint8_t *>(str);
-    if (len == 0 || len > 0x1fffffe8) return JS_NewStringLen(ctx, str, len);
+    if (len == 0 || len > 0x1fffffe8) return JS_UNDEFINED;
     // Fast path for pure ASCII (Troops.json 12.5MB, CommonEvents.json 5.75MB):
     // 8-byte word high-bit check + single memcpy instead of two byte-by-byte UTF-8 passes.
     bool pureAscii = true;
@@ -2104,12 +2847,12 @@ JSValue JS_V8_NewExternalStringUtf8(JSContext *ctx, const char *str, size_t len)
     if (pureAscii) {
         ENTER(ctx);
         char *d = (char *)malloc(len);
-        if (!d) return JS_NewStringLen(ctx, str, len);
+        if (!d) return JS_UNDEFINED;
         memcpy(d, s, len);
         ExtOneByte *r = new (std::nothrow) ExtOneByte(d, len);
-        if (!r) { free(d); return JS_NewStringLen(ctx, str, len); }
+        if (!r) { free(d); return JS_UNDEFINED; }
         Local<v8::String> out;
-        if (!v8::String::NewExternalOneByte(iso, r).ToLocal(&out)) { r->Dispose(); return JS_NewStringLen(ctx, str, len); }
+        if (!v8::String::NewExternalOneByte(iso, r).ToLocal(&out)) { r->Dispose(); return JS_UNDEFINED; }
         return fromOwned(out);
     }
     // Resume from offset k (bytes [0, k) are already verified pure ASCII).
@@ -2132,16 +2875,16 @@ JSValue JS_V8_NewExternalStringUtf8(JSContext *ctx, const char *str, size_t len)
         }
         const uint32_t cp = utf8Next(s, len, i);
         // Invalid UTF-8: V8's own decoder decides the replacement characters.
-        if (cp == kBadUtf8) return JS_NewStringLen(ctx, str, len);
+        if (cp == kBadUtf8) return JS_UNDEFINED;
         if (cp > 0xFF) latin1 = false;
         units += cp > 0xFFFF ? 2 : 1;
     }
-    if (units == 0 || units > 0x1fffffe8) return JS_NewStringLen(ctx, str, len);
+    if (units == 0 || units > 0x1fffffe8) return JS_UNDEFINED;
     ENTER(ctx);
     Local<v8::String> out;
     if (latin1) {
         char *d = (char *)malloc(units);
-        if (!d) return JS_NewStringLen(ctx, str, len);
+        if (!d) return JS_UNDEFINED;
         if (k > 0) memcpy(d, s, k);
         size_t o = k;
         for (size_t i = k; i < len;) {
@@ -2162,11 +2905,11 @@ JSValue JS_V8_NewExternalStringUtf8(JSContext *ctx, const char *str, size_t len)
             d[o++] = (char)utf8Next(s, len, i);
         }
         ExtOneByte *r = new (std::nothrow) ExtOneByte(d, units);
-        if (!r) { free(d); return JS_NewStringLen(ctx, str, len); }
-        if (!v8::String::NewExternalOneByte(iso, r).ToLocal(&out)) { r->Dispose(); return JS_NewStringLen(ctx, str, len); }
+        if (!r) { free(d); return JS_UNDEFINED; }
+        if (!v8::String::NewExternalOneByte(iso, r).ToLocal(&out)) { r->Dispose(); return JS_UNDEFINED; }
     } else {
         uint16_t *d = (uint16_t *)malloc(units * sizeof(uint16_t));
-        if (!d) return JS_NewStringLen(ctx, str, len);
+        if (!d) return JS_UNDEFINED;
         size_t o = 0;
         for (; o + 8 <= k; o += 8) {
             d[o + 0] = s[o + 0]; d[o + 1] = s[o + 1]; d[o + 2] = s[o + 2]; d[o + 3] = s[o + 3];
@@ -2196,10 +2939,30 @@ JSValue JS_V8_NewExternalStringUtf8(JSContext *ctx, const char *str, size_t len)
             }
         }
         ExtTwoByte *r = new (std::nothrow) ExtTwoByte(d, units);
-        if (!r) { free(d); return JS_NewStringLen(ctx, str, len); }
-        if (!v8::String::NewExternalTwoByte(iso, r).ToLocal(&out)) { r->Dispose(); return JS_NewStringLen(ctx, str, len); }
+        if (!r) { free(d); return JS_UNDEFINED; }
+        if (!v8::String::NewExternalTwoByte(iso, r).ToLocal(&out)) { r->Dispose(); return JS_UNDEFINED; }
     }
     return fromOwned(out);
+}
+}  // namespace
+
+// A string whose characters live in C memory (outside the JS heap limit);
+// copies it into the JS heap when that is not possible.
+JSValue JS_V8_NewExternalStringUtf8(JSContext *ctx, const char *str, size_t len)
+{
+    JSValue v = tryExternalStringUtf8(ctx, str, len);
+    if (!JS_IsUndefined(v)) return v;
+    return JS_NewStringLen(ctx, str, len);
+}
+
+// The same, but leaves the choice to the caller: JS_UNDEFINED means the
+// text did not fit in C memory and the caller should pick a cheaper form
+// rather than a multi-MB V8 heap string.
+JSValue JS_V8_NewExternalStringUtf8Try(JSContext *ctx, const char *str, size_t len)
+{
+    const uint8_t *s = reinterpret_cast<const uint8_t *>(str);
+    if (len == 0 || len > 0x1fffffe8) return JS_UNDEFINED;
+    return tryExternalStringUtf8(ctx, str, len);
 }
 
 JSValue JS_NewStringLen(JSContext *ctx, const char *str1, size_t len1)
@@ -2369,3 +3132,381 @@ v8::Local<v8::Object> newClassObject(JSContext *ctx, JSClassID class_id, void *o
 }
 
 } // namespace v8bridge
+
+// v8::internal::LocalHeap::PerformCollectionAndAllocateAgain(size, type, origin,
+// alignment), linked with --wrap: V8 found no room for an allocation outside the
+// interpreter's own path. For compiled code (type 2, kCode) it would run two or
+// three full collections, 4 s each on the Vita, one set per function, and the
+// code window stays full in between. The code is only a faster version of a
+// function that already runs, so refuse it (V8 allows a null result here) and
+// let JS_ExecutePendingJob start one collection in small steps instead.
+#define HRPG_RETRY(prefix) prefix##_ZN2v88internal9LocalHeap33PerformCollectionAndAllocateAgainEiNS0_14AllocationTypeENS0_16AllocationOriginENS0_19AllocationAlignmentE
+extern "C" void *HRPG_RETRY(__real_)(void *heap, int size, int type, int origin, int alignment) __attribute__((weak));
+extern "C" void *HRPG_RETRY(__wrap_)(void *heap, int size, int type, int origin, int alignment)
+{
+#ifndef VITA
+    // Tests: V8's own way, to compare.
+    static const bool v8Way = getenv("FH_CODE_RETRY") != nullptr;
+    if (v8Way) return HRPG_RETRY(__real_)(heap, size, type, origin, alignment);
+#endif
+    if ((type & 0xFF) == 2) {
+        g_codeRefused.fetch_add(1);
+        g_codeRefusedBytes.fetch_add((unsigned)size);
+        return nullptr;
+    }
+    return HRPG_RETRY(__real_)(heap, size, type, origin, alignment);
+}
+
+// v8::internal::SharedFunctionInfo::DisableOptimization(isolate, reason): after a
+// compile that ended without code V8 never compiles that function again, and it
+// drops to its slowest form until the game is closed. That is right for code that
+// cannot be built, but here the code window was only full for a moment. Leave the
+// function alone, so V8 compiles it again once the collection has made room.
+// BailoutReason::kCodeGenerationFailed is 3 in V8 12.4.
+#define HRPG_NOOPT(prefix) prefix##_ZN2v88internal18SharedFunctionInfo19DisableOptimizationEPNS0_7IsolateENS0_13BailoutReasonE
+extern "C" void HRPG_NOOPT(__real_)(void *shared, void *isolate, uint8_t reason) __attribute__((weak));
+extern "C" void HRPG_NOOPT(__wrap_)(void *shared, void *isolate, uint8_t reason)
+{
+#ifndef VITA
+    // Tests: V8's own way, to compare.
+    static const bool v8Way = getenv("FH_CODE_BAN") != nullptr;
+#else
+    constexpr bool v8Way = false;
+#endif
+    if (!v8Way && reason == 3 && g_codeRefused.load()) { ++g_codeBansSkipped; return; }
+    HRPG_NOOPT(__real_)(shared, isolate, reason);
+}
+
+// The last megabyte of the code range is for code V8 cannot do without: on the
+// main thread some code (regular expressions, for one) must fit or V8 ends the
+// program with an out-of-memory abort. Compiled functions stop short of it. A
+// collection may use it too, to move code while it compacts.
+constexpr size_t kCodeReserveBytes = 1u << 20;
+
+static bool codeWindowNearlyFull()
+{
+    return g_codeRangeLimit && g_codeHeap &&
+        _ZN2v88internal4Heap25CommittedMemoryExecutableEv(g_codeHeap) + (256u << 10) + kCodeReserveBytes
+            > g_codeRangeLimit;
+}
+
+static bool codePageAllowed(void *space, size_t bytes)
+{
+    if (g_codeMustFit.load() || g_gcStartUs || !g_codeRangeLimit) return true;
+    // v8::internal::BaseSpace: vtable, then heap_.
+    void *heap = ((void **)space)[1];
+    g_codeHeap = heap;
+    return _ZN2v88internal4Heap25CommittedMemoryExecutableEv(heap) + bytes + kCodeReserveBytes
+        <= g_codeRangeLimit;
+}
+
+// v8::internal::HeapAllocator::AllocateRawWithRetryOrFailSlowPath(size, type, origin, alignment)
+#define HRPG_MUSTFIT(prefix) prefix##_ZN2v88internal13HeapAllocator34AllocateRawWithRetryOrFailSlowPathEiNS0_14AllocationTypeENS0_16AllocationOriginENS0_19AllocationAlignmentE
+extern "C" void *HRPG_MUSTFIT(__real_)(void *alloc, int size, int type, int origin, int alignment) __attribute__((weak));
+extern "C" void *HRPG_MUSTFIT(__wrap_)(void *alloc, int size, int type, int origin, int alignment)
+{
+    if ((type & 0xFF) != 2) return HRPG_MUSTFIT(__real_)(alloc, size, type, origin, alignment);
+    // It tries once more before it collects, now with the reserve open. (V8 also
+    // comes here for an ordinary heap-limit collection, with room in the window.)
+    if (codeWindowNearlyFull()) {
+        g_codeRefused.fetch_add(1);
+        g_codeNoRoom = true;
+    }
+    g_codeMustFit.fetch_add(1);
+    void *r = HRPG_MUSTFIT(__real_)(alloc, size, type, origin, alignment);
+    g_codeMustFit.fetch_sub(1);
+    return r;
+}
+
+// v8::internal::JSRegExp::TierUpTick() and MarkTierUpForNextExec(): V8 runs a new
+// regular expression as bytecode first and compiles it when it is used again. That
+// compiled code must fit, so with no room left the expression stays bytecode; it
+// is asked again at its next use. Main thread only.
+static bool regExpStaysBytecode()
+{
+    if (!g_codeRangeLimit) return false;
+    return g_codeNoRoom || (g_codeHeap &&
+        _ZN2v88internal4Heap25CommittedMemoryExecutableEv(g_codeHeap) + kCodeReserveBytes > g_codeRangeLimit);
+}
+#define HRPG_TICK(prefix) prefix##_ZN2v88internal8JSRegExp10TierUpTickEv
+#define HRPG_MARKTIER(prefix) prefix##_ZN2v88internal8JSRegExp21MarkTierUpForNextExecEv
+extern "C" void HRPG_TICK(__real_)(void *re) __attribute__((weak));
+extern "C" void HRPG_TICK(__wrap_)(void *re) { if (!regExpStaysBytecode()) HRPG_TICK(__real_)(re); }
+extern "C" void HRPG_MARKTIER(__real_)(void *re) __attribute__((weak));
+extern "C" void HRPG_MARKTIER(__wrap_)(void *re) { if (!regExpStaysBytecode()) HRPG_MARKTIER(__real_)(re); }
+
+// v8::internal::MemoryAllocator::AllocatePage(mode, space, executable)
+#define HRPG_PAGE(prefix) prefix##_ZN2v88internal15MemoryAllocator12AllocatePageENS1_14AllocationModeEPNS0_5SpaceENS0_13ExecutabilityE
+extern "C" void *HRPG_PAGE(__real_)(void *alloc, int mode, void *space, int executable) __attribute__((weak));
+extern "C" void *HRPG_PAGE(__wrap_)(void *alloc, int mode, void *space, int executable)
+{
+    if (!g_heap && space) g_heap = ((void **)space)[1];   // BaseSpace: vtable, then heap_
+    if (executable && !codePageAllowed(space, 256u << 10)) return nullptr;
+    return HRPG_PAGE(__real_)(alloc, mode, space, executable);
+}
+
+// v8::internal::MemoryAllocator::AllocateLargePage(space, size, executable)
+#ifdef VITA
+#define HRPG_LARGE(prefix) prefix##_ZN2v88internal15MemoryAllocator17AllocateLargePageEPNS0_16LargeObjectSpaceEjNS0_13ExecutabilityE
+#else
+#define HRPG_LARGE(prefix) prefix##_ZN2v88internal15MemoryAllocator17AllocateLargePageEPNS0_16LargeObjectSpaceEmNS0_13ExecutabilityE
+#endif
+extern "C" void *HRPG_LARGE(__real_)(void *alloc, void *space, size_t size, int executable) __attribute__((weak));
+extern "C" void *HRPG_LARGE(__wrap_)(void *alloc, void *space, size_t size, int executable)
+{
+    if (executable && !codePageAllowed(space, size + (8u << 10))) return nullptr;
+    return HRPG_LARGE(__real_)(alloc, space, size, executable);
+}
+
+// Working memory of V8's compilers ("zones"). One large function can take tens of
+// megabytes for a moment, in 32 KB pieces from the 88 MB newlib heap, and V8 ends
+// the program when a piece cannot be had. The pieces come from 1 MB blocks of
+// kernel memory instead, returned when empty; newlib serves small ones, and
+// everything when kernel memory is short.
+constexpr size_t kZonePiece = 32u << 10, kZoneBlock = 1u << 20;
+constexpr unsigned kZonePieces = kZoneBlock / kZonePiece, kZoneBlocks = 64;
+std::mutex g_zoneMutex;
+struct ZoneBlock { char *base; uint32_t used; } g_zoneBlocks[kZoneBlocks];
+unsigned g_zoneUsed = 0, g_zonePeak = 0;   // pieces
+
+#ifdef VITA
+static void *zoneBlockAlloc(bool lastTry)
+{
+    // Leaves room for pictures and sound unless newlib has already failed.
+    if (!lastTry && vita_mem::kernelUserHeadroomBytes() < (8u << 20)) return nullptr;
+    return vita_mem::allocLarge(kZoneBlock);
+}
+static void zoneBlockFree(void *p) { vita_mem::freeIfLarge(p); }
+#else
+static void *zoneBlockAlloc(bool) { return malloc(kZoneBlock); }
+static void zoneBlockFree(void *p) { free(p); }
+#endif
+
+static void *zonePieceAlloc(bool lastTry)
+{
+    std::lock_guard<std::mutex> lock(g_zoneMutex);
+    ZoneBlock *empty = nullptr, *pick = nullptr;
+    for (ZoneBlock &b : g_zoneBlocks) {
+        if (!b.base) { if (!empty) empty = &b; }
+        else if (b.used != ~0u) { pick = &b; break; }
+    }
+    if (!pick) {
+        if (!empty || !(empty->base = (char *)zoneBlockAlloc(lastTry))) return nullptr;
+        empty->used = 0;
+        pick = empty;
+    }
+    const unsigned i = (unsigned)__builtin_ctz(~pick->used);
+    pick->used |= 1u << i;
+    if (++g_zoneUsed > g_zonePeak) g_zonePeak = g_zoneUsed;
+    return pick->base + i * kZonePiece;
+}
+
+static void zoneMemory(unsigned *used, unsigned *peak)
+{
+    std::lock_guard<std::mutex> lock(g_zoneMutex);
+    *used = g_zoneUsed;
+    *peak = g_zonePeak;
+}
+
+static bool zonePieceFree(void *p)
+{
+    std::lock_guard<std::mutex> lock(g_zoneMutex);
+    ZoneBlock *owner = nullptr;
+    bool spare = false;   // another block that is already empty: one is kept
+    for (ZoneBlock &b : g_zoneBlocks) {
+        if (!b.base) continue;
+        if ((char *)p >= b.base && (char *)p < b.base + kZoneBlock) owner = &b;
+        else if (!b.used) spare = true;
+    }
+    if (!owner) return false;
+    owner->used &= ~(1u << (((char *)p - owner->base) / kZonePiece));
+    --g_zoneUsed;
+    if (!owner->used && spare) { zoneBlockFree(owner->base); owner->base = nullptr; }
+    return true;
+}
+
+// v8::internal::AccountingAllocator::AllocateSegment(size, compress) and
+// ReturnSegment(segment, compress). Segment: zone, next, total size.
+#ifdef VITA
+#define HRPG_SEG(prefix) prefix##_ZN2v88internal19AccountingAllocator15AllocateSegmentEjb
+#else
+#define HRPG_SEG(prefix) prefix##_ZN2v88internal19AccountingAllocator15AllocateSegmentEmb
+#endif
+#define HRPG_SEGFREE(prefix) prefix##_ZN2v88internal19AccountingAllocator13ReturnSegmentEPNS0_7SegmentEb
+extern "C" void *HRPG_SEG(__real_)(void *self, size_t bytes, bool compress) __attribute__((weak));
+extern "C" void HRPG_SEGFREE(__real_)(void *self, void *segment, bool compress) __attribute__((weak));
+#ifdef VITA
+extern "C" size_t hrpg_last_help(const char *what, size_t bytes);
+static bool zoneRefused() { return false; }
+#else
+// Tests: refuses this many attempts, and helps.
+extern "C" { int hrpg_test_zone_refusals = 0; unsigned hrpg_test_zone_helps = 0; }
+static bool zoneRefused() { return hrpg_test_zone_refusals > 0 && hrpg_test_zone_refusals--; }
+static size_t hrpg_last_help(const char *, size_t bytes)
+{
+    if (getenv("FH_NO_LAST_HELP")) return 0;
+    ++hrpg_test_zone_helps;
+    hrpg_test_zone_refusals = 0;
+    return bytes;
+}
+#endif
+extern "C" void *HRPG_SEG(__wrap_)(void *self, size_t bytes, bool compress)
+{
+    const bool piece = bytes > kZonePiece / 2 && bytes <= kZonePiece;
+    void *p = piece && !zoneRefused() ? zonePieceAlloc(false) : nullptr;
+    // Refused everywhere: V8 ends the program, so picture copies go first.
+    for (int help = 0; !p; ++help) {
+        const bool refused = zoneRefused();
+        if (!refused && (p = HRPG_SEG(__real_)(self, bytes, compress))) return p;
+        if (!refused && bytes <= kZonePiece && (p = zonePieceAlloc(true))) break;
+        if (help || !hrpg_last_help("a compiler block", std::max(bytes, kZoneBlock))) return nullptr;
+    }
+    ((void **)p)[0] = ((void **)p)[1] = nullptr;
+    ((size_t *)p)[2] = kZonePiece;
+    return p;
+}
+extern "C" void HRPG_SEGFREE(__wrap_)(void *self, void *segment, bool compress)
+{
+    if (!zonePieceFree(segment)) HRPG_SEGFREE(__real_)(self, segment, compress);
+}
+
+// Linked with --wrap. When memory for a script's buffer (new ArrayBuffer, typed
+// arrays) is refused, V8 runs four full collections and then throws a RangeError;
+// a script that asks again every frame stood still for 4.7 s on each. So copies of
+// pictures go first; V8 collects a second time only if the first found something,
+// and after a refusal in spite of it, later ones wait as gc_rules.h says.
+// Off: ux0:/data/runtime_repeat_full_gc.flag (PC: FH_REPEAT_FULL_GC).
+#if UINTPTR_MAX == UINT32_MAX
+#define HRPG_BUFFER(prefix) prefix##_ZN2v88internal4Heap28AllocateExternalBackingStoreERKSt8functionIFPvjEEj
+#else
+#define HRPG_BUFFER(prefix) prefix##_ZN2v88internal4Heap28AllocateExternalBackingStoreERKSt8functionIFPvmEEm
+#endif
+using BufferAlloc = std::function<void *(size_t)>;
+extern "C" void *HRPG_BUFFER(__real_)(void *heap, const BufferAlloc &allocate, size_t bytes) __attribute__((weak));
+#ifdef VITA
+extern "C" size_t hrpg_drop_copies(size_t bytes);
+static bool repeatsFullGc() {
+    static const char kFlag[] = "ux0:/data/runtime_repeat_full_gc.flag";
+    if (!vita_mem::ux0DataMayExist(kFlag)) return false;
+    FILE *f = fopen(kFlag, "rb");
+    if (f) fclose(f);
+    return f != nullptr;
+}
+#else
+static size_t hrpg_drop_copies(size_t) { return 0; }
+static bool repeatsFullGc() { return getenv("FH_REPEAT_FULL_GC") != nullptr; }
+#endif
+extern "C" void *HRPG_BUFFER(__wrap_)(void *heap, const BufferAlloc &allocate, size_t bytes)
+{
+    static const bool repeats = repeatsFullGc();
+    if (repeats) return HRPG_BUFFER(__real_)(heap, allocate, bytes);
+    using namespace gc_rules;
+    static Rules rules;
+    static unsigned refusals = 0, collections = 0, inVain = 0;
+    static char enough;   // told to V8 instead of "refused": it stops collecting
+    const uint32_t before = g_fullGcCount;
+    int64_t freed = 0;
+    int tries = 0;
+    bool waits = false;
+    const auto ask = [&](size_t n) -> void * {
+        ++tries;
+        if (void *p = allocate(n)) return p;
+        if (tries == 1) {
+            if (hrpg_drop_copies(n)) if (void *p = allocate(n)) return p;
+            Memory m;
+            m.script = (size_t)std::max<int64_t>(scriptMemory(g_iso), 0);
+            // The game may let something go and ask again at once.
+            waits = inVain >= 2 && !rules.mayStop(Why::ReserveGone, m, shimNowUs(), 0);
+            return waits ? &enough : nullptr;
+        }
+        if (g_fullGcCount != before) freed = g_fullGcFreed;
+        // V8 gives the buffers it found back on another thread: a moment for that.
+        if (tries == 2 && g_fullGcCount != before)
+            for (int wait = 0; wait < 20; ++wait) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (void *p = allocate(n)) return p;
+            }
+        return tries == 2 && freed >= (int64_t)MB ? nullptr : &enough;
+    };
+    void *p = HRPG_BUFFER(__real_)(heap, ask, bytes);
+    if (p == &enough) p = nullptr;
+    const unsigned ran = g_fullGcCount - before;
+    if (tries > 1) {
+        Rules::Found f;
+        f.why = Why::ReserveGone;
+        f.stillOut = !p;
+        f.scriptNow = (size_t)std::max<int64_t>(scriptMemory(g_iso), 0);
+        rules.stopped(shimNowUs(), 0, p ? 6 * MB : 0, f);
+        collections += ran;
+        inVain = p ? 0 : inVain + 1;
+    }
+    if (!p && (++refusals <= 16 || refusals % 64 == 0))
+        logf("[v8] a script's buffer of %u KB was refused, n=%u: %u full collections%s (%u so far)",
+             (unsigned)(bytes >> 10), refusals, ran, waits ? ", the last ones did not help" : "", collections);
+    return p;
+}
+
+#ifdef VITA
+// Linked with --wrap. V8's heap tracer is told why each collection starts, and
+// why one that was marking step by step is finished: kept for the log line of a
+// long pause.
+#define HRPG_START(prefix) prefix##_ZN2v88internal8GCTracer10StartCycleENS0_16GarbageCollectorENS0_23GarbageCollectionReasonEPKcNS1_11MarkingTypeE
+#define HRPG_UPDATE(prefix) prefix##_ZN2v88internal8GCTracer18UpdateCurrentEventENS0_23GarbageCollectionReasonEPKc
+extern "C" void HRPG_START(__real_)(void *tracer, int collector, int reason, const char *why, int marking);
+extern "C" void HRPG_START(__wrap_)(void *tracer, int collector, int reason, const char *why, int marking)
+{
+    // Small collections run while a big one marks in steps: keep its reason.
+    if (collector == 1 /* mark-compact */) {
+        g_gcReason = reason;
+        g_gcFinishReason = -1;
+    }
+    HRPG_START(__real_)(tracer, collector, reason, why, marking);
+}
+extern "C" void HRPG_UPDATE(__real_)(void *tracer, int reason, const char *why);
+extern "C" void HRPG_UPDATE(__wrap_)(void *tracer, int reason, const char *why)
+{
+    g_gcFinishReason = reason;
+    HRPG_UPDATE(__real_)(tracer, reason, why);
+}
+
+// --trace-gc and friends print to stdout: put the lines in the log, in pieces
+// it can take. (A trace file on the card reads as empty while the game runs.)
+extern "C" int __wrap__ZN2v84base2OS6VPrintEPKcSt9__va_list(const char *format, va_list args)
+{
+    static std::mutex mutex;
+    static char text[6144];
+    std::lock_guard<std::mutex> lock(mutex);
+    const int n = vsnprintf(text, sizeof(text), format, args);
+    for (char *p = text; *p;) {
+        const size_t line = strcspn(p, "\n");
+        const size_t part = std::min<size_t>(line, 900);
+        if (part) logf("[v8-out] %.*s", (int)part, p);
+        p += part;
+        if (*p == '\n') ++p;
+    }
+    return n;
+}
+extern "C" int __wrap__ZN2v84base2OS5PrintEPKcz(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    const int n = __wrap__ZN2v84base2OS6VPrintEPKcSt9__va_list(format, args);
+    va_end(args);
+    return n;
+}
+
+// V8 says why it gives up on stderr, which goes nowhere on the Vita: log it.
+extern "C" void __wrap__ZN2v84base2OS11VPrintErrorEPKcSt9__va_list(const char *format, va_list args)
+{
+    char text[512];
+    vsnprintf(text, sizeof(text), format, args);
+    if (strspn(text, "#\n ") != strlen(text)) logf("[v8-error] %s", text);
+}
+extern "C" void __wrap__ZN2v84base2OS10PrintErrorEPKcz(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    __wrap__ZN2v84base2OS11VPrintErrorEPKcSt9__va_list(format, args);
+    va_end(args);
+}
+#endif

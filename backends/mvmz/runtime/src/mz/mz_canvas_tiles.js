@@ -2,7 +2,7 @@
 (function () {
     // CPU rasterization still scans these surfaces; avoid extra memory there.
     if (!globalThis.__vitaGpuCanvas) return;
-    const proto = Tilemap.Layer.prototype, direct = proto._renderCanvas;
+    const proto = Tilemap.Layer.prototype, perTile = proto._renderCanvas;
     const limit = 8 * 1024 * 1024;
     let liveBytes = 0;
     let shadowCanvas = null;
@@ -35,25 +35,102 @@
         layer._vitaTileCache = null;
     }
     const destroy = proto.destroy;
-    proto.destroy = function () { release(this); return destroy.apply(this, arguments); };
+    proto.destroy = function () { release(this); this._hrpgElemPool = null; return destroy.apply(this, arguments); };
     const origClear = proto.clear, origAddRect = proto.addRect, origSetBitmaps = proto.setBitmaps;
+    const stockAddRect = typeof origAddRect === 'function' &&
+        String(origAddRect).replace(/\s+/g, '') === 'function(setNumber,sx,sy,dx,dy,w,h){this._elements.push([setNumber,sx,sy,dx,dy,w,h]);}';
     if (typeof origClear === 'function') {
         proto.clear = function () {
             this._vitaLayerGen = (this._vitaLayerGen || 0) + 1;
-            return origClear.apply(this, arguments);
+            return origClear.call(this);
         };
     }
     if (typeof origAddRect === 'function') {
-        proto.addRect = function () {
+        proto.addRect = function (setNumber, sx, sy, dx, dy, w, h) {
             this._vitaLayerGen = (this._vitaLayerGen || 0) + 1;
-            return origAddRect.apply(this, arguments);
+            const flags = globalThis.__hrpgFlags;
+            if (stockAddRect && !(flags && flags.noMzTileSkip)) {
+                const elems = this._elements;
+                const idx = elems.length;
+                let pool = this._hrpgElemPool;
+                if (!pool) pool = this._hrpgElemPool = [];
+                let e = pool[idx];
+                if (e) {
+                    e[0] = setNumber; e[1] = sx; e[2] = sy; e[3] = dx; e[4] = dy; e[5] = w; e[6] = h;
+                } else {
+                    e = [setNumber, sx, sy, dx, dy, w, h];
+                    pool[idx] = e;
+                }
+                elems[idx] = e;
+                return;
+            }
+            return origAddRect.call(this, setNumber, sx, sy, dx, dy, w, h);
         };
     }
     if (typeof origSetBitmaps === 'function') {
-        proto.setBitmaps = function () {
+        proto.setBitmaps = function (bitmaps) {
             this._vitaLayerGen = (this._vitaLayerGen || 0) + 1;
-            return origSetBitmaps.apply(this, arguments);
+            return origSetBitmaps.call(this, bitmaps);
         };
+    }
+    // A layer too big to be kept as a picture (any 1280x720 game) is drawn tile
+    // by tile each frame: its quads in one call, instead of a script call each.
+    // Off: window.__hrpgFlags = {noLayerQuads: true}.
+    function quadsOf(layer, gen) {
+        const elements = layer._elements, n = elements.length, held = layer._vitaTileQuads;
+        if (held && held.gen === gen && held.n === n && held.from === elements) return held;
+        let shade = 0;   // the shadow's place in the list of pictures: after every set in use
+        for (let i = 0; i < n; i++) if (elements[i][0] >= shade) shade = elements[i][0] + 1;
+        if (shade > 64) return null;
+        const quads = held && held.quads.length >= n * 9 ? held.quads : new Int32Array(n * 9);
+        let side = 1;
+        for (let i = 0, o = 0; i < n; i++, o += 9) {
+            const e = elements[i], shadow = e[0] < 0;
+            quads[o] = shadow ? 0 : e[1]; quads[o + 1] = shadow ? 0 : e[2];
+            quads[o + 2] = e[3]; quads[o + 3] = e[4]; quads[o + 4] = e[5]; quads[o + 5] = e[6];
+            quads[o + 6] = quads[o + 7] = 0;
+            quads[o + 8] = shadow ? shade : e[0];
+            if (quads[o + 2] !== e[3] || quads[o + 3] !== e[4] || quads[o + 4] !== e[5] || quads[o + 5] !== e[6] ||
+                quads[o + 8] !== (shadow ? shade : e[0]) || (!shadow && (quads[o] !== e[1] || quads[o + 1] !== e[2])) ||
+                e[5] < 0 || e[6] < 0) return null;
+            if (shadow) side = Math.max(side, e[5], e[6]);
+        }
+        if (side > 256) return null;
+        return layer._vitaTileQuads = {gen: gen, n: n, from: elements, shade: shade, side: side, quads: quads};
+    }
+    let shadowQuad = null;
+    const quadSrcs = [];
+    function drawQuads(layer, renderer) {
+        const ctx = renderer.context, wt = layer.worldTransform;
+        const flags = globalThis.__hrpgFlags;
+        if ((flags && flags.noLayerQuads) || !ctx || typeof ctx.__hrpgDrawTileQuads !== 'function' || !wt ||
+            typeof origClear !== 'function' || typeof origAddRect !== 'function' || !layer._images ||
+            !layer.visible || !(layer.worldAlpha > 0) || !layer._elements.length ||
+            ctx.globalCompositeOperation !== 'source-over') return false;
+        const held = quadsOf(layer, layer._vitaLayerGen || 0);
+        if (!held) return false;
+        if (!shadowQuad || shadowQuad.width < held.side) {
+            shadowQuad = document.createElement('canvas');
+            shadowQuad.width = shadowQuad.height = Math.max(48, held.side);
+            const sctx = shadowQuad.getContext('2d');
+            sctx.fillStyle = 'rgba(0,0,0,0.5)';
+            sctx.fillRect(0, 0, shadowQuad.width, shadowQuad.height);
+        }
+        const needLen = held.shade + 1;
+        for (let i = 0; i < held.shade; i++) quadSrcs[i] = layer._images[i] || null;
+        quadSrcs[held.shade] = shadowQuad;
+        if (quadSrcs.length > needLen) quadSrcs.length = needLen;
+        ctx.save();
+        try {
+            ctx.__hrpgDrawTileQuads(quadSrcs, held.quads, held.n, 0, 0, wt.a, wt.b, wt.c, wt.d, wt.tx, wt.ty, layer.worldAlpha, 0);
+        } finally {
+            ctx.restore();
+            for (let i = 0; i < needLen; i++) quadSrcs[i] = null;
+        }
+        return true;
+    }
+    function direct(renderer) {
+        return drawQuads(this, renderer) ? undefined : perTile.call(this, renderer);
     }
     function sources(layer) {
         return layer._images.map((image, i) => [image,
@@ -77,19 +154,19 @@
         if (!ctx || this.worldAlpha !== 1 || !this.visible || !elements.length ||
             wt.a <= 0 || wt.d <= 0 || wt.b !== 0 || wt.c !== 0 ||
             ctx.globalCompositeOperation !== 'source-over')
-            return direct.apply(this, arguments);
+            return direct.call(this, renderer);
         let cache = this._vitaTileCache;
         const gen = this._vitaLayerGen || 0;
         const fastHit = cache && cache.gen === gen && cache.len === elements.length && imagesStillMatch(cache, this);
         if (!fastHit) {
-            if (!this.isReady()) return direct.apply(this, arguments);
+            if (!this.isReady()) return direct.call(this, renderer);
             let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
             const n = elements.length;
             for (let i = 0; i < n; i++) {
                 const e = elements[i];
                 if (!Number.isInteger(e[3]) || !Number.isInteger(e[4]) ||
                     !Number.isInteger(e[5]) || !Number.isInteger(e[6]) || e[5] <= 0 || e[6] <= 0)
-                    return direct.apply(this, arguments);
+                    return direct.call(this, renderer);
                 if (e[3] < x) x = e[3];
                 if (e[4] < y) y = e[4];
                 if (e[3] + e[5] > right) right = e[3] + e[5];
@@ -107,7 +184,7 @@
             const bytes = width * height * 4;
             if (width > 1024 || height > 1024 || bytes > limit / 2 ||
                 liveBytes - (cache ? cache.bytes : 0) + bytes > limit)
-                return direct.apply(this, arguments);
+                return direct.call(this, renderer);
             if (!cache || cache.canvas.width !== width || cache.canvas.height !== height) {
                 release(this);
                 const canvas = document.createElement('canvas');
@@ -170,7 +247,7 @@
                 }
             } catch (_) {
                 release(this);
-                return direct.apply(this, arguments);
+                return direct.call(this, renderer);
             }
             cache.x = x; cache.y = y; cache.drawW = rawW; cache.drawH = rawH; cache.images = sources(this);
             cache.gen = gen;

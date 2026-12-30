@@ -424,6 +424,7 @@
         st.battleStarted = false; st.battleAborted = false; st.battleLogAt = 0; st.battlePulseTick = 0;
         st.transferSent = false; st.transferSettledAt = 0; st.lastInteractAt = 0;
         st.menuItemsGiven = false; st.menuUsedItem = false; st.lastPos = null; st.posAt = Date.now();
+        st.saveScreenAsked = false; st.saveScreenSel = false;
         if (st.phaseIdx >= phases.length) {
             st.done = true; writeAll(); note('scenario complete'); return;
         }
@@ -455,6 +456,51 @@
         }
     }
 
+    function driveTalk(opt) {
+        // sub 0: inject a 2-line Show Text via the map interpreter (no event state touched)
+        // sub 1: dwell with the message box open
+        if (!onMap() || !started()) return;
+        var sub = st.sub % 2;
+        if (sub === 0) {
+            try {
+                var gi = $gameMap._interpreter;
+                if (!gi.isRunning()) {
+                    gi.setup([
+                        { code: 101, indent: 0, parameters: ['', 0, 0, 2, ''] },
+                        { code: 401, indent: 0, parameters: ['Profiler talk line one.'] },
+                        { code: 401, indent: 0, parameters: ['Second display line here.'] },
+                        { code: 101, indent: 0, parameters: ['', 0, 0, 2, ''] },
+                        { code: 401, indent: 0, parameters: ['Second message page text.'] }
+                    ], 0);
+                    note('talk injected');
+                }
+            } catch (e) { note('talk err ' + e); }
+            st.sub++; st.subAt = Date.now();
+        } else if (Date.now() - st.subAt > 4000) {
+            st.sub = 0;
+        }
+    }
+
+    // "savescreen" phase: open the save screen from the map (opt.scene
+    // 'Scene_Load' for the load screen), capture it at 40% of the phase as
+    // '<name>', then select opt.select (list index) and capture '<name>_sel'.
+    function driveSaveScreen(len, opt) {
+        var sc = sm._scene, want = G[opt.scene || 'Scene_Save'];
+        var t = Date.now() - st.phaseAt;
+        if (!want) return;
+        if (onMap()) {
+            if (!st.saveScreenAsked) { st.saveScreenAsked = true; note('push ' + (opt.scene || 'Scene_Save')); sm.push(want); }
+            return;
+        }
+        if (sc.constructor !== want || !sc._listWindow) return;
+        var nm = phases[st.phaseIdx][0];
+        if (t >= len * 0.4) requestCapture(nm);
+        if (typeof opt.select === 'number' && t >= len * 0.55 && !st.saveScreenSel) {
+            st.saveScreenSel = true; sc._listWindow.select(opt.select); note('select ' + opt.select);
+        }
+        if (st.saveScreenSel && t >= len * 0.8) requestCapture(nm + '_sel');
+    }
+
     function phaseKind(ph) {
         var opt = ph[2];
         if (opt && opt.kind) return opt.kind;
@@ -462,6 +508,7 @@
         if (nm === 'still' || nm === 'idle' || nm.indexOf('still_') === 0 || nm.indexOf('idle_') === 0) return 'idle';
         if (nm === 'walk' || nm.indexOf('walk_') === 0) return 'walk';
         if (nm === 'interact' || nm.indexOf('interact_') === 0) return 'walk';
+        if (nm === 'talk' || nm.indexOf('talk_') === 0) return 'talk';
         if (nm === 'menu_full' || nm.indexOf('menu_full') === 0) return 'menu_full';
         if (nm === 'menu' || nm.indexOf('menu_') === 0) return 'menu';
         if (nm === 'battle' || nm.indexOf('battle_') === 0) return 'battle';
@@ -705,6 +752,15 @@
                 st.loadAsked = true; note('title -> Scene_Load'); sm.push(G.Scene_Load); return;
             }
             if (wantLoad && st.loadAsked && !st.loadChosen && sc.constructor === G.Scene_Load && sc._listWindow) {
+                // "holdLoadMs": stay on the load screen first (checkpoint capture 'load_screen').
+                if (cfg.holdLoadMs) {
+                    if (!st.loadSeenAt) { st.loadSeenAt = Date.now(); note('load screen shown'); }
+                    var held = Date.now() - st.loadSeenAt;
+                    if (held < cfg.holdLoadMs) {
+                        if (held >= cfg.holdLoadMs / 2) requestCapture('load_screen');
+                        return;
+                    }
+                }
                 st.loadChosen = true;
                 // "loadFileId" (MZ): the save file id itself; 0 is the autosave.
                 if (typeof cfg.loadFileId === 'number' && sc._listWindow.selectSavefile) sc._listWindow.selectSavefile(cfg.loadFileId);
@@ -757,6 +813,10 @@
             if (!onMap()) { if (started()) { release(); sm.pop(); } return; }
             nextPhase(); return;
         }
+        if (kind === 'savescreen' && timeUp) {
+            if (!onMap()) { if (started()) { release(); sm.pop(); } return; }
+            nextPhase(); return;
+        }
         if (kind === 'battle' && timeUp) {
             if (!onMap()) {
                 if (sc.constructor === G.Scene_Battle) driveBattle(len, opt);
@@ -771,12 +831,14 @@
         }
         else if (kind === 'walk') driveWalk(opt);
         else if (kind === 'menu') driveMenu();
+        else if (kind === 'talk') driveTalk(opt);
         else if (kind === 'menu_full') driveMenuFull(opt);
         else if (kind === 'battle') {
             driveBattle(len, opt);
             if (doCapture && sc.constructor === G.Scene_Battle && Date.now() - st.phaseAt >= 2500) requestCapture(name);
         }
         else if (kind === 'transfer') driveTransfer(opt);
+        else if (kind === 'savescreen') driveSaveScreen(len, opt);
         else if (kind === 'verify_roundtrip') {
             if (!st.verifiedRt) {
                 st.verifiedRt = true;

@@ -25,8 +25,8 @@ MV games take the stock path and are unaffected.
   DOM shims, Tilemap.Layer + WindowLayer canvas rendering.
 - `mz_font_fallback.ttf` — Noto Sans Regular (SIL Open Font License 1.1)
   substituted at runtime under the `rmmz-mainfont` / `rmmz-numberfont`
-  family names. stb_truetype cannot parse the WOFF faces MZ ships, so game
-  fonts are NOT used; no game file is modified. Source: Noto fonts
+  family names when the game's own font (TTF, OTF or WOFF) cannot be read,
+  such as WOFF2; no game file is modified. Source: Noto fonts
   (https://fonts.google.com/noto), selectable metrics-compatible face.
 
 ## Deliberately unsupported (reported, not faked)
@@ -38,6 +38,6 @@ The late adapter publishes `window.__mzproto`:
   active without an effect handle; shader-based flashes still need rendering support.
 - Saves: persistent compressed strings through the game-relative filesystem
   localforage driver in `save/.mz-store`.
-- WOFF webfonts: substituted with the fallback TTF above.
+- WOFF2 webfonts: substituted with the fallback TTF above.
 - `PIXI.filters.ColorFilter` and other shader filters: not supported by
   the Canvas2D backend (see feasibility report).

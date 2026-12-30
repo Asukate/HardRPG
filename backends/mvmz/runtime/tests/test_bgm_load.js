@@ -32,7 +32,7 @@ vm.createContext(scope);
 vm.runInContext(core + '\n' + manager, scope);
 const {WebAudio, AudioManager: am} = scope, p = WebAudio.prototype;
 WebAudio._initialized = true;
-WebAudio._context = {currentTime: 1};
+WebAudio._context = {currentTime: 1, createPanner: () => ({gain: {value: 1}, setPosition() {}})};
 am.shouldUseHtml5Audio = () => false;
 am.audioFileExt = () => '.ogg';
 scope.__vitaStockWebAudioHooks = {load: p._load, xhr: p._onXhrLoad, loading: p._loading};
@@ -67,6 +67,18 @@ assert(am._bgmBuffer._hasError && !broken.plays);
 for (const folder of ['me','bgs']) {
     const w = new WebAudio('audio/'+folder+'/sync.ogg');
     assert(w.isReady() && !w._vitaNativeAudio.queued);
+}
+// A plugin places a looping background sound on the map: it fades with distance.
+{
+    const w = new WebAudio('audio/bgs/river.ogg');
+    w.volume = 0.8;
+    w.play(true, 0);
+    const audio = w._vitaNativeAudio, full = audio.volume;
+    assert(full > 0 && w._pannerNode);
+    w._pannerNode.maxDistance = 9;
+    w._pannerNode.gain.value = 0.25;
+    w._pannerNode.__onDistance();
+    assert(Math.abs(audio.volume - full / 4) < 1e-9);
 }
 asyncEnabled = false;
 assert.strictEqual(start('sync').plays, 1);

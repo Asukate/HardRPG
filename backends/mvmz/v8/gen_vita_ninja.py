@@ -22,7 +22,7 @@ EXTRA_SRC = [os.path.join(HERE, 'vita-src', f) for f in ('platform-vita.cc', 'st
 
 ARCH = ('-march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb '
         '-ffunction-sections -fdata-sections -fno-strict-aliasing -fno-delete-null-pointer-checks '
-        '-fno-math-errno -ffp-contract=off -fno-omit-frame-pointer -O2 -w')
+        '-fno-math-errno -ffp-contract=off -fomit-frame-pointer -O3 -w')
 COMMON_DEFS = '-D__vita__ -DV8_VITA=1'
 
 def main():

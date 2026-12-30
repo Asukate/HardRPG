@@ -1,4 +1,5 @@
 #include "vita_rescue.h"
+#include "host_iface.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -68,6 +69,7 @@ PendingJob g_pending;
 // Retained latest checkpoint in RAM so quick-exit or error-flush from an
 // unsafe scene (battle/message/title) can still commit it cleanly.
 std::vector<uint8_t> g_lastCompressed;
+std::atomic<bool> g_writerInFiles{false};
 std::string g_lastMetaJson;
 std::string g_lastLauncherJson;
 bool g_hasLast = false;
@@ -232,7 +234,9 @@ void *writerThreadMain(void *) {
         } else if (job.kind == PendingJob::Flush && !base.empty()) {
             std::vector<uint8_t> comp;
             if (compressPayload(job.saveJson, comp)) {
+                g_writerInFiles = true;
                 const bool ok = commitFiles(base, comp, job.metaJson, job.launcherJson, false);
+                g_writerInFiles = false;
                 if (ok) {
                     std::lock_guard<RescueLwMutex> lk(g_mu);
                     g_lastCompressed = std::move(comp);
@@ -251,12 +255,15 @@ void *writerThreadMain(void *) {
     return nullptr;
 }
 
-void waitForWriterIdleLocked(std::unique_lock<RescueLwMutex> &lk) {
-    while (g_writing || g_pending.kind != PendingJob::None) {
+// False: the writer thread did not finish within `mostMs` (0: no limit).
+bool waitForWriterIdleLocked(std::unique_lock<RescueLwMutex> &lk, int mostMs = 0) {
+    for (int ms = 0; g_writing || g_pending.kind != PendingJob::None; ms += 2) {
+        if (mostMs && ms >= mostMs) return false;
         lk.unlock();
         sceKernelDelayThread(2000);
         lk.lock();
     }
+    return true;
 }
 
 std::string jsonEscape(const std::string &s) {
@@ -411,8 +418,11 @@ bool flushSync(const std::string &saveJson,
     {
         std::unique_lock<RescueLwMutex> lk(g_mu);
         if (g_basePath.empty()) return false;
-        if (g_threadStarted)
-            waitForWriterIdleLocked(lk);
+        // When the game ends for lack of memory, the writer may be the one that
+        // waits for some: then the last save it wrote is used.
+        if (g_threadStarted &&
+            !waitForWriterIdleLocked(lk, errorMsg.empty() ? 0 : 8000) && g_writerInFiles)
+            return false;
         base = g_basePath;
         if (!saveJson.empty() && !metaJson.empty() && !launcherJson.empty()) {
             lk.unlock();
@@ -431,11 +441,14 @@ bool flushSync(const std::string &saveJson,
             return ok;
         }
         if (!g_hasLast) return false;
-        comp = g_lastCompressed;
+        comp.swap(g_lastCompressed);   // no copy: there may be no memory for one
         useMeta = g_lastMetaJson;
         useLauncher = errorMsg.empty() ? g_lastLauncherJson : injectErrorField(g_lastLauncherJson, errorMsg);
     }
-    return commitFiles(base, comp, useMeta, useLauncher, markLeft);
+    const bool ok = commitFiles(base, comp, useMeta, useLauncher, markLeft);
+    std::lock_guard<RescueLwMutex> lk(g_mu);
+    if (g_lastCompressed.empty()) g_lastCompressed.swap(comp);
+    return ok;
 }
 
 void clear() {
@@ -468,7 +481,7 @@ void writeFailed(const std::string &reason) {
 void writeLastError(const std::string &errorMsg) {
     if (errorMsg.empty()) return;
     mkdirs("ux0:/data/hardrpg");
-    std::string text = "RPG Maker MV/MZ\n" + errorMsg + "\n";
+    std::string text = "RPG Maker MV/MZ\n" + host::packedAdvice() + errorMsg + "\n";
     // Same handoff as the XP/VX engine's report: every HardRPG app shares
     // this folder, and a launcher shows last-error.txt only when
     // last-error.txt.owner names its own title. Without the owner file the

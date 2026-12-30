@@ -1,3 +1,4 @@
+#define ZSTD_STATIC_LINKING_ONLY   // its memory from decode_memory.h
 // host_fs.cpp - host file/asset layer with MV decryption.
 #ifdef VITA
 // Route stb_image's large decode buffers (>= 256 KB) through vita_mem's
@@ -73,7 +74,7 @@ void *stbiRealloc(void *p, size_t n) {
 #endif
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
-#include "vorbis_reader.h"
+#include "wav_reader.h"
 #define STB_VORBIS_FILE_READER VorbisReader
 #include "stb_vorbis.c"
 #undef STB_VORBIS_FILE_READER
@@ -82,7 +83,11 @@ void *stbiRealloc(void *p, size_t n) {
 #include <webp/decode.h>
 #include <csetjmp>
 #include "host_fs.h"
+#include "hue_rotate.h"
 #include "host_iface.h"
+#include "decode_memory.h"
+#include "hpic.h"
+#include "hpak.h"
 #include <cstdio>
 #include <cstdarg>
 #include <algorithm>
@@ -100,13 +105,21 @@ void *stbiRealloc(void *p, size_t n) {
 #include <unordered_set>
 #endif
 #include <string>
+#include <unordered_set>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <unistd.h>
 
+#ifdef VITA
+extern "C" int hrpgNoSuchFlag(const char *path);   // vita_mem.cpp
+#endif
 namespace host {
 
 static std::string g_root;
+static hpak::Pack g_pack;   // small files of a packed game (see looseCopy)
+static const hpak::Entry *packedFile(const std::string &full);
+static std::string inGame(const std::string &full);
 #ifdef VITA
 namespace slowdir { void forget(const std::string &full); }
 #endif
@@ -116,6 +129,8 @@ void setGameRoot(const std::string &root);
 const std::string &gameRoot() { return g_root; }
 
 } // namespace hostimpl
+
+static bool hasSuffix(const std::string &s, const char *suffix);
 
 static std::string resolveUrl(const std::string &url) {
     std::string path = url;
@@ -143,7 +158,18 @@ static std::string resolveUrl(const std::string &url) {
     // Filesystem shims can hand us already-absolute paths (for example,
     // StorageManager builds /home/.../save paths on the desktop host).
     // Vita device paths use a three-character device prefix such as ux0:/.
-    if (!out.empty() && out[0] == '/') return out;
+    if (!out.empty() && out[0] == '/') {
+        // MV 1.0-1.2 build their save folder from location.pathname
+        // ("/index.html" here): "/save/". On the PC that is the folder next to
+        // www, so saves copied from a PC load as well.
+        if (out == "/save" || out.compare(0, 6, "/save/") == 0) {
+            std::string base = g_root;
+            while (!base.empty() && base.back() == '/') base.pop_back();
+            if (hasSuffix(base, "/www")) base.resize(base.size() - 4);
+            return base + out;
+        }
+        return out;
+    }
     if (out.size() >= 3 && std::isalpha((unsigned char)out[0]) &&
         out[1] == ':' && (out[2] == '/' || out[2] == '\\')) return out;
     // Vita device paths use an alphanumeric device prefix such as ux0:/, app0:/,
@@ -168,10 +194,12 @@ std::string resolvePath(const std::string &path) {
 
 bool renameFreshFile(const std::string &source, const std::string &destination) {
     const std::string src = resolveUrl(source), dst = resolveUrl(destination);
+    if (hpak::ownFile(inGame(src)) || hpak::ownFile(inGame(dst))) return false;
 #ifdef VITA
     slowdir::forget(src);
     slowdir::forget(dst);
 #endif
+    g_pack.wrote(dst);
     struct stat info{};
     if (stat(dst.c_str(), &info) == 0) return false;
     return rename(src.c_str(), dst.c_str()) == 0;
@@ -274,6 +302,7 @@ static bool loadEncryptionKey(uint8_t outKey[16]) {
 
 VorbisOpen::~VorbisOpen() {
     if (decoder) stb_vorbis_close(decoder);
+    delete wav;
 }
 
 bool VorbisOpen::capture(const std::string &url) {
@@ -285,20 +314,34 @@ bool VorbisOpen::capture(const std::string &url) {
     return loadEncryptionKey(key) || !mz;
 }
 
+// Without exceptions a refused allocation ends the game: ask before a big one.
+static bool roomFor(size_t bytes) {
+#ifdef VITA
+    return vita_mem::canAlloc(bytes);
+#else
+    (void)bytes;
+    return true;
+#endif
+}
+
 static bool readSmallVorbis(const VorbisOpen &input, size_t maxBytes,
                             std::vector<uint8_t> *outBytes, size_t *outSourceBytes) {
     const auto &full = input.full;
+    const hpak::Entry *packed = packedFile(full);
     struct stat st{};
-    if (stat(full.c_str(), &st) != 0 || st.st_size <= 0) return false;
-    const size_t fileSize = (size_t)st.st_size;
+    if (!packed && (stat(full.c_str(), &st) != 0 || st.st_size <= 0)) return false;
+    const size_t fileSize = packed ? packed->rawSize : (size_t)st.st_size;
     if (outSourceBytes) *outSourceBytes = fileSize;
     if (fileSize > maxBytes || (input.encrypted && fileSize <= 16)) return false;
 
+    if (!roomFor(fileSize)) return false;   // played from the file instead
     std::vector<uint8_t> raw;
-    try { raw.resize(fileSize); }
-    catch (...) { return false; }
+    raw.resize(fileSize);
 
     size_t got = 0;
+    if (packed) {
+        if (g_pack.readPart(*packed, 0, fileSize, raw.data())) got = fileSize;
+    } else {
 #ifdef VITA
     SceUID fd = sceIoOpen(full.c_str(), SCE_O_RDONLY, 0);
     if (fd < 0) return false;
@@ -314,6 +357,7 @@ static bool readSmallVorbis(const VorbisOpen &input, size_t maxBytes,
     got = fread(raw.data(), 1, fileSize, f);
     fclose(f);
 #endif
+    }
     if (got != fileSize) return false;
 
     if (!input.encrypted) {
@@ -339,32 +383,54 @@ bool readVorbisStreamMemory(const std::string &path, size_t maxBytes,
     return input.capture(path) && readSmallVorbis(input, maxBytes, outBytes, outSourceBytes);
 }
 
-static stb_vorbis *openDirectVorbis(const VorbisOpen &input, size_t sourceBytes) {
+// A file that is read while it plays: loose, or its bytes inside the container of a packed game.
+static bool openPart(WakeFile &file, const std::string &full) {
+    std::string volume;
+    uint64_t at = 0;
+    const hpak::Entry *packed = packedFile(full);
+    if (!packed) return file.open(full);
+    return g_pack.place(*packed, &volume, &at) && file.open(volume, at, packed->rawSize);
+}
+WakeFile *openWakeFile(const std::string &path) {
+    std::unique_ptr<WakeFile> file(new (std::nothrow) WakeFile());
+    return file && openPart(*file, resolveUrl(path)) ? file.release() : nullptr;
+}
+// The payload of a track on the card, without its encryption header.
+static std::unique_ptr<VorbisReader> openTrack(const VorbisOpen &input, size_t sourceBytes,
+                                               uint32_t *outBytes) {
     if (sourceBytes <= 16 || sourceBytes > 0x7fffffffu) return nullptr;
     const auto &full = input.full;
-    FILE *file = fopen(full.c_str(), "rb");
-    if (!file) return nullptr;
-    setvbuf(file, nullptr, _IOFBF, 4096);
+    std::unique_ptr<WakeFile> file(new (std::nothrow) WakeFile());
+    if (!file || !openPart(*file, full)) return nullptr;
     if (input.encrypted) {
         uint8_t header[16];
-        if (fread(header, 1, sizeof(header), file) != sizeof(header) ||
-            !hasValidHeader(header, sizeof(header))) {
-            fclose(file);
+        if (file->readAt(header, sizeof(header), 0) != sizeof(header) ||
+            !hasValidHeader(header, sizeof(header)))
             return nullptr;
-        }
         sourceBytes -= sizeof(header);
     }
+    *outBytes = (uint32_t)sourceBytes;
+    std::unique_ptr<VorbisReader> reader(new (std::nothrow) VorbisReader(
+        std::move(file), *outBytes, input.encrypted ? input.key : nullptr));
+    return reader;
+}
+
+static WavReader *openDirectWav(const VorbisOpen &input, size_t sourceBytes) {
+    uint32_t bytes = 0;
+    auto reader = openTrack(input, sourceBytes, &bytes);
+    return reader ? WavReader::open(std::move(reader), bytes) : nullptr;
+}
+
+static stb_vorbis *openDirectVorbis(const VorbisOpen &input, size_t sourceBytes) {
+    uint32_t bytes = 0;
+    auto reader = openTrack(input, sourceBytes, &bytes);
+    if (!reader) return nullptr;
     // The same setup as stb_vorbis_open_file_section, but with a logical
     // payload offset and a buffered reader shared by all seek operations.
     vorb state;
     vorbis_init(&state, nullptr);
-    state.stream_len = (uint32_t)sourceBytes;
-    state.reader = new (std::nothrow) VorbisReader(file, state.stream_len,
-                                                   input.encrypted ? input.key : nullptr);
-    if (!state.reader) {
-        fclose(file);
-        return nullptr;
-    }
+    state.stream_len = bytes;
+    state.reader = reader.release();
     if (start_decoder(&state)) {
         if (stb_vorbis *decoder = vorbis_alloc(&state)) {
             *decoder = state;
@@ -381,13 +447,20 @@ stb_vorbis *openVorbisStream(const std::string &path, size_t sourceBytes) {
     return input.capture(path) ? openDirectVorbis(input, sourceBytes) : nullptr;
 }
 
+WavReader *openWavStream(const std::string &path, size_t sourceBytes) {
+    VorbisOpen input;
+    return input.capture(path) ? openDirectWav(input, sourceBytes) : nullptr;
+}
+
 void VorbisOpen::open(size_t maxMemoryBytes) {
-    if (full.empty() || decoder) return;
+    if (full.empty() || ready()) return;
     sourceBytes = 0;
     if (readSmallVorbis(*this, maxMemoryBytes, &memory, &sourceBytes)) {
         decoder = stb_vorbis_open_memory(memory.data(), (int)memory.size(), nullptr, nullptr);
-    } else if (sourceBytes > maxMemoryBytes) {
+        if (!decoder) wav = WavReader::openMemory(memory.data(), memory.size());
+    } else if (sourceBytes > maxMemoryBytes || (sourceBytes && !roomFor(sourceBytes))) {
         decoder = openDirectVorbis(*this, sourceBytes);
+        if (!decoder) wav = openDirectWav(*this, sourceBytes);
     }
     // This first length query can seek through the tail of a large file.
     // stb caches the result for the JS thread's later admitStream call.
@@ -866,13 +939,66 @@ void noteMissing(const std::string &full, uint64_t us) {
 } // namespace slowdir
 #endif
 
+// A game made by the game packer keeps its small files (pictures, data) in
+// hardrpg.pak next to index.html (hpak.h). Files dropped next to it win: a
+// folder that exists on the card is always looked at first, so an update or a
+// mod copied over a packed game works as it does for an unpacked one.
+static std::string inGame(const std::string &full) {   // the path in the game folder, or ""
+    return g_pack.loaded() && full.size() > g_root.size() + 1 && full.compare(0, g_root.size(), g_root) == 0 &&
+           full[g_root.size()] == '/' ? full.substr(g_root.size() + 1) : std::string();
+}
+// Packed files the game deleted are gone until it is started again: a game that
+// deletes itself, because something about it changed, does no harm.
+static std::mutex g_goneLock;
+static std::unordered_set<uint64_t> g_gone;
+static bool isGone(uint64_t hash) {
+    std::lock_guard<std::mutex> hold(g_goneLock);
+    return g_gone.count(hash) != 0;
+}
+static void gone(uint64_t hash, bool yes) {
+    std::lock_guard<std::mutex> hold(g_goneLock);
+    if (yes) g_gone.insert(hash); else g_gone.erase(hash);
+}
+static bool looseCopy(const std::string &full) {
+    const size_t slash = full.find_last_of('/');
+    if (slash == std::string::npos || !g_pack.looseDir(full.substr(0, slash))) return false;
+    struct stat st{};
+    return stat(full.c_str(), &st) == 0;
+}
+static const hpak::Entry *packedFile(const std::string &full) {
+    if (!g_pack.loaded() || full.size() <= g_root.size() + 1 ||
+        full.compare(0, g_root.size(), g_root) != 0 || full[g_root.size()] != '/') return nullptr;
+    const hpak::Entry *e = g_pack.find(full.substr(g_root.size() + 1));
+    return e && !looseCopy(full) && !isGone(e->hash) ? e : nullptr;
+}
+// Not in the container, and its folder exists only there: no need to ask the card.
+static bool packedMiss(const std::string &full) {
+    if (!g_pack.loaded()) return false;
+    const size_t slash = full.find_last_of('/');
+    if (slash == std::string::npos || slash <= g_root.size() ||
+        full.compare(0, g_root.size(), g_root) != 0 || full[g_root.size()] != '/') return false;
+    const std::string dir = full.substr(0, slash);
+    return g_pack.isDir(dir.substr(g_root.size() + 1)) && !g_pack.looseDir(dir);
+}
+static bool packedDir(const std::string &full) {
+    return g_pack.loaded() && full.size() > g_root.size() + 1 &&
+           full.compare(0, g_root.size(), g_root) == 0 && full[g_root.size()] == '/' &&
+           g_pack.isDir(full.substr(g_root.size() + 1)) && !isGone(hpak::hashPath(full.substr(g_root.size() + 1)));
+}
+
 namespace hostimpl {
 void setGameRoot(const std::string &root) {
 #ifdef VITA
     slowdir::init();
 #endif
+    if (root != g_root) {
+        std::lock_guard<std::mutex> hold(g_goneLock);
+        g_gone.clear();
+    }
     g_root = root;
+    g_pack.open(root);
 }
+const char *packedProblem() { return g_pack.problem(); }
 } // namespace hostimpl
 
 #ifdef VITA
@@ -1029,6 +1155,16 @@ FileData *readFile(const std::string &path) {
     if (isInvalidFsPath(path)) return nullptr;
     std::string full = resolveUrl(path);
     if (isInvalidFsPath(full)) return nullptr;
+    if (const hpak::Entry *e = packedFile(full)) {
+        FileData *out = new (std::nothrow) FileData();
+        if (!out) return nullptr;
+        out->data = g_pack.read(*e, &out->size);
+        if (out->data) return out;
+        delete out;
+        fprintf(stderr, "[fs] packed file unreadable path=%.200s\n", path.c_str());
+        return nullptr;
+    }
+    if (packedMiss(full)) return nullptr;
 #ifdef VITA
     if (FileData *fast = readFileSceIo(full)) return fast;
     if (slowdir::knownMissing(full)) return nullptr;
@@ -1106,7 +1242,10 @@ bool fileExists(const std::string &path) {
     struct stat st;
     std::string full = resolveUrl(path);
     if (isInvalidFsPath(full)) return false;
+    if (packedFile(full) || packedDir(full)) return true;
+    if (packedMiss(full)) return false;
 #ifdef VITA
+    if (hrpgNoSuchFlag(full.c_str())) return false;   // nor under another case
     if (slowdir::cachedSize(full, nullptr)) return true;
     if (slowdir::knownMissing(full)) return false;
     const uint64_t t0 = slowdir::nowUs();
@@ -1131,32 +1270,113 @@ bool mkdirs(const std::string &path) {
     return mkdir(full.c_str(), 0755) == 0 || errno == EEXIST;
 }
 
+// Many games save their settings at every start, unchanged and often twice.
+// Writing takes seconds on a full memory card, reading a small file does not.
+static bool sameContents(const std::string &full, const uint8_t *data, size_t size) {
+    constexpr size_t kMost = 64 * 1024;
+    struct stat st{};
+    if (!size || size > kMost || stat(full.c_str(), &st) != 0 || (size_t)st.st_size != size) return false;
+    FILE *f = fopen(full.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> old(size);
+    const bool same = fread(old.data(), 1, size, f) == size && std::memcmp(old.data(), data, size) == 0;
+    fclose(f);
+    return same;
+}
+
 bool writeFile(const std::string &path, const uint8_t *data, size_t size) {
     std::string full = resolveUrl(path);
+    if (hpak::ownFile(inGame(full))) return false;
+    g_pack.wrote(full);
 #ifdef VITA
     slowdir::forget(full);
 #endif
+#ifdef VITA
+    const uint64_t t0 = slowdir::nowUs();
+#endif
+    if (sameContents(full, data, size)) return true;
     // ensure parent dirs
+    struct stat st{};
     size_t slash = full.find_last_of('/');
-    if (slash != std::string::npos) mkdirs(full.substr(0, slash));
+    if (slash != std::string::npos &&
+        (stat(full.substr(0, slash).c_str(), &st) != 0 || !S_ISDIR(st.st_mode))) mkdirs(full.substr(0, slash));
+#ifdef VITA
+    const uint64_t t1 = slowdir::nowUs();
+#endif
     FILE *f = fopen(full.c_str(), "wb");
     if (!f) return false;
+#ifdef VITA
+    const uint64_t t2 = slowdir::nowUs();
+#endif
     bool ok = fwrite(data, 1, size, f) == size;
-    fclose(f);
+#ifdef VITA
+    const uint64_t t3 = slowdir::nowUs();
+#endif
+    ok = fclose(f) == 0 && ok;   // the last bytes leave newlib's buffer here
+#ifdef VITA
+    const uint64_t t4 = slowdir::nowUs();
+    if (t4 - t0 > 100000)
+        slowdir::plog("[fs] slow write %s bytes=%u ms=%.0f (look %.0f, open %.0f, write %.0f, close %.0f)\n",
+                      full.c_str(), (unsigned)size, (t4 - t0) / 1000.0, (t1 - t0) / 1000.0,
+                      (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, (t4 - t3) / 1000.0);
+#endif
     return ok;
 }
 
 bool removeFile(const std::string &path) {
     std::string full = resolveUrl(path);
+    if (hpak::ownFile(inGame(full))) return true;   // as if it worked
+    const hpak::Entry *packed = g_pack.loaded() ? g_pack.find(inGame(full)) : nullptr;
+    if (packed && isGone(packed->hash) && !looseCopy(full)) return false;
 #ifdef VITA
     slowdir::forget(full);
 #endif
+    if (packed) {
+        std::remove(full.c_str());
+        gone(packed->hash, true);
+        return true;
+    }
     if (std::remove(full.c_str()) == 0) return true;
     std::string ci = resolveCaseInsensitive(full);
     if (ci != full && std::remove(ci.c_str()) == 0) return true;
     // readFile() also permits already-resolved/raw paths; mirror that behavior.
     if (full != path && std::remove(path.c_str()) == 0) return true;
     return false;
+}
+
+static bool gameFolder(std::string full) {
+    while (full.size() > 1 && full.back() == '/') full.pop_back();
+    if (g_root.empty()) return false;
+    if (full == g_root || g_root.compare(0, full.size() + 1, full + "/") == 0) return true;   // www, or what it lies in
+    if (full.compare(0, g_root.size() + 1, g_root + "/") != 0) return false;
+    std::string rel = full.substr(g_root.size() + 1);
+    for (char &c : rel) if (c >= 'A' && c <= 'Z') c += 32;
+    for (const char *own : {"img", "audio", "data", "js", "fonts", "movies", "icon", "css", "effects", "maps", "languages"})
+        if (rel == own) return true;
+    return false;
+}
+
+bool removeFolder(const std::string &path, bool recursive) {
+    if (isInvalidFsPath(path)) return false;
+    std::string full = resolveUrl(path);
+    while (full.size() > 1 && (full.back() == '/' || (full.size() > 2 && full.compare(full.size() - 2, 2, "/.") == 0))) full.pop_back();
+    if (full.find("/../") != std::string::npos || (full.size() > 3 && full.compare(full.size() - 3, 3, "/..") == 0) || full == "..") return false;
+    if (gameFolder(full)) {
+        if (recursive) fprintf(stderr, "[fs] kept the game's own folder %s, which the game wanted to delete\n", full.c_str());
+        return recursive;
+    }
+    const StatInfo what = statPath(full);
+    if (!what.exists || !what.isDir) return false;
+    for (const std::string &name : listDir(full)) {
+        const std::string sub = full + "/" + name;
+        if (!recursive || !(statPath(sub).isDir ? removeFolder(sub, true) : removeFile(sub))) return false;
+    }
+    const bool packed = packedDir(full);
+    if (packed) gone(hpak::hashPath(inGame(full)), true);
+#ifdef VITA
+    slowdir::forget(full);
+#endif
+    return rmdir(full.c_str()) == 0 || packed;
 }
 
 XhrResult *xhrGet(const std::string &url) {
@@ -1199,9 +1419,15 @@ void pngRead(png_structp png, png_bytep out, png_size_t n) {
 }
 void pngWarn(png_structp, png_const_charp) {}
 void pngFail(png_structp png, png_const_charp msg) {
-    g_lastDecodeFailure = "png error";
-    (void)msg;
+    g_lastDecodeFailure = msg && strstr(msg, "memory") ? "outofmem" : "png error";
     png_longjmp(png, 1);
+}
+// The hue a kept PNG was tagged with (hue_rotate.h). No destructors here.
+void applyHue(const PngSource *src, uint8_t *rgba, size_t count) {
+    const double hue = hue_rotate::tagged(src->data, src->size);
+    if (hue == 0.0) return;
+    hue_rotate::Rotator rot(hue);
+    rot.straightRows(rgba, count);
 }
 // Kept free of C++ objects with destructors: libpng errors longjmp out.
 int decodePngRows(png_structp png, png_infop info, PngSource *src, int *outW,
@@ -1233,6 +1459,7 @@ int decodePngRows(png_structp png, png_infop info, PngSource *src, int *outW,
         for (png_uint_32 y = 0; y < h; ++y)
             png_read_row(png, dst + (size_t)y * w * 4, nullptr);
     png_read_end(png, nullptr);
+    applyHue(src, dst, (size_t)w * h);
     *outW = (int)w;
     *outH = (int)h;
     return 1;
@@ -1240,6 +1467,18 @@ int decodePngRows(png_structp png, png_infop info, PngSource *src, int *outW,
 } // namespace
 
 namespace {
+// Rows of a picture being decoded. operator new also gets big blocks from
+// outside the game heap (vita_mem.h), and with little memory fewer rows do:
+// Karryn's Prison lost pictures in a battle because 64 rows (370 KB) did not
+// fit in the full game heap, with 39 MB free outside it.
+uint8_t *allocStrip(size_t width, int *rows, int step) {
+    for (;;) {
+        if (void *p = ::operator new(width * 4u * (size_t)*rows, std::nothrow)) return (uint8_t *)p;
+        const int fewer = *rows / 2;
+        if (fewer < 4 || fewer % step) return nullptr;
+        *rows = fewer;
+    }
+}
 struct StripJob {
     int stripRows;
     int (*begin)(void *, int, int);
@@ -1270,12 +1509,13 @@ int decodePngStripRows(png_structp png, png_infop info, PngSource *src, StripJob
         g_lastDecodeFailure = "png row layout"; return 0;
     }
     if (!job->begin(job->ctx, (int)w, (int)h)) { job->declined = 1; return 0; }
-    job->buf = (uint8_t *)malloc((size_t)w * 4 * job->stripRows);
+    job->buf = allocStrip(w, &job->stripRows, 1);
     if (!job->buf) { g_lastDecodeFailure = "outofmem"; return 0; }
     for (png_uint_32 y = 0; y < h; y += job->stripRows) {
         const int n = (int)std::min<png_uint_32>(job->stripRows, h - y);
         for (int r = 0; r < n; ++r)
             png_read_row(png, job->buf + (size_t)r * w * 4, nullptr);
+        applyHue(src, job->buf, (size_t)w * n);
         if (!job->rows(job->ctx, (int)y, n, job->buf)) {
             g_lastDecodeFailure = "strip sink failed"; return 0;
         }
@@ -1285,11 +1525,67 @@ int decodePngStripRows(png_structp png, png_infop info, PngSource *src, StripJob
 }
 } // namespace
 
+// Pictures made by the game packer (hpic.h): the same two ways in as PNG.
+namespace {
+struct HpicSink {
+    uint8_t *pixels;                             // whole picture, or one strip
+    int width;
+    bool whole;
+    int (*rows)(void *, int, int, uint8_t *);
+    void *ctx;
+    static uint8_t *target(void *p, int y, int) {
+        HpicSink *s = (HpicSink *)p;
+        return s->whole ? s->pixels + (size_t)y * s->width * 4u : s->pixels;
+    }
+    static int done(void *p, int y, int n) {
+        HpicSink *s = (HpicSink *)p;
+        return s->rows(s->ctx, y, n, s->pixels);
+    }
+};
+
+int decodeWebpInto(const uint8_t *data, size_t size, int *outW, int *outH,
+                   uint8_t *(*alloc)(void *, int, int), void *ctx);
+
+int decodeHpicStrips(const uint8_t *data, size_t size, int stripRows,
+                     int (*begin)(void *, int, int),
+                     int (*rows)(void *, int, int, uint8_t *), void *ctx) {
+    HpicInfo info;
+    if (!hpic_info(data, size, &info)) { g_lastDecodeFailure = "hpic header"; return 0; }
+    stripRows = (stripRows + 3) & ~3;
+    if (!begin(ctx, info.width, info.height)) return -2;
+    HpicSink sink{allocStrip(info.width, &stripRows, 4), info.width, false, rows, ctx};
+    if (!sink.pixels) { g_lastDecodeFailure = "outofmem"; return 0; }
+    const int ok = hpic_decode(data, size, stripRows, HpicSink::target, HpicSink::done, &sink);
+    ::operator delete(sink.pixels);
+    if (!ok) g_lastDecodeFailure = "hpic decode";
+    return ok;
+}
+
+int decodeHpicInto(const uint8_t *data, size_t size, int *outW, int *outH,
+                   uint8_t *(*alloc)(void *, int, int), void *ctx) {
+    HpicInfo info;
+    if (!hpic_info(data, size, &info)) { g_lastDecodeFailure = "hpic header"; return 0; }
+    if (info.format == HPIC_WEBP && info.storedWidth == info.width && info.storedHeight == info.height)
+        return decodeWebpInto(data + HPIC_HEADER, size - HPIC_HEADER, outW, outH, alloc, ctx);
+    HpicSink sink{alloc(ctx, info.width, info.height), info.width, true, nullptr, nullptr};
+    if (!sink.pixels) { g_lastDecodeFailure = "outofmem"; return 0; }
+    if (!hpic_decode(data, size, 64, HpicSink::target, nullptr, &sink)) {
+        g_lastDecodeFailure = "hpic decode";
+        return 0;
+    }
+    *outW = info.width;
+    *outH = info.height;
+    return 1;
+}
+} // namespace
+
 int decodePngStrips(const uint8_t *data, size_t size, int stripRows,
                     int (*begin)(void *ctx, int w, int h),
                     int (*rows)(void *ctx, int y, int n, uint8_t *rgba),
                     void *ctx) {
     g_lastDecodeFailure = "";
+    if (g_pack.loaded() && hpic_is(data, size))
+        return decodeHpicStrips(data, size, stripRows > 0 ? stripRows : 64, begin, rows, ctx);
     if (size < 8 || png_sig_cmp(data, 0, 8) != 0) return -1;
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr,
                                              pngFail, pngWarn);
@@ -1304,7 +1600,7 @@ int decodePngStrips(const uint8_t *data, size_t size, int stripRows,
     StripJob job{stripRows > 0 ? stripRows : 64, begin, rows, ctx, nullptr, 0};
     const int ok = decodePngStripRows(png, info, &src, &job);
     png_destroy_read_struct(&png, &info, nullptr);
-    free(job.buf);
+    ::operator delete(job.buf);
     if (!ok && job.declined) return -2;
     return ok;
 }
@@ -1356,11 +1652,38 @@ int decodeWebpInto(const uint8_t *data, size_t size, int *outW, int *outH,
 }
 } // namespace
 
+bool webpSize(const uint8_t *data, size_t size, int *w, int *h) {
+    WebPBitstreamFeatures f;
+    if (!isWebp(data, size) || WebPGetFeatures(data, size, &f) != VP8_STATUS_OK || f.has_animation) return false;
+    *w = f.width;
+    *h = f.height;
+    return true;
+}
+
+int decodePictureStrips(const uint8_t *data, size_t size, int stripRows,
+                        int (*begin)(void *ctx, int w, int h),
+                        int (*rows)(void *ctx, int y, int n, uint8_t *rgba),
+                        void *ctx) {
+    int w = 0, h = 0;
+    if (!webpSize(data, size, &w, &h)) return decodePngStrips(data, size, stripRows, begin, rows, ctx);
+    g_lastDecodeFailure = "";
+    stripRows = (std::max(stripRows, 4) + 3) & ~3;
+    if (!begin(ctx, w, h)) return -2;
+    HpicSink sink{allocStrip(w, &stripRows, 4), w, false, rows, ctx};
+    if (!sink.pixels) { g_lastDecodeFailure = "outofmem"; return 0; }
+    const int ok = hpic_webp_rows(data, size, w, h, stripRows, HpicSink::target, HpicSink::done, &sink);
+    ::operator delete(sink.pixels);
+    if (!ok) g_lastDecodeFailure = "webp decode";
+    return ok;
+}
+
 int decodeImageInto(const uint8_t *data, size_t size, int *outW, int *outH,
                     uint8_t *(*alloc)(void *ctx, int w, int h), void *ctx) {
     g_lastDecodeFailure = "";
     if (isWebp(data, size))
         return decodeWebpInto(data, size, outW, outH, alloc, ctx);
+    if (g_pack.loaded() && hpic_is(data, size))
+        return decodeHpicInto(data, size, outW, outH, alloc, ctx);
     if (size < 8 || png_sig_cmp(data, 0, 8) != 0) return -1;
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr,
                                              pngFail, pngWarn);
@@ -1381,14 +1704,16 @@ int decodeImage(const uint8_t *data, size_t size, int *outW, int *outH,
                 uint8_t **outPixels) {
     int w, h, comp;
     g_lastDecodeFailure = "";
-    if (isWebp(data, size)) {
+    if (isWebp(data, size) || (g_pack.loaded() && hpic_is(data, size))) {
         uint8_t *pixels = nullptr;
         auto allocate = [](void *ctx, int width, int height) -> uint8_t * {
             auto &buf = *static_cast<uint8_t **>(ctx);
             buf = static_cast<uint8_t *>(STBI_MALLOC((size_t)width * height * 4));
             return buf;
         };
-        const int result = decodeWebpInto(data, size, outW, outH, allocate, &pixels);
+        const int result = isWebp(data, size)
+            ? decodeWebpInto(data, size, outW, outH, allocate, &pixels)
+            : decodeHpicInto(data, size, outW, outH, allocate, &pixels);
         if (!result) {
             freeImage(pixels);
             return 0;
@@ -1430,6 +1755,8 @@ int decodeImage(const uint8_t *data, size_t size, int *outW, int *outH,
 #endif
         return 0;
     }
+    PngSource tagged{data, size, 0};
+    applyHue(&tagged, px, (size_t)w * h);
     *outW = w;
     *outH = h;
     *outPixels = px;
@@ -1464,6 +1791,12 @@ std::vector<std::string> listDir(const std::string &path) {
     if (isInvalidFsPath(path)) return names;
     std::string full = resolveUrl(path);
     if (isInvalidFsPath(full)) return names;
+    if (packedDir(full)) {
+        const std::string folder = full.substr(g_root.size() + 1);
+        names = g_pack.list(folder);
+        names.erase(std::remove_if(names.begin(), names.end(), [&](const std::string &n) { return isGone(hpak::hashPath(folder + "/" + n)); }), names.end());
+    }
+    const size_t packed = names.size();
     DIR *d = opendir(full.c_str());
     if (!d) {
         std::string ci = resolveCaseInsensitive(full);
@@ -1473,6 +1806,12 @@ std::vector<std::string> listDir(const std::string &path) {
     struct dirent *e;
     while ((e = readdir(d)) != nullptr) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        if (packed) {   // a loose file next to its packed copy is one name
+            bool twice = false;
+            for (size_t i = 0; i < packed && !twice; ++i)
+                twice = strcasecmp(names[i].c_str(), e->d_name) == 0;
+            if (twice) continue;
+        }
         names.push_back(e->d_name);
     }
     closedir(d);
@@ -1481,6 +1820,8 @@ std::vector<std::string> listDir(const std::string &path) {
 
 bool appendFile(const std::string &path, const uint8_t *data, size_t size) {
     std::string full = resolveUrl(path);
+    if (hpak::ownFile(inGame(full))) return false;
+    g_pack.wrote(full);
 #ifdef VITA
     slowdir::forget(full);
 #endif
@@ -1493,16 +1834,42 @@ bool appendFile(const std::string &path, const uint8_t *data, size_t size) {
     return ok;
 }
 
+bool packedGame() { return g_pack.loaded(); }
+
+std::string packedAdvice() {
+    const std::string problem = g_pack.problem();
+    if (problem.empty()) return "";
+    if (problem.find("switched off") != std::string::npos)
+        return "This is a packed game, and packed games are switched off.\n";
+    return "This packed game was not copied completely, or is damaged (" + problem + "). Copy it to the Vita again.\n";
+}
+
+int readPackedPart(const std::string &path, size_t offset, size_t size, void *to) {
+    if (!g_pack.loaded() || isInvalidFsPath(path)) return -1;
+    const hpak::Entry *e = packedFile(resolveUrl(path));
+    return e ? g_pack.readPart(*e, offset, size, (uint8_t *)to) : -1;
+}
+
 StatInfo statPath(const std::string &path) {
     StatInfo info{false, false, 0};
     if (isInvalidFsPath(path)) return info;
     std::string full = resolveUrl(path);
     if (isInvalidFsPath(full)) return info;
+    if (const hpak::Entry *e = packedFile(full)) {
+        info.exists = true;
+        info.size = g_pack.originalSize(*e);
+        return info;
+    }
+    if (packedDir(full)) {
+        info.exists = info.isDir = true;
+        return info;
+    }
+    if (packedMiss(full)) return info;
 #ifdef VITA
     long long cachedBytes = 0;
     if (slowdir::cachedSize(full, &cachedBytes)) {
         info.exists = true;
-        info.size = cachedBytes;
+        info.size = (long long)g_pack.looseSize(inGame(full), (uint64_t)cachedBytes);
         return info;
     }
     if (slowdir::knownMissing(full)) return info;
@@ -1522,6 +1889,7 @@ StatInfo statPath(const std::string &path) {
     }
     info.isDir = S_ISDIR(st.st_mode) != 0;
     info.size = static_cast<long long>(st.st_size);
+    if (!info.isDir && g_pack.knowsLoose()) info.size = (long long)g_pack.looseSize(inGame(full), (uint64_t)st.st_size);
     return info;
 }
 

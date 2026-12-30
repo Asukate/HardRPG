@@ -57,5 +57,51 @@ int main() {
     assertColor(dest,3,3,{255,0,0,255});
     assertColor(dest,5,3,{0,255,0,255});
     assertColor(dest,6,3,{0,0,0,0});
+    // An enlarged image is smoothed as in a browser, unless the game says not to.
+    Canvas edge=mk(2,1);
+    edge.pixels={RGBA{0,0,0,255},RGBA{0,0,0,0}};
+    dest=mk(8,4);
+    canvas2d::drawImage(&dest,&edge,0,0,2,1,0,0,8,4);
+    const int alpha[8]={255,255,223,159,96,32,0,0};
+    for(int x=0;x<8;x++) for(int y=0;y<4;y++) {
+        const int a=dest.pixels[y*8+x].a;
+        if(a<alpha[x]-1||a>alpha[x]+1){fprintf(stderr,"smooth x=%d a=%d want %d\n",x,a,alpha[x]);assert(false);}
+    }
+    dest=mk(8,4);
+    dest.state.imageSmoothingEnabled=false;
+    canvas2d::drawImage(&dest,&edge,0,0,2,1,0,0,8,4);
+    assertColor(dest,3,2,{0,0,0,255});
+    assertColor(dest,4,2,{0,0,0,0});
+    // The same by the transform, as Pixi draws a scaled sprite; a mirrored
+    // image of the same size is left alone.
+    dest=mk(8,4);
+    dest.state.hasTransform=true;dest.state.m00=4;dest.state.m11=4;
+    canvas2d::drawImage(&dest,&edge,0,0,2,1,0,0,2,1);
+    for(int x=0;x<8;x++) {
+        const int a=dest.pixels[8+x].a;
+        if(a<alpha[x]-1||a>alpha[x]+1){fprintf(stderr,"transform x=%d a=%d want %d\n",x,a,alpha[x]);assert(false);}
+    }
+    dest=mk(2,1);
+    dest.state.hasTransform=true;dest.state.m00=-1;dest.state.m02=2;
+    canvas2d::drawImage(&dest,&edge,0,0,2,1,0,0,2,1);
+    assertColor(dest,0,0,{0,0,0,0});
+    assertColor(dest,1,0,{0,0,0,255});
+    // A batch smooths what its items ask for and leaves the context as it was.
+    canvas2d::DrawItem item;
+    item.src=&edge;item.sw=item.dw=2;item.sh=item.dh=1;item.m[0]=item.m[3]=4;
+    for(int pass=0;pass<2;pass++) {
+        item.smooth=pass==1;
+        dest=mk(8,4);
+        canvas2d::drawImageBatch(&dest,&item,1);
+        const int a=dest.pixels[8+2].a;
+        assert(pass?a>=222&&a<=224:a==255);
+        assert(dest.state.imageSmoothingEnabled&&dest.state.imageSmoothingQuality=="low");
+    }
+    // Part of a sheet: the neighbouring pixels stay out of it.
+    Canvas sheet=mk(3,1);
+    sheet.pixels={RGBA{255,0,0,255},RGBA{0,255,0,255},RGBA{255,0,0,255}};
+    dest=mk(6,4);
+    canvas2d::drawImage(&dest,&sheet,1,0,1,1,0,0,6,4);
+    for(int x=0;x<6;x++) assertColor(dest,x,0,{0,255,0,255});
     puts("PASS: scaled drawImage has no gaps; identity, rotation, clip correct");
 }

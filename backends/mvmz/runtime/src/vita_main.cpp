@@ -4,13 +4,20 @@
 // use vitaGL + SceCtrl instead of SDL2. The QuickJS engine, DOM shim, CPU
 // canvas rasterizer, and host_fs layer are shared unchanged.
 
+#include <strings.h>
+#include "vita_deep_dirs.h"
 #include "jsbridge.h"
 #ifdef QUICKJS_ON_V8
 #include "v8_fast_runtime.h"
 #endif
 #include "host_fs.h"
 #include "canvas2d.h"
+#include "vita_stall_log.h"
+#include "vita_malloc_lock.h"
 #include "vita_mem.h"
+#include "vita_hurry.h"
+#include "decode_memory.h"
+#include "last_memory.h"
 #include "vita_render_thread.h"
 #include "vita_canvas_backend.h"
 #include "vita_effekseer.h"
@@ -25,6 +32,7 @@
 #ifdef HARDRPG_IN_GAME_MENU
 #include "vita_menu_layer.h"
 #endif
+#include "mv_page_scripts.h"
 #include <cstdio>
 #include <ctime>
 #include <cmath>
@@ -198,6 +206,8 @@ static void noteLockWait(uint64_t t0) {
     const uint64_t w = sceKernelGetProcessTimeWide() - t0;
     if (w > g_logLockWaitMaxUs.load(std::memory_order_relaxed)) g_logLockWaitMaxUs.store(w);
 }
+static void logV(const char *fmt, ...);
+extern "C" void hrpgDeepDirsLog(const char *line) { logV("%s\n", line); }
 static void logV(const char *fmt, ...) {
     // VitaSDK's stdio stream locks can be no-ops. The mixer and main thread
     // share this FILE, so serialize formatting, the budget and both sinks.
@@ -212,6 +222,19 @@ static void logV(const char *fmt, ...) {
     va_end(ap);
     if (length > 0)
         writeRuntimeLog(message, std::min((size_t)length, sizeof(message) - 1));
+}
+// How long the game's thread waited for the memory card in this frame
+// (vita_deep_dirs.c). A small read waits behind the big ones of the loading
+// threads, up to 0.5 s; here is what asked for it.
+static uint64_t g_cardWaitUs = 0;
+static SceUID g_mainThreadId = -1;
+extern "C" void hrpgCardWait(const char *call, const char *path, SceUInt64 t0) {
+    if (sceKernelGetThreadId() != g_mainThreadId) return;
+    const uint64_t us = sceKernelGetProcessTimeWide() - t0;
+    g_cardWaitUs += us;
+    // Not for writes: before the log has its thread this may be one of its own.
+    if (us >= 20000 && call[0] != 'w' && g_logThreadOn.load(std::memory_order_relaxed))
+        logV("[card] the game waited %.1f ms: %s %s\n", us / 1000.0, call, path ? path : "");
 }
 // mallinfo() consolidates newlib's fast bins and walks every free bin under
 // the malloc lock; on a big fragmented heap that can block for a long time.
@@ -281,15 +304,36 @@ static void *g_memReserve = nullptr;
 extern "C" unsigned int _newlib_heap_size_user;   // defined further down
 #ifdef QUICKJS_ON_V8
 extern "C" size_t v8_vita_data_bytes;   // defined further down
+extern "C" size_t v8_vita_data_live_bytes();
+extern "C" unsigned v8_vita_data_chunk_count();
+extern "C" size_t v8_vita_data_heap_bytes() __attribute__((weak));   // since v8-lib5
+extern "C" size_t v8_vita_trim_idle_chunks(size_t want_bytes);
+extern "C" size_t hrpg_last_help(const char *what, size_t bytes);
+extern "C" int v8_vita_heap_pages __attribute__((weak));
+// V8 wants a block of kernel memory and keeps 12 MB for the system; when that
+// fails it tries once more with 4 MB, and without a page it ends the program.
+extern "C" size_t v8_vita_reclaim_caches(size_t want_bytes) {
+    constexpr size_t kLastTryHelps = 8u << 20;   // 12 - 4 MB, as in platform-vita.cc
+    const size_t before = vita_mem::kernelUserFreeBytes();
+    size_t freed = vita_mem::reclaimCaches(want_bytes);
+    const size_t need = before + want_bytes, now = vita_mem::kernelUserFreeBytes();
+    if (now + kLastTryHelps < need) {
+        // The game heap serves pages too, as long as it has a block of that size.
+        const bool heap = &v8_vita_heap_pages && v8_vita_heap_pages &&
+            vita_mem::heapFits(need > (12u << 20) ? need - (12u << 20) : want_bytes);
+        if (!heap) freed += hrpg_last_help("a script memory page", need - now - kLastTryHelps);
+    }
+    return freed;
+}
 #endif
 // Fatal-error state (see hrpg_fatal below).
 extern "C" [[noreturn]] void hrpg_fatal(const char *what);
+static void logFaultStack(uint32_t sp);
 static void *volatile g_fatalCaller = nullptr;   // code that failed, for the report
 static std::atomic<int> g_fatalOnce{0};
 static volatile SceUID g_fatalThread = -1;
 static char g_fatalScene[48] = "";
 static volatile int g_fatalMap = -1;
-static SceUID g_mainThreadId = -1;
 // Bumped by the frame loop each time it finished an emergency cleanup
 // (images released, full GC); worker threads waiting for memory watch it.
 static std::atomic<unsigned> g_memCleanupGen{0};
@@ -313,26 +357,21 @@ extern "C" bool vita_mem_rearm() {
 static volatile size_t g_failedNewSize = 0;
 static void *volatile g_failedNewCaller = nullptr;
 static void logInit();
+static void *lastMemory(size_t n, size_t al, void *caller);
 static void *vitaOperatorNew(size_t n, void *caller) {
     if (n == 0) n = 1;
-    for (;;) {
+    if (n >= vita_mem::kLargeThreshold) {
+        if (void *big = vita_mem::allocLarge(n)) return big;
+    }
+    if (void *p = malloc(n)) return p;
+    if (void *p = vita_mem::allocSmall(n)) return p;
+    if (vita_mem::reclaimCaches(n) > 0) {
         if (n >= vita_mem::kLargeThreshold) {
             if (void *big = vita_mem::allocLarge(n)) return big;
         }
-        void *p = malloc(n);
-        if (p) return p;
-        if (vita_mem::reclaimCaches(n) > 0) {
-            if (n >= vita_mem::kLargeThreshold) {
-                if (void *big = vita_mem::allocLarge(n)) return big;
-            }
-            if (void *q = malloc(n)) return q;
-        }
-        g_failedNewSize = n;
-        g_failedNewCaller = caller;
-        std::new_handler h = std::get_new_handler();
-        if (!h) hrpg_fatal("out of memory");
-        h();
+        if (void *q = malloc(n)) return q;
     }
+    return lastMemory(n, 0, caller);
 }
 static void *vitaOperatorNewNothrow(size_t n) noexcept {
     if (n == 0) n = 1;
@@ -340,6 +379,7 @@ static void *vitaOperatorNewNothrow(size_t n) noexcept {
         if (void *big = vita_mem::allocLarge(n)) return big;
     }
     if (void *p = malloc(n)) return p;
+    if (void *p = vita_mem::allocSmall(n)) return p;
     if (vita_mem::reclaimCaches(n) > 0) {
         if (n >= vita_mem::kLargeThreshold) {
             if (void *big = vita_mem::allocLarge(n)) return big;
@@ -351,24 +391,19 @@ static void *vitaOperatorNewNothrow(size_t n) noexcept {
 static void *vitaOperatorNewAligned(size_t n, size_t al, bool noThrow, void *caller) {
     if (n == 0) n = 1;
     if (al < sizeof(void *)) al = sizeof(void *);
-    for (;;) {
+    if (n >= vita_mem::kLargeThreshold && al <= 4096u) {
+        if (void *big = vita_mem::allocLarge(n)) return big;
+    }
+    if (void *p = memalign(al, n)) return p;
+    if (al <= 4096u)
+        if (void *p = vita_mem::allocSmall(n)) return p;
+    if (vita_mem::reclaimCaches(n) > 0) {
         if (n >= vita_mem::kLargeThreshold && al <= 4096u) {
             if (void *big = vita_mem::allocLarge(n)) return big;
         }
-        if (void *p = memalign(al, n)) return p;
-        if (vita_mem::reclaimCaches(n) > 0) {
-            if (n >= vita_mem::kLargeThreshold && al <= 4096u) {
-                if (void *big = vita_mem::allocLarge(n)) return big;
-            }
-            if (void *q = memalign(al, n)) return q;
-        }
-        if (noThrow) return nullptr;
-        g_failedNewSize = n;
-        g_failedNewCaller = caller;
-        std::new_handler h = std::get_new_handler();
-        if (!h) hrpg_fatal("out of memory");
-        h();
+        if (void *q = memalign(al, n)) return q;
     }
+    return noThrow ? nullptr : lastMemory(n, al, caller);
 }
 static inline void vitaOperatorDelete(void *p) noexcept {
     if (!p) return;
@@ -395,26 +430,6 @@ void operator delete(void *p, size_t, std::align_val_t) noexcept { vitaOperatorD
 void operator delete[](void *p, size_t, std::align_val_t) noexcept { vitaOperatorDelete(p); }
 void operator delete(void *p, std::align_val_t, const std::nothrow_t &) noexcept { vitaOperatorDelete(p); }
 void operator delete[](void *p, std::align_val_t, const std::nothrow_t &) noexcept { vitaOperatorDelete(p); }
-
-// Largest single block malloc can still hand out (halving probe, MB steps).
-static unsigned largestFreeBlockMb() {
-    for (unsigned mb = 64; mb >= 1; mb /= 2) {
-        void *p = malloc((size_t)mb << 20);
-        if (p) {
-            // Refine upward in 1 MB steps up to the next power of two.
-            unsigned best = mb;
-            free(p);
-            for (unsigned m = mb + 1; m < mb * 2; ++m) {
-                void *q = malloc((size_t)m << 20);
-                if (!q) break;
-                free(q);
-                best = m;
-            }
-            return best;
-        }
-    }
-    return 0;
-}
 
 static std::string g_archivedLogPath;
 
@@ -562,90 +577,132 @@ static bool fileFlagExists(const char *path) {
     return false;
 }
 
+// last_memory.h on the Vita. Big blocks come from kernel memory, so asking
+// malloc alone kept a worker waiting, and then closed Karryn's Prison, for
+// 1.4 MB while 25 MB of kernel memory was free.
+static bool g_noLastMemory = false;   // ux0:/data/runtime_no_last_memory.flag
+struct LastMemory {
+    size_t align, dropped = 0;
+    void *again(size_t n) {
+        if (n >= vita_mem::kLargeThreshold && align <= 4096u)
+            if (void *big = vita_mem::allocLarge(n)) return big;
+        return align ? memalign(align, n) : malloc(n);
+    }
+    void *system(size_t n) {
+        return g_noLastMemory || align > 4096u ? nullptr : vita_mem::allocLast(n);
+    }
+    size_t reserve() { return g_memReserve ? kMemReserveBytes : 0; }
+    void giveReserve() {
+        free(g_memReserve);
+        g_memReserve = nullptr;
+    }
+    size_t dropCopies(last_memory::Who who, size_t n) {
+        // The render thread may stop at the log's lock before it gets to this.
+        if (g_noLastMemory || (who == last_memory::Who::Main &&
+                               (vita_mem::holdsMutex(g_logMutex.id) || vita_mem::holdsMutex(g_logSinkMutex.id))))
+            return 0;
+        return dropped = vita_canvas_backend::dropSpareCopies(n);
+    }
+    void askCleanup() { g_memEmergency = true; }
+    unsigned cleanups() { return g_memCleanupGen.load(); }
+    void tick() { sceKernelDelayThread(10000); }
+};
+
+// The frame loop cleans up and takes the reserve back. That is a pause of a second
+// or more, so an allocation saved another way asks for it every 10 seconds at most.
+static void wantCleanup(bool reserveGone) {
+    static std::atomic<uint64_t> last{0};
+    const uint64_t now = sceKernelGetProcessTimeWide();
+    if (!reserveGone && last.load() && now - last.load() < 10000000u) return;
+    last.store(now);
+    g_memEmergency = true;
+}
+
+// The same help for memory that does not come from operator new (V8's pages and
+// compilers): what the main thread can free at once, and the reserve. Bytes freed.
+extern "C" size_t hrpg_last_help(const char *what, size_t bytes) {
+    if (g_noLastMemory || !vita_mem::largeAllocEnabled()) return 0;
+    LastMemory help{0};
+    const bool main = sceKernelGetThreadId() == g_mainThreadId;
+    size_t freed = main ? help.dropCopies(last_memory::Who::Main, bytes) : 0;
+    if (help.reserve()) {
+        help.giveReserve();
+        freed += kMemReserveBytes;
+    }
+    if (!freed) return 0;
+    wantCleanup(freed > help.dropped);
+    logV("[alloc-help] n=%u %s, %u KB missing on the %s thread: freed %u KB (picture copies %u KB)\n",
+         ++g_memEmergencies, what, (unsigned)(bytes >> 10), main ? "main" : "other",
+         (unsigned)(freed >> 10), (unsigned)(help.dropped >> 10));
+    return freed;
+}
+
+// Copies of pictures for a script's buffer. Its refusal is an error the game can
+// catch, so the reserve stays.
+extern "C" size_t hrpg_drop_copies(size_t bytes) {
+    if (g_noLastMemory || !vita_mem::largeAllocEnabled() || sceKernelGetThreadId() != g_mainThreadId) return 0;
+    LastMemory help{0};
+    return help.dropCopies(last_memory::Who::Main, bytes);
+}
+
+// An allocation was refused and the caches are gone already. A worker (image
+// decode, audio, rescue writer) can wait for the main thread, which frees images
+// and runs a full GC at the end of its frame; that GC alone takes 1-3 s on a big
+// heap (Felvidek closed here after a save when the image worker gave up after 1 s).
+static void *lastMemory(size_t n, size_t al, void *caller) {
+    using last_memory::Who;
+    const struct mallinfo mi = mallinfo();
+    const Who who = sceKernelGetThreadId() == g_mainThreadId ? Who::Main
+                  : vita_render_thread::isRenderThread() ? Who::Render : Who::Worker;
+    static const char *const kWho[] = {"main", "render", "worker"};
+    if (g_fatalThread == sceKernelGetThreadId()) {
+        // Saving what the player had, after the game ended: the very last memory.
+        if (void *p = al > 4096u ? nullptr : vita_mem::allocLast(n, 1u << 20)) return p;
+        hrpg_fatal("out of memory while saving");
+    }
+    g_failedNewSize = n;
+    g_failedNewCaller = caller;
+    if (who == Who::Worker) g_memWaiters.fetch_add(1);
+    LastMemory help{al};
+    last_memory::By by;
+    int ticks = 0;
+    void *p = last_memory::get(help, n, who, by, ticks);
+    if (who == Who::Worker) g_memWaiters.fetch_sub(1);
+    if (p) {
+        wantCleanup(by == last_memory::By::Reserve);
+        logV("[alloc-saved] n=%u %u KB on the %s thread by %s after %d ms (copies dropped %u KB) "
+             "used=%d free=%d caller=%p logInit=%p\n", ++g_memEmergencies, (unsigned)(n >> 10),
+             kWho[(int)who], last_memory::name(by), ticks * 10, (unsigned)(help.dropped >> 10),
+             mi.uordblks, mi.fordblks, caller, (void *)&logInit);
+        return p;
+    }
+    logV("[alloc-failure] C++ allocation exhausted arena=%d used=%d free=%d kernel_free=%u "
+         "request=%u caller=%p logInit=%p thread=%s\n",
+         mi.arena, mi.uordblks, mi.fordblks, (unsigned)vita_mem::kernelUserFreeBytes(),
+         (unsigned)n, caller, (void *)&logInit, kWho[(int)who]);
+    if (who == Who::Main) {
+        vita_canvas_backend::logBiggestCpuCopies("alloc-failure");
+#ifdef QUICKJS_ON_V8
+        char stack[400];
+        JS_V8_StackSummary(stack, sizeof stack);
+        logV("[alloc-failure] js=%s\n", stack[0] ? stack : "(native)");
+#endif
+    }
+    char what[160];
+    snprintf(what, sizeof what, "out of memory, it needed %u KB in one block", (unsigned)(n >> 10));
+    g_fatalCaller = caller;
+    hrpg_fatal(what);
+}
+
 static void logInit() {
     g_mainThreadId = sceKernelGetThreadId();
     std::set_terminate([] {
         hrpg_fatal("std::terminate (an unhandled C++ error)");
     });
-    std::set_new_handler([] {
-        const struct mallinfo mi = mallinfo();
-        const bool onMain = sceKernelGetThreadId() == g_mainThreadId;
-        // First failure: hand back the reserve so this allocation can
-        // succeed, and let the frame loop free memory at a safe point.
-        if (g_memReserve) {
-            free(g_memReserve);
-            g_memReserve = nullptr;
-            g_memEmergency = true;
-            ++g_memEmergencies;
-            logV("[alloc-failure] reserve released (n=%u) arena=%d used=%d free=%d "
-                 "request=%u caller=%p logInit=%p thread=%s\n",
-                 g_memEmergencies, mi.arena, mi.uordblks, mi.fordblks,
-                 (unsigned)g_failedNewSize, g_failedNewCaller, (void *)&logInit,
-                 onMain ? "main" : "worker");
-            return;
-        }
-        static unsigned retries = 0;
-        if (!onMain) {
-            // A worker (image decode, audio, rescue writer) can wait: the main
-            // thread frees images and runs a full GC at the end of its frame,
-            // and that GC alone takes 1-3 s on a big heap. Felvidek closed
-            // here after a save: the image worker gave up after 1 s while
-            // the main thread was still in that GC (with 80 MB free, just not
-            // 16 MB in one piece). Ask for cleanups and wait for up to two of
-            // them to finish (at most 15 s) before giving up.
-            g_memWaiters.fetch_add(1);
-            const unsigned gen0 = g_memCleanupGen.load();
-            for (int wait = 0; wait < 1500; ++wait) {
-                if (void *again = malloc(g_failedNewSize)) {
-                    free(again);
-                    g_memWaiters.fetch_sub(1);
-                    ++retries;
-                    logV("[alloc-failure] retry %u: %u bytes free after %d ms on a worker "
-                         "(cleanups=%u)\n", retries, (unsigned)g_failedNewSize, wait * 10,
-                         g_memCleanupGen.load() - gen0);
-                    return;
-                }
-                if (g_memCleanupGen.load() - gen0 >= 2) break;
-                if (!g_memEmergency && g_memCleanupGen.load() == gen0) g_memEmergency = true;
-                sceKernelDelayThread(10000);
-            }
-            g_memWaiters.fetch_sub(1);
-        } else {
-            // The main thread is the one that frees memory, so it cannot wait
-            // for a cleanup; background workers may briefly hold big decode
-            // buffers, so give them up to ~1 s.
-            for (int wait = 0; wait < 100; ++wait) {
-                void *again = malloc(g_failedNewSize);
-                if (again) {
-                    free(again);
-                    ++retries;
-                    logV("[alloc-failure] retry %u: %u bytes free after %d ms (used=%d free=%d)\n",
-                         retries, (unsigned)g_failedNewSize, wait * 10,
-                         mi.uordblks, mi.fordblks);
-                    return;
-                }
-                sceKernelDelayThread(10000);
-            }
-        }
-        logV("[alloc-failure] C++ allocation exhausted arena=%d used=%d free=%d "
-             "request=%u caller=%p logInit=%p thread=%s\n",
-             mi.arena, mi.uordblks, mi.fordblks, (unsigned)g_failedNewSize,
-             g_failedNewCaller, (void *)&logInit, onMain ? "main" : "worker");
-        if (onMain) {
-            vita_canvas_backend::logBiggestCpuCopies("alloc-failure");
-#ifdef QUICKJS_ON_V8
-            char stack[400];
-            JS_V8_StackSummary(stack, sizeof stack);
-            logV("[alloc-failure] js=%s\n", stack[0] ? stack : "(native)");
-#endif
-        }
-        char what[160];
-        snprintf(what, sizeof what,
-                 "out of memory, it needed %u KB in one block",
-                 (unsigned)(g_failedNewSize >> 10));
-        g_fatalCaller = g_failedNewCaller;
-        hrpg_fatal(what);
-    });
+    g_noLastMemory = fileFlagExists("ux0:/data/runtime_no_last_memory.flag");
+    vita_mem::smallBlocks = !fileFlagExists("ux0:/data/runtime_no_small_blocks.flag");
+    decode_memory::heapOnly = fileFlagExists("ux0:/data/runtime_picture_heap_only.flag");
+    vita_mem::alwaysRoom = fileFlagExists("ux0:/data/runtime_old_room_check.flag");
     g_memReserve = malloc(kMemReserveBytes);
     g_logPending.reserve(65536);
     g_logFlushBuf.reserve(65536);
@@ -880,10 +937,16 @@ static void captureMapShotOnce(uint32_t frameNo) {
         logV("[mapshot] open failed %s\n", path);
         return;
     }
-    canvas2d::syncToCpu(c);
-    fwrite(c->pixels.data(), 4, (size_t)c->width * c->height, f);
+    if (canvas2d::syncToCpu(c)) fwrite(c->pixels.data(), 4, (size_t)c->width * c->height, f);
     fclose(f);
     logV("[mapshot] wrote %s\n", path);
+}
+
+// window.__hrpgFlags.<name> = true, for the runtime's own scripts.
+static void evalJsFlag(const char *name) {
+    const std::string code = std::string("(window.__hrpgFlags||(window.__hrpgFlags={})).") + name + "=true;";
+    JS_FreeValue(g_ctx, JS_Eval(g_ctx, code.c_str(), code.size(), "<runtime-flag>", JS_EVAL_TYPE_GLOBAL));
+    logV("[boot] script switch %s\n", name);
 }
 
 static bool cpuCanvasFlagPresent() {
@@ -1295,6 +1358,7 @@ static void applyHardRpgSettings(const HardRpgDisplaySettings &st, bool fromMenu
 }
 
 static void returnToHardRpgLauncher() {
+    vitaDeepDirsRestore();
     g_logThreadOn.store(false);
     flushRuntimeLog(false);
     {
@@ -1335,6 +1399,10 @@ static std::vector<char> readEntireFile(const std::string &path) {
 
 // Respect MZ's System.json TTF choice rather than forcing the generic face.
 // Accept an immediate filename under fonts/ only, never a user-supplied path.
+// The in-game menu asks whether tap to walk works in this game; MV and MZ
+// walk to a tapped spot themselves.
+int vitaTapToWalkStatus() { return 1; }
+
 static std::string mzFontPath(const std::string &root, const std::string &systemJson,
                               const char *keyName) {
     const std::string needle = std::string("\"") + keyName + "\"";
@@ -1349,7 +1417,8 @@ static std::string mzFontPath(const std::string &root, const std::string &system
     const std::string name = systemJson.substr(pos + 1, end - pos - 1);
     if (name.empty() || name.size() > 128 || name.find('/') != std::string::npos ||
         name.find('\\') != std::string::npos || name.find("..") != std::string::npos ||
-        name.size() < 5 || name.substr(name.size() - 4) != ".ttf") return {};
+        name.size() < 5) return {};
+    // WOFF2 (Brotli) is not readable: loadFont refuses it, then the packaged font is used.
     return root + "/fonts/" + name;
 }
 
@@ -1400,6 +1469,7 @@ static bool installVitaStockWebAudioStreamPatch() {
         var v = (typeof instance._volume === 'number') ?
             instance._volume : 1;
         v *= master;
+        if (instance._pannerNode && instance._pannerNode.gain) v *= instance._pannerNode.gain.value;
         if (v < 0) v = 0;
         if (v > 1) v = 1;
         return v;
@@ -1491,6 +1561,16 @@ static bool installVitaStockWebAudioStreamPatch() {
         if (!audio) return;
 
         this._removeEndTimer();
+        // Plugins set the panner of a playing sound (position, distance
+        // model), background sounds included.
+        this._pannerNode = WebAudio._context ? WebAudio._context.createPanner() : null;
+        if (this._pannerNode) {
+            var self = this;
+            this._pannerNode.__onDistance = function() {
+                if (self._vitaNativeAudio === audio) audio.volume = nativeVolume(self);
+            };
+            if (this._updatePanner) this._updatePanner();
+        }
         audio.loop = !!loop;
         audio.volume = nativeVolume(this);
         audio.playbackRate = this._pitch || 1;
@@ -1504,7 +1584,6 @@ static bool installVitaStockWebAudioStreamPatch() {
             __vitaNativeStream: true
         };
         this._gainNode = null;
-        this._pannerNode = null;
         this._startTime = WebAudio._context ?
             WebAudio._context.currentTime - (offset || 0) /
                 (this._pitch || 1) : 0;
@@ -1702,8 +1781,34 @@ static void fatalLog(const char *text) {
     }
 }
 
+// The end of the fatal path: back to the launcher.
+[[noreturn]] static void leaveAfterFatal() {
+    fatalLog(g_hardrpgLaunch ? "[fatal] returning to the HardRPG launcher\n"
+                             : "[fatal] exiting\n");
+    if (g_logFd >= 0) sceIoSync("ux0:", 0);
+    vitaDeepDirsRestore();
+    if (g_hardrpgLaunch) {
+        char arg[] = "--hardrpg-return";
+        char *args[] = {arg, nullptr};
+        sceAppMgrLoadExec("app0:/eboot.bin", args, nullptr);
+    }
+    sceKernelExitProcess(1);
+    for (;;) sceKernelDelayThread(1000000);
+}
+
 extern "C" [[noreturn]] void hrpg_fatal(const char *what) {
     if (g_fatalOnce.exchange(1) != 0) {
+        if (g_fatalThread == sceKernelGetThreadId()) {
+            // The report or the rescue save failed as well: waiting here would
+            // freeze the game for good.
+            fatalLog("[fatal] again, while saving\n");
+            static bool left = false;
+            if (!left) {
+                left = true;
+                leaveAfterFatal();
+            }
+            sceKernelExitProcess(1);
+        }
         // Another thread is already reporting and ends the process.
         for (;;) sceKernelDelayThread(1000000);
     }
@@ -1714,7 +1819,7 @@ extern "C" [[noreturn]] void hrpg_fatal(const char *what) {
     }
     const bool onMain = sceKernelGetThreadId() == g_mainThreadId;
     const struct mallinfo mi = mallinfo();
-    const unsigned largest = largestFreeBlockMb();
+    const unsigned largest = (unsigned)(vita_mem::largestHeapBlock() >> 20);
     // First line: what happened (the launcher's resume offer shows only
     // that). The rest: where, memory, and the code address for the ELF.
     char first[256];
@@ -1736,20 +1841,12 @@ extern "C" [[noreturn]] void hrpg_fatal(const char *what) {
     for (char *c = line; *c && c[1]; ++c)
         if (*c == '\n') *c = ' ';
     fatalLog(line);
+    if (what && strstr(what, "abort()")) logFaultStack((uint32_t)(uintptr_t)__builtin_frame_address(0));
     writeCrashLog();
     if (!vita_rescue::onWriterThread())
         vita_rescue::flushSync("", "", "", false, first);
     vita_rescue::writeLastError(msg);
-    fatalLog(g_hardrpgLaunch ? "[fatal] returning to the HardRPG launcher\n"
-                             : "[fatal] exiting\n");
-    if (g_logFd >= 0) sceIoSync("ux0:", 0);
-    if (g_hardrpgLaunch) {
-        char arg[] = "--hardrpg-return";
-        char *args[] = {arg, nullptr};
-        sceAppMgrLoadExec("app0:/eboot.bin", args, nullptr);
-    }
-    sceKernelExitProcess(1);
-    for (;;) sceKernelDelayThread(1000000);
+    leaveAfterFatal();
 }
 
 // ---- CPU faults (bad pointers) ----
@@ -1762,6 +1859,41 @@ extern "C" [[noreturn]] void hrpg_fatal(const char *what) {
 // system (the helper releases its handler first), so a fault while a
 // report is being written ends in a dump instead of a hang.
 static const char *g_faultHelper = nullptr;
+extern "C" uint32_t vgl_temp_pool_over, vgl_temp_pool_reserve, vgl_temp_pool_peak;
+extern "C" void _init();
+extern "C" void _fini();
+// The faulting thread's name and the return addresses on its stack (newest
+// first; some may be left over from earlier calls), as link addresses for
+// addr2line on vita_runtime_vita.elf.
+static void logFaultStack(uint32_t sp) {
+    SceKernelThreadInfo ti{};
+    ti.size = sizeof ti;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) < 0) return;
+    const uint32_t low = (uint32_t)(uintptr_t)ti.stack, high = low + (uint32_t)ti.stackSize;
+    const uint32_t text = (uint32_t)(uintptr_t)&_init & ~1u, textEnd = (uint32_t)(uintptr_t)&_fini & ~1u;
+    char line[900];
+    int n = snprintf(line, sizeof line, "[fault] thread \"%s\" vertex_mem=%uKB/%u/%u calls:",
+                     ti.name, (unsigned)(vgl_temp_pool_peak >> 10), (unsigned)vgl_temp_pool_over,
+                     (unsigned)vgl_temp_pool_reserve);
+    sp = (sp + 3u) & ~3u;
+    if (sp >= low && sp < high) {
+        int found = 0;
+        for (uint32_t a = sp; a + 4 <= high && a < sp + 32768u && found < 60 && n < (int)sizeof line - 12; a += 4) {
+            const uint32_t v = *reinterpret_cast<const uint32_t *>((uintptr_t)a);
+            // Thumb return addresses only, and only right after a BL or BLX.
+            if (!(v & 1u) || v < text + 4 || v >= textEnd) continue;
+            const uint16_t *code = reinterpret_cast<const uint16_t *>((uintptr_t)(v & ~1u));
+            const bool bl = (code[-2] & 0xF800) == 0xF000 && (code[-1] & 0xC000) == 0xC000;
+            const bool blx = (code[-1] & 0xFF87) == 0x4780;
+            if (!bl && !blx) continue;
+            n += snprintf(line + n, sizeof line - n, " %08x", (unsigned)(v - text + 0x81000000u));
+            ++found;
+        }
+    }
+    snprintf(line + n, sizeof line - n, "\n");
+    fatalLog(line);
+}
+
 static void onNativeFault(const HrpgFaultInfo *f) {
     const SceUID me = sceKernelGetThreadId();
     if (g_fatalOnce.load()) {
@@ -1776,6 +1908,11 @@ static void onNativeFault(const HrpgFaultInfo *f) {
              f->type == 1 ? "prefetch" : "data", (unsigned)f->pc, (unsigned)f->lr,
              (unsigned)f->sp, (unsigned)f->far, (unsigned)f->fsr, (unsigned)f->api);
     fatalLog(line);
+    static std::atomic<SceUID> reading{-1};
+    if (reading.load() == me) return;  // the stack itself was bad: system dump
+    reading.store(me);
+    logFaultStack((uint32_t)f->sp);
+    reading.store(-1);
     char what[160];
     if (f->type == 1)
         snprintf(what, sizeof what, "a native crash (jump to bad code address 0x%08x)",
@@ -1786,6 +1923,59 @@ static void onNativeFault(const HrpgFaultInfo *f) {
     // A jump to a bad address has no useful pc; lr is the code that jumped.
     g_fatalCaller = reinterpret_cast<void *>(static_cast<uintptr_t>(f->type == 1 ? f->lr : f->pc));
     hrpg_fatal(what);
+}
+
+// ---- Hang detector ----
+// A frame that never ends leaves no trace: no log line, no dump, a frozen
+// picture. After 20 s without a new frame this thread logs what the game and
+// render threads are doing (waiting on which object, or still using CPU
+// time). With ux0:/data/mvmz_hang_dump.txt (device tests) it then crashes on
+// purpose after 40 s, so the system dump holds every thread's position.
+static std::atomic<uint32_t> g_frameBeat{0};
+static void logHangThread(const char *name, SceUID tid) {
+    SceKernelThreadInfo a{}, b{};
+    a.size = b.size = sizeof(a);
+    const int rc = sceKernelGetThreadInfo(tid, &a);
+    sceKernelDelayThread(1000000);
+    sceKernelGetThreadInfo(tid, &b);
+    char line[240];
+    snprintf(line, sizeof line,
+             "[hang] %s thread 0x%x: rc=0x%x status=0x%x wait=0x%x on 0x%x, "
+             "used %u ms of CPU in the last second\n",
+             name, (unsigned)tid, (unsigned)rc, (unsigned)b.status, (unsigned)b.waitType,
+             (unsigned)b.waitId, (unsigned)((b.runClocks - a.runClocks) / 1000));
+    fatalLog(line);
+}
+static int hangWatchThread(SceSize, void *) {
+    uint32_t beat = 0;
+    int quiet = 0;
+    for (;;) {
+        sceKernelDelayThread(1000000);
+        const uint32_t now = g_frameBeat.load(std::memory_order_relaxed);
+        if (now != beat || now == 0) { beat = now; quiet = 0; continue; }
+        if (g_fatalOnce.load()) continue;
+        ++quiet;
+        if (quiet == 20) {
+            char line[160];
+            snprintf(line, sizeof line, "[hang] no new frame for 20 s after frame %u (%s, map %d)\n",
+                     (unsigned)now, g_fatalScene[0] ? g_fatalScene : "unknown scene", (int)g_fatalMap);
+            fatalLog(line);
+            logHangThread("game", g_mainThreadId);
+            logHangThread("render", vita_render_thread::threadId());
+        } else if (quiet == 40 && vita_mem::ux0DataMayExist("ux0:/data/mvmz_hang_dump.txt")) {
+            fatalLog("[hang] crashing on purpose for a system dump\n");
+            // onNativeFault hands a fault of the reporting thread to the system.
+            g_fatalThread = sceKernelGetThreadId();
+            g_fatalOnce.store(1);
+            *reinterpret_cast<volatile int *>(static_cast<uintptr_t>(0x10)) = 1;
+        }
+    }
+    return 0;
+}
+static void startHangWatch() {
+    const SceUID th = sceKernelCreateThread("hang_watch", hangWatchThread, 100,
+                                            16 * 1024, 0, 0, nullptr);
+    if (th >= 0) sceKernelStartThread(th, 0, nullptr);
 }
 
 static void loadFaultHelper() {
@@ -1867,9 +2057,10 @@ static void installMaxTicksPatch() {
 }
 
 // MV keeps up to ImageCache.limit pixels of unused images (F&H: 10 million,
-// about 40 MB of textures) on top of what the scene holds. The Vita runs out
-// of texture and heap memory when battle images load on top of that, so cap
-// it; a smaller cache only means evicted images load again later.
+// about 40 MB of textures; MV 1.3 and 1.4: all of them) on top of what the
+// scene holds. The Vita runs out of texture and heap memory when battle images
+// load on top of that, so cap it; a smaller cache only means evicted images
+// load again later.
 // ux0:/data/runtime_image_cache_mpx.txt overrides the cap (million pixels).
 static void installImageCacheCap() {
     // 16-bit image textures halve VRAM cost, so 24M pixels (~48 MB) keeps a
@@ -1883,19 +2074,8 @@ static void installImageCacheCap() {
         const int v = atoi(buf);
         if (v >= 1 && v <= 100) mpx = v;
     }
-    char js[768];
-    snprintf(js, sizeof(js),
-        "(function(){if(typeof ImageCache==='undefined')return;"
-        "var cap=%d*1000*1000;"
-        "ImageCache.limit=cap;"
-        "var t=ImageCache.prototype._truncateCache;"
-        "ImageCache.prototype._truncateCache=function(){"
-        "ImageCache.limit=cap;"
-        "var items=this._items,before=items?Object.keys(items):[];"
-        "var r=t.apply(this,arguments);"
-        "if(items&&before.length){for(var i=0;i<before.length;i++){var k=before[i];if(!items[k]){/*evicted*/}}}"
-        "return r;};})();",
-        mpx);
+    char js[96];
+    snprintf(js, sizeof(js), "__hrpgCapImageCache(%d*1000*1000)", mpx);   // polyfills.js
     JSValue r = JS_Eval(g_ctx, js, strlen(js), "<image-cache-cap>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(r)) {
         JS_FreeValue(g_ctx, JS_GetException(g_ctx));
@@ -1941,7 +2121,7 @@ static bool installVitaSceneTransitionGcPatch() {
             this._previousClass = this._scene.constructor;
             this._scene = null;
             this.__vitaSceneGcWaiting = true;
-            window.__vitaSceneGcPending = true;
+            window.__vitaSceneGcPending = oldName + '>' + nextName;
             console.log('[scene-gc] armed old=' + oldName + ' next=' + nextName);
             return;
         }
@@ -2027,8 +2207,8 @@ static bool bootGame(const std::string &root) {
     const bool mzGame = !readEntireFile(root + "/js/rmmz_core.js").empty();
     logV("[boot] engine=%s root=%s\n", mzGame ? "MZ" : "MV", root.c_str());
     if (mzGame) {
-        // Prefer per-game TTF before first window refresh, retaining the
-        // packaged fallback for games with WOFF or missing font resources.
+        // The game's own font before the first window refresh; the packaged
+        // one when it is missing or damaged.
         const auto systemBytes = readEntireFile(root + "/data/System.json");
         const std::string systemJson(systemBytes.empty() ? "" : systemBytes.data(),
                                      systemBytes.empty() ? 0 : systemBytes.size() - 1);
@@ -2038,20 +2218,27 @@ static bool bootGame(const std::string &root) {
             if (!path.empty()) canvas2d::loadFont(spec.first, path);
             if (!canvas2d::isFontLoaded(spec.first)) {
                 canvas2d::loadFont(spec.first, "app0:/mz/mz_font_fallback.ttf");
-                logV("[font] MZ %s using VPK fallback (System.json TTF absent/unsupported)\n", spec.first);
+                logV("[font] MZ %s using VPK fallback (System.json font absent/unsupported)\n", spec.first);
             } else {
-                logV("[font] MZ %s using game TTF: %s\n", spec.first, path.c_str());
+                logV("[font] MZ %s using game font: %s\n", spec.first, path.c_str());
             }
         }
     } else {
         // RPG Maker MV projects declare their font in fonts/gamefont.css.
-        const std::string fontPath = pickGameFontPath(root);
-        if (!fontPath.empty()) {
+        const bool cssFont = canvas2d::loadCssFonts(root + "/fonts/");
+        const std::string fontPath = cssFont ? std::string() : pickGameFontPath(root);
+        if (cssFont) {
+            logV("[font] GameFont from gamefont.css\n");
+        } else if (!fontPath.empty()) {
             canvas2d::loadFont("GameFont", fontPath);
             logV("[font] GameFont resolved to %s\n", fontPath.c_str());
         } else {
-            logV("[font] no usable .ttf under %s/fonts -- text will be skipped\n",
-                 root.c_str());
+            logV("[font] no usable font under %s/fonts\n", root.c_str());
+        }
+        // Without any GameFont the canvas draws no text at all.
+        if (!canvas2d::isFontLoaded("GameFont")) {
+            canvas2d::loadFont("GameFont", "app0:/mz/mz_font_fallback.ttf");
+            logV("[font] MV GameFont using VPK fallback\n");
         }
     }
     registerFallbackFonts(root);
@@ -2060,7 +2247,9 @@ static bool bootGame(const std::string &root) {
     // V8 engine: its messages go to the runtime log; extra V8 flags (one
     // line, V8 syntax) can be tried from ux0:/data/v8runtime_flags.txt.
     JS_V8_SetLogger(vita_log);
-    if (!g_hardrpgLaunch && vita_mem::ux0DataMayExist("ux0:/data/v8runtime_flags.txt")) {
+    // From the launcher only with the developer log switched on, too.
+    if ((!g_hardrpgLaunch || vita_mem::ux0DataMayExist("ux0:/data/mvmz_debug_log.flag")) &&
+        vita_mem::ux0DataMayExist("ux0:/data/v8runtime_flags.txt")) {
         FILE *ff = fopen("ux0:/data/v8runtime_flags.txt", "rb");
         if (ff) {
             char flags[512] = {0};
@@ -2174,7 +2363,6 @@ static bool bootGame(const std::string &root) {
             {"app0:/rpg_update_helpers.js", true},
             {"app0:/mz/mz_file_store.js", true},
             {"app0:/mz/mz_adapter_late.js", true},
-            {"app0:/mz/mz_canvas_screen.js", true},
             {"app0:/mz/mz_canvas_tiles.js", true},
             {"app0:/mz/mz_webaudio_stream.js", true},
             {"app0:/mz/mz_pattern_release.js", true},
@@ -2226,6 +2414,7 @@ static bool bootGame(const std::string &root) {
                 pf.push_back("app0:/mv_image_adopt.js");
                 pf.push_back("app0:/mv_logic_fast.js");
                 pf.push_back("app0:/pixi_walk_fast.js");
+                pf.push_back("app0:/canvas_filters.js");
                 pf.push_back("app0:/cheats.js");
                 pf.push_back("app0:/mvmz_osk.js");
                 pf.push_back("app0:/crash_rescue_mvmz.js");
@@ -2242,9 +2431,7 @@ static bool bootGame(const std::string &root) {
     PluginManager.setup($plugins);
     window.__vitaInstallMzAudioStreams();
     window.__vitaMzFilesReady.then(function() {
-        SceneManager.initialize();
-        SceneManager.goto(Scene_Boot);
-        Graphics.startGameLoop();
+        main.onEffekseerLoad();
     });
     return "mz-boot-scheduled setup=" + (typeof $plugins !== "undefined") +
         " proto=" + JSON.stringify(window.__mzproto || {}) +
@@ -2274,13 +2461,21 @@ static bool bootGame(const std::string &root) {
         }
         JS_FreeValue(g_ctx, bv);
         if (!fileFlagPresent("ux0:/data/runtime_no_window_release.flag")) {
+            if (fileFlagPresent("ux0:/data/runtime_eager_window_parts.flag")) evalJsFlag("noLazyWinParts");
             if (!loadScript("app0:/mv_window_release.js")) return false;
         }
         if (!fileFlagPresent("ux0:/data/runtime_no_image_adopt.flag")) {
+            if (fileFlagPresent("ux0:/data/runtime_no_renew_adopt.flag")) evalJsFlag("noRenewAdopt");
             if (!loadScript("app0:/mv_image_adopt.js")) return false;
         }
         installImageCacheCap();
         if (!fileFlagPresent("ux0:/data/runtime_no_logic_fast.flag")) {
+            if (fileFlagPresent("ux0:/data/runtime_no_event_look.flag")) evalJsFlag("noEventLook");
+            if (fileFlagPresent("ux0:/data/runtime_no_map_clean.flag")) evalJsFlag("noMapClean");
+            if (fileFlagPresent("ux0:/data/runtime_no_layer_quads.flag")) evalJsFlag("noLayerQuads");
+            if (fileFlagPresent("ux0:/data/runtime_no_mz_tile_skip.flag")) evalJsFlag("noMzTileSkip");
+            if (fileFlagPresent("ux0:/data/runtime_no_zero_alloc_hot.flag")) evalJsFlag("noZeroAllocHot");
+            if (fileFlagPresent("ux0:/data/runtime_no_empty_pic_skip.flag")) evalJsFlag("noEmptyPicSkip");
             if (!loadScript("app0:/mv_logic_fast.js")) return false;
             if (fileFlagPresent("ux0:/data/runtime_full_map_refresh.flag")) {
                 static const char kFull[] = "window.__hrpgFullMapRefresh=true;";
@@ -2289,6 +2484,12 @@ static bool bootGame(const std::string &root) {
             if (fileFlagPresent("ux0:/data/runtime_check_map_refresh.flag")) {
                 static const char kCheck[] = "window.__hrpgCheckMapRefresh=true;";
                 JS_FreeValue(g_ctx, JS_Eval(g_ctx, kCheck, sizeof(kCheck) - 1, "<check-map-refresh>", JS_EVAL_TYPE_GLOBAL));
+            }
+            // VisuMZ EventsMoveCore/MessageCore fusions off (A/B comparisons).
+            if (fileFlagPresent("ux0:/data/runtime_no_visumz_em.flag")) {
+                static const char kNoEm[] = "window.__hrpgNoVisumzEm=true;";
+                JS_FreeValue(g_ctx, JS_Eval(g_ctx, kNoEm, sizeof(kNoEm) - 1, "<no-visumz-em>", JS_EVAL_TYPE_GLOBAL));
+                logV("[logic-fast] visumz-eventsmove fusions off (flag)\n");
             }
             if (fileFlagPresent("ux0:/data/runtime_visuals_every_tick.flag")) {
                 static const char kEveryTick[] = "window.__hrpgVisualsEveryTick=true;";
@@ -2304,8 +2505,29 @@ static bool bootGame(const std::string &root) {
                 logV("[draw-batch] off (flag)\n");
             }
             canvas2d::setBatchRuns(!fileFlagPresent("ux0:/data/runtime_no_batch_runs.flag"));
+            canvas2d::setTrimDraws(!fileFlagPresent("ux0:/data/runtime_no_draw_trim.flag"));
+            canvas2d::setClipSources(!fileFlagPresent("ux0:/data/runtime_no_source_clip.flag"));
+            canvas2d::setFastPixels(!fileFlagPresent("ux0:/data/runtime_slow_cpu_pixels.flag"));
+            canvas2d::setPlainPaths(!fileFlagPresent("ux0:/data/runtime_no_plain_paths.flag"));
+            canvas2d::setFastTone(!fileFlagPresent("ux0:/data/runtime_no_fast_tone.flag"));
+            canvas2d::setLazyGlyphs(!fileFlagPresent("ux0:/data/runtime_no_lazy_glyphs.flag"));
+            canvas2d::setOutlineEdge(!fileFlagPresent("ux0:/data/runtime_no_outline_edge.flag"));
+            canvas2d::setRepeatPixels(!fileFlagPresent("ux0:/data/runtime_no_multiply_rows.flag"));
+            canvas2d::setWebglMultiply(!fileFlagPresent("ux0:/data/runtime_canvas_multiply.flag"));
+            canvas2d::setRedrawnTextures(!fileFlagPresent("ux0:/data/runtime_no_light_targets.flag"));
+            canvas2d::setFewGlyphs(!fileFlagPresent("ux0:/data/runtime_whole_fonts.flag"));
+            canvas2d::setLazyBlankAll(!fileFlagPresent("ux0:/data/runtime_eager_blank_canvas.flag"));
+            if (fileFlagPresent("ux0:/data/runtime_no_weak_textures.flag"))
+                evalJsFlag("noWeakTextures");
+            if (fileFlagPresent("ux0:/data/runtime_shared_pattern_canvas.flag")) evalJsFlag("sharedPatternCanvas");
+            if (fileFlagPresent("ux0:/data/runtime_no_texture_clear.flag")) evalJsFlag("noTextureClear");
+            if (fileFlagPresent("ux0:/data/runtime_no_mz_win_ut.flag"))
+                evalJsFlag("noMzWinUt");
+            if (fileFlagPresent("ux0:/data/runtime_no_runtime_zero_alloc.flag"))
+                evalJsFlag("noRuntimeZeroAlloc");
             if (!loadScript("app0:/pixi_walk_fast.js")) return false;
         }
+        if (!loadScript("app0:/canvas_filters.js")) return false;
         loadOptionalScript("app0:/cheats.js");
         loadOptionalScript("app0:/mvmz_osk.js");
         loadOptionalScript("app0:/crash_rescue_mvmz.js");
@@ -2329,96 +2551,14 @@ static bool bootGame(const std::string &root) {
     // games with custom libraries, PixiJS v7, root-level scripts (e.g.
     // eraseThis.js / Achievements.js), or post-main.js scripts (e.g.
     // Mihil_DatabaseOverwriter.js / MOD_reader.js) load like a browser.
-    std::vector<std::string> mvScripts;
-    std::vector<std::string> mvPostMainScripts;
-    std::vector<std::string> mvInline; // bodies of inline <script> blocks
+    MvPageScripts page;
     {
         const std::vector<char> htmlBuf = readEntireFile(root + "/index.html");
-        const std::string html(htmlBuf.begin(), htmlBuf.end());
-        if (!html.empty()) {
-            // Strip HTML comments before scanning <script src="...">.
-            std::string clean;
-            clean.reserve(html.size());
-            for (size_t i = 0; i < html.size(); ) {
-                if (i + 3 < html.size() && html.compare(i, 4, "<!--") == 0) {
-                    size_t end = html.find("-->", i + 4);
-                    i = (end == std::string::npos) ? html.size() : (end + 3);
-                } else {
-                    clean.push_back(html[i++]);
-                }
-            }
-            bool seenMain = false;
-            size_t pos = 0;
-            while ((pos = clean.find("<script", pos)) != std::string::npos) {
-                size_t tagEnd = clean.find('>', pos);
-                if (tagEnd == std::string::npos) break;
-                std::string tag = clean.substr(pos, tagEnd - pos);
-                pos = tagEnd + 1;
-                size_t srcPos = tag.find("src=");
-                if (srcPos == std::string::npos) {
-                    // An inline <script> block (e.g. Your Turn To Die sets
-                    // $dataFolder there): run it in page order, like a browser.
-                    size_t bodyEnd = clean.find("</script", pos);
-                    if (bodyEnd == std::string::npos) break;
-                    std::string body = clean.substr(pos, bodyEnd - pos);
-                    pos = bodyEnd;
-                    const size_t typePos = tag.find("type=");
-                    if (typePos != std::string::npos &&
-                        tag.find("javascript", typePos) == std::string::npos)
-                        continue;
-                    if (body.find_first_not_of(" \t\r\n") == std::string::npos) continue;
-                    std::string tok = std::string(1, '\x01') + std::to_string(mvInline.size());
-                    if (seenMain) mvPostMainScripts.push_back(std::move(tok));
-                    else mvScripts.push_back(std::move(tok));
-                    mvInline.push_back(std::move(body));
-                    continue;
-                }
-                size_t q = srcPos + 4;
-                while (q < tag.size() && (tag[q] == ' ' || tag[q] == '\t')) ++q;
-                if (q >= tag.size() || (tag[q] != '"' && tag[q] != '\'')) continue;
-                char quote = tag[q++];
-                size_t qEnd = tag.find(quote, q);
-                if (qEnd == std::string::npos) continue;
-                std::string src = tag.substr(q, qEnd - q);
-                // Ignore external remote URLs.
-                if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0 ||
-                    src.rfind("//", 0) == 0)
-                    continue;
-                while (src.rfind("./", 0) == 0) src.erase(0, 2);
-                while (!src.empty() && src[0] == '/') src.erase(0, 1);
-                if (src.empty()) continue;
-                if (src == "js/main.js") {
-                    seenMain = true;
-                    continue;
-                }
-                if (src == "js/plugins.js") continue;
-                if (seenMain) mvPostMainScripts.push_back(src);
-                else mvScripts.push_back(src);
-            }
-        }
+        page = mvPageScripts(std::string(htmlBuf.begin(), htmlBuf.end()));
     }
-    size_t mvSrcCount = 0;
-    for (const std::string &s : mvScripts)
-        if (s.empty() || s[0] != '\x01') ++mvSrcCount;
-    if (mvSrcCount == 0) {
-        mvScripts.erase(std::remove_if(mvScripts.begin(), mvScripts.end(),
-                                       [](const std::string &s) { return !s.empty() && s[0] != '\x01'; }),
-                        mvScripts.end());
-        mvScripts.insert(mvScripts.end(), {
-            "js/libs/pixi.js",
-            "js/libs/pixi-tilemap.js",
-            "js/libs/pixi-picture.js",
-            "js/libs/fpsmeter.js",
-            "js/libs/lz-string.js",
-            "js/libs/iphone-inline-video.browser.js",
-            "js/rpg_core.js",
-            "js/rpg_managers.js",
-            "js/rpg_objects.js",
-            "js/rpg_scenes.js",
-            "js/rpg_sprites.js",
-            "js/rpg_windows.js",
-        });
-    }
+    std::vector<std::string> &mvScripts = page.before;
+    std::vector<std::string> &mvPostMainScripts = page.after;
+    std::vector<std::string> &mvInline = page.inlineBodies; // bodies of inline <script> blocks
     // Load js/plugins.js first so background SD prefetch of js/plugins/*.js runs
     // in parallel while pixi + rpg_*.js evaluate on the main thread.
     mvScripts.insert(mvScripts.begin(), "js/plugins.js");
@@ -2521,6 +2661,7 @@ static bool bootGame(const std::string &root) {
                 pf.push_back("app0:/mv_natives.js");
                 pf.push_back("app0:/mv_logic_fast.js");
                 pf.push_back("app0:/pixi_walk_fast.js");
+                pf.push_back("app0:/canvas_filters.js");
                 pf.push_back("app0:/cheats.js");
                 pf.push_back("app0:/mvmz_osk.js");
                 pf.push_back("app0:/crash_rescue_mvmz.js");
@@ -2538,10 +2679,12 @@ static bool bootGame(const std::string &root) {
     }
     // Free replaced MV window parts at once (V8 would keep them to the next GC).
     if (!fileFlagPresent("ux0:/data/runtime_no_window_release.flag")) {
+        if (fileFlagPresent("ux0:/data/runtime_eager_window_parts.flag")) evalJsFlag("noLazyWinParts");
         if (!loadScript("app0:/mv_window_release.js")) return false;
     }
     // Big loaded bitmaps use their image's canvas instead of an 11 MB copy.
     if (!fileFlagPresent("ux0:/data/runtime_no_image_adopt.flag")) {
+        if (fileFlagPresent("ux0:/data/runtime_no_renew_adopt.flag")) evalJsFlag("noRenewAdopt");
         if (!loadScript("app0:/mv_image_adopt.js")) return false;
     }
 
@@ -2585,6 +2728,12 @@ static bool bootGame(const std::string &root) {
     // Same-result MV logic speedups (mv_logic_fast.js); the flag keeps stock
     // MV logic for comparisons.
     if (!fileFlagPresent("ux0:/data/runtime_no_logic_fast.flag")) {
+        if (fileFlagPresent("ux0:/data/runtime_no_event_look.flag")) evalJsFlag("noEventLook");
+        if (fileFlagPresent("ux0:/data/runtime_no_map_clean.flag")) evalJsFlag("noMapClean");
+        if (fileFlagPresent("ux0:/data/runtime_no_layer_quads.flag")) evalJsFlag("noLayerQuads");
+        if (fileFlagPresent("ux0:/data/runtime_no_zero_alloc_hot.flag")) evalJsFlag("noZeroAllocHot");
+        if (fileFlagPresent("ux0:/data/runtime_no_empty_pic_skip.flag")) evalJsFlag("noEmptyPicSkip");
+        if (fileFlagPresent("ux0:/data/runtime_no_runtime_zero_alloc.flag")) evalJsFlag("noRuntimeZeroAlloc");
         if (!loadScript("app0:/mv_logic_fast.js")) return false;
         // Map visuals update every logic tick again (section H off), for comparisons.
         // Stock full map refresh (section K off), or K checked against stock.
@@ -2595,6 +2744,11 @@ static bool bootGame(const std::string &root) {
         if (fileFlagPresent("ux0:/data/runtime_check_map_refresh.flag")) {
             static const char kCheck[] = "window.__hrpgCheckMapRefresh=true;";
             JS_FreeValue(g_ctx, JS_Eval(g_ctx, kCheck, sizeof(kCheck) - 1, "<check-map-refresh>", JS_EVAL_TYPE_GLOBAL));
+        }
+        if (fileFlagPresent("ux0:/data/runtime_no_visumz_em.flag")) {
+            static const char kNoEm[] = "window.__hrpgNoVisumzEm=true;";
+            JS_FreeValue(g_ctx, JS_Eval(g_ctx, kNoEm, sizeof(kNoEm) - 1, "<no-visumz-em>", JS_EVAL_TYPE_GLOBAL));
+            logV("[logic-fast] visumz-eventsmove fusions off (flag)\n");
         }
         if (fileFlagPresent("ux0:/data/runtime_visuals_every_tick.flag")) {
             static const char kEveryTick[] = "window.__hrpgVisualsEveryTick=true;";
@@ -2610,8 +2764,24 @@ static bool bootGame(const std::string &root) {
             logV("[draw-batch] off (flag)\n");
         }
         canvas2d::setBatchRuns(!fileFlagPresent("ux0:/data/runtime_no_batch_runs.flag"));
+        canvas2d::setTrimDraws(!fileFlagPresent("ux0:/data/runtime_no_draw_trim.flag"));
+        canvas2d::setClipSources(!fileFlagPresent("ux0:/data/runtime_no_source_clip.flag"));
+        canvas2d::setFastPixels(!fileFlagPresent("ux0:/data/runtime_slow_cpu_pixels.flag"));
+        canvas2d::setPlainPaths(!fileFlagPresent("ux0:/data/runtime_no_plain_paths.flag"));
+        canvas2d::setFastTone(!fileFlagPresent("ux0:/data/runtime_no_fast_tone.flag"));
+        canvas2d::setLazyGlyphs(!fileFlagPresent("ux0:/data/runtime_no_lazy_glyphs.flag"));
+        canvas2d::setOutlineEdge(!fileFlagPresent("ux0:/data/runtime_no_outline_edge.flag"));
+        canvas2d::setRepeatPixels(!fileFlagPresent("ux0:/data/runtime_no_multiply_rows.flag"));
+        canvas2d::setWebglMultiply(!fileFlagPresent("ux0:/data/runtime_canvas_multiply.flag"));
+        canvas2d::setRedrawnTextures(!fileFlagPresent("ux0:/data/runtime_no_light_targets.flag"));
+            canvas2d::setFewGlyphs(!fileFlagPresent("ux0:/data/runtime_whole_fonts.flag"));
+            canvas2d::setLazyBlankAll(!fileFlagPresent("ux0:/data/runtime_eager_blank_canvas.flag"));
+        if (fileFlagPresent("ux0:/data/runtime_no_weak_textures.flag")) evalJsFlag("noWeakTextures");
+        if (fileFlagPresent("ux0:/data/runtime_shared_pattern_canvas.flag")) evalJsFlag("sharedPatternCanvas");
+        if (fileFlagPresent("ux0:/data/runtime_no_texture_clear.flag")) evalJsFlag("noTextureClear");
         if (!loadScript("app0:/pixi_walk_fast.js")) return false;
     }
+    if (!loadScript("app0:/canvas_filters.js")) return false;
     loadOptionalScript("app0:/cheats.js");
     loadOptionalScript("app0:/mvmz_osk.js");
     loadOptionalScript("app0:/crash_rescue_mvmz.js");
@@ -2827,6 +2997,12 @@ static void autoHarnessHeartbeat(uint32_t frameNo,
 // ux0:/data/mvmz_fatal_test.txt, which holds "<kind> <frames>". <frames>
 // after the first Scene_Map frame the runtime fails on purpose:
 //   worker-oom   a worker thread asks for 512 MB (waits for the cleanups)
+//   main-oom     the main thread asks for 300 MB (nobody can help: rescue page)
+//   main-short   the main thread asks for 12 MB (7 MB) with about 17 MB (less) of kernel memory
+//                and 4 MB of game heap left ([alloc-saved], the game goes on)
+//   heap-full    from then on the game heap has no free block of 512 KB, with
+//                24 MB of kernel memory at most: a big game after an hour
+//                (counted from the title screen on; given back after two minutes)
 //   worker-abort a worker thread calls abort()
 //   main-abort   the main thread calls abort()
 //   worker-segv  a worker thread writes to address 0x10
@@ -2859,11 +3035,43 @@ static void *fatalTestWorker(void *arg) {
     }
     abort();
 }
+// Takes every block of 512 KB and more that the game heap has free. (Script memory
+// pages are smaller: they still fit, as in a game that ran for an hour.)
+static std::vector<SceUID> g_fatalTestKernel;
+static uint64_t g_fatalTestFilledAt = 0;
+static void fatalTestFillHeap(bool release = false) {
+    struct Held { Held *next; };
+    static Held *held = nullptr;
+    static unsigned blocks = 0, calls = 0;
+    if (release) {
+        while (held) { void *p = held; held = held->next; free(p); }
+        for (SceUID id : g_fatalTestKernel) sceKernelFreeMemBlock(id);
+        logV("[fatal-test] heap released: blocks=%u kernel=%u\n", blocks, (unsigned)g_fatalTestKernel.size());
+        return;
+    }
+    for (size_t size : {size_t(4u << 20), size_t(512u << 10)})
+        while (void *p = malloc(size)) {
+            held = new (p) Held{held};
+            ++blocks;
+        }
+    if (calls++ % 60 == 0)
+        logV("[fatal-test] heap full: blocks=%u largest=%uKB kernel_free=%uKB\n", blocks,
+             (unsigned)(vita_mem::largestHeapBlock() >> 10), (unsigned)(vita_mem::kernelUserFreeBytes() >> 10));
+}
 static void pumpFatalTest(const std::string &scene) {
     static int state = -1;   // -1 unread, 0 off, 1 armed
     static char kind[32];
     static int frames = 0, mapFrames = 0;
     if (state == 0) return;
+    if (state == 2) {
+        // Counted in time: with the memory full a frame can take two seconds.
+        if (sceKernelGetProcessTimeWide() - g_fatalTestFilledAt > 120u * 1000000u) {
+            // pictures whose file was kept can be drawn now
+            fatalTestFillHeap(true);
+            state = 0;
+        } else if (++frames % 10 == 0) fatalTestFillHeap();
+        return;
+    }
     if (state < 0) {
         state = 0;
         if (!vita_mem::ux0DataMayExist("ux0:/data/mvmz_fatal_test.txt")) return;
@@ -2874,11 +3082,52 @@ static void pumpFatalTest(const std::string &scene) {
         if (state) logV("[fatal-test] armed kind=%s frames=%d\n", kind, frames);
         return;
     }
-    if (mapFrames == 0 && scene != "Scene_Map") return;
+    if (mapFrames == 0 && scene != "Scene_Map" &&
+        !(scene == "Scene_Title" && !strcmp(kind, "heap-full"))) return;
     if (++mapFrames < frames) return;
     state = 0;
     logV("[fatal-test] firing %s\n", kind);
+    if (!strcmp(kind, "heap-full")) {
+        for (size_t spare; (spare = vita_mem::kernelUserFreeBytes()) > (25u << 20);) {
+            const SceUID id = sceKernelAllocMemBlock("fatal_test", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                std::min<size_t>((spare - (24u << 20)) & ~size_t(0xfffff), 16u << 20), nullptr);
+            if (id < 0) break;
+            g_fatalTestKernel.push_back(id);
+        }
+        g_fatalTestFilledAt = sceKernelGetProcessTimeWide();
+        frames = 0;
+        state = 2;
+        fatalTestFillHeap();
+        return;
+    }
     if (!strcmp(kind, "main-abort")) abort();
+    if (!strcmp(kind, "main-oom") || !strcmp(kind, "main-short")) {
+        static volatile size_t want = 300u << 20;
+        static SceUID held[64];
+        static void *heap[128];
+        int nHeld = 0, nHeap = 0;
+        if (!strcmp(kind, "main-short")) {
+            want = 12u << 20;
+            for (size_t spare; nHeld < 64 && (spare = vita_mem::kernelUserFreeBytes()) > (18u << 20);) {
+                const size_t sz = std::min<size_t>((spare - (17u << 20)) & ~size_t(0xfffff), 16u << 20);
+                if ((held[nHeld] = sceKernelAllocMemBlock("fatal_test", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, sz, nullptr)) < 0) break;
+                ++nHeld;
+            }
+            while (nHeap < 128 && (heap[nHeap] = malloc(2u << 20))) ++nHeap;
+            if (nHeap > 1) free(heap[--nHeap]);
+            if (nHeap > 1) free(heap[--nHeap]);
+            // Less system memory than that to begin with: what the reserve can serve.
+            if (vita_mem::kernelUserFreeBytes() < (17u << 20)) want = 7u << 20;
+        }
+        volatile uint8_t *big = static_cast<volatile uint8_t *>(::operator new(want));
+        big[0] = big[want - 1] = 1;
+        logV("[fatal-test] got %u MB with %u MB of kernel memory left\n", (unsigned)(want >> 20),
+             (unsigned)(vita_mem::kernelUserFreeBytes() >> 20));
+        ::operator delete(const_cast<uint8_t *>(big));
+        while (nHeap) free(heap[--nHeap]);
+        while (nHeld) sceKernelFreeMemBlock(held[--nHeld]);
+        return;
+    }
     if (!strcmp(kind, "main-segv")) fatalTestFault(1);
     if (!strcmp(kind, "worker-segv") || !strcmp(kind, "worker-jump")) {
         pthread_t th{};
@@ -3468,13 +3717,16 @@ static void pollTestInput() {
 #include <malloc.h>
 static void logNativeHeap(const char *tag) {
     struct mallinfo mi = timedMallinfo("heap-log");
-    logV("[mem] %s: arena=%dMB used=%dMB free=%dMB large_mmu=%uMB(blk=%u peak=%uMB) kfree=%uMB\n", tag,
+    unsigned spillAllocs = 0, spillMaps = 0, spillLast = 0;
+    vglSpillCounts(&spillAllocs, &spillMaps, &spillLast);
+    logV("[mem] %s: arena=%dMB used=%dMB free=%dMB large_mmu=%uMB(blk=%u peak=%uMB) kfree=%uMB spill=%uMB(allocs=%u maps=%u last=%uKB)\n", tag,
          mi.arena / (1024 * 1024), mi.uordblks / (1024 * 1024),
          mi.fordblks / (1024 * 1024),
          (unsigned)(vita_mem::largeBytesLive() >> 20),
          vita_mem::largeBlocksLive(),
          (unsigned)(vita_mem::largeBytesPeak() >> 20),
-         (unsigned)(vita_mem::kernelUserFreeBytes() >> 20));
+         (unsigned)(vita_mem::kernelUserFreeBytes() >> 20),
+         (unsigned)(vglSpillBytes() >> 20), spillAllocs, spillMaps, spillLast >> 10);
 #ifdef QUICKJS_ON_V8
     // The V8 heap lives in a fixed region inside "used"; show how much of it
     // V8 really occupies (heap pages, its own mallocs, external buffers).
@@ -3484,13 +3736,15 @@ static void logNativeHeap(const char *tag) {
         JS_ComputeMemoryUsage(g_rt, &u);
         const uint64_t us = sceKernelGetProcessTimeWide() - t0;
         if (us >= 20000) logV("[jsmem-slow] ms=%.1f\n", us / 1000.0);
-        // Peak since start: what the fixed region (v8_vita_data_bytes) must hold.
         static int64_t peak = 0;
         if ((int64_t)u.malloc_size > peak) peak = (int64_t)u.malloc_size;
-        logV("[mem] %s: v8 heap committed=%lldMB used=%lldMB limit=%lldMB peak=%lldMB region=%uMB\n", tag,
+        logV("[mem] %s: v8 heap committed=%lldMB used=%lldMB limit=%lldMB peak=%lldMB v8_mmu=%uMB(chk=%u cap=%uMB in_game_heap=%uMB)\n", tag,
              (long long)(u.malloc_size >> 20), (long long)(u.memory_used_size >> 20),
              (long long)(u.malloc_limit >> 20), (long long)(peak >> 20),
-             (unsigned)(v8_vita_data_bytes >> 20));
+             (unsigned)(v8_vita_data_live_bytes() >> 20),
+             v8_vita_data_chunk_count(),
+             (unsigned)(v8_vita_data_bytes >> 20),
+             v8_vita_data_heap_bytes ? (unsigned)(v8_vita_data_heap_bytes() >> 20) : 0);
     }
 #endif
 }
@@ -3547,11 +3801,15 @@ static void logRuntimeTelemetry(uint32_t frameNo, const char *tag) {
 // historical Vita3K-oriented value.
 extern "C" {
 #ifdef QUICKJS_ON_V8
-// Rebalanced with vita_mem kernel MMU large-block routing:
-// - 200 MB newlib heap holds 136 MB V8 slab (112 MB old-gen) + 64 MB small C++ objects (<256 KB).
-// - 104 MB kernel_user RAM (kVglRamReserve) serves V8's 16 MB code VM + thread stacks +
-//   ~75 MB usable zero-fragmentation kernel MMU RAM for >=256 KB Canvas/Audio/JSON/PNG buffers.
-unsigned int _newlib_heap_size_user = 200u * 1024 * 1024;
+// Unified dynamic memory layout with kernel-backed V8 data chunks:
+// - 88 MB newlib heap holds small C++ objects (<256 KB), V8 compiler zones,
+//   and the 8 MB emergency reserve (+24 MB more headroom than the old 64 MB
+//   left after the fixed 136 MB V8 slab, preventing fragmentation on OMORI/Termina).
+// - 216 MB kernel_user RAM (kVglRamReserve) is shared dynamically with zero
+//   fragmentation between V8's 16 MB code VM, thread stacks, on-demand 4 MB V8
+//   heap chunks (up to v8_vita_data_bytes soft cap, returned to OS on free),
+//   and >=256 KB Canvas/Audio/JSON/PNG/Font buffers.
+unsigned int _newlib_heap_size_user = 88u * 1024 * 1024;
 // V8 assumes about 1 MB of stack (--stack-size); give the main thread room.
 int sceUserMainThreadStackSize = 4 * 1024 * 1024;
 size_t v8_vita_data_bytes = 136u << 20;
@@ -3652,7 +3910,8 @@ static std::string pickGameFontPath(const std::string &gameRoot) {
         while ((e = readdir(d)) != nullptr) {
             std::string name = e->d_name;
             if (name.size() < 5) continue;
-            if (name.compare(name.size() - 4, 4, ".ttf") != 0) continue;
+            const std::string ext = name.substr(name.rfind('.') == std::string::npos ? 0 : name.rfind('.'));
+            if (ext != ".ttf" && ext != ".otf" && ext != ".woff") continue;
             std::string full = dir + name;
             if (!fontFileReadable(full)) continue;
             if (name.find("Regular") != std::string::npos ||
@@ -3727,7 +3986,13 @@ struct PresentJob {
     bool drawMenuOverlay = false;
     bool fastForward = false;
     bool gpuFinishProbe = false;
+    bool publishBenchStats = false;
 };
+
+static std::atomic<uint64_t> g_rthDrawUs{0};
+static std::atomic<uint64_t> g_rthSwapUs{0};
+static std::atomic<uint64_t> g_rthAfterUs{0};
+static std::atomic<uint32_t> g_rthFrames{0};
 
 static PresentJob g_presentJobs[2];
 
@@ -3865,9 +4130,15 @@ static void execPresentFrame(void *raw) {
     if (!g_forceCpuCanvas) {
         vita_canvas_backend::evictIdleImagesAtFrameBoundary();
         vita_canvas_backend::moveTexturesToVram();
+        if (pj->publishBenchStats)
+            vita_canvas_backend::publishBenchGpuStatsOnRenderThread();
     }
     if (pj->gpuFinishProbe) glFinish();
     const uint64_t tEnd = sceKernelGetProcessTimeWide();
+    g_rthDrawUs.fetch_add(tSwap0 - tPres0, std::memory_order_relaxed);
+    g_rthSwapUs.fetch_add(tSwap1 - tSwap0, std::memory_order_relaxed);
+    g_rthAfterUs.fetch_add(tEnd - tSwap1, std::memory_order_relaxed);
+    g_rthFrames.fetch_add(1u, std::memory_order_relaxed);
     if (tEnd - tPres0 >= 40000) {
         static unsigned s_slowPresents = 0;
         if (++s_slowPresents <= 40 || (s_slowPresents % 50) == 0)
@@ -3878,6 +4149,7 @@ static void execPresentFrame(void *raw) {
 }
 
 static void presentGameCanvases(bool nativeMovieBlocking) {
+    canvas2d::finishRepaints();
     std::vector<PresentCanvasSnap> snaps;
     snaps.reserve(g_win.doc.allCanvases.size());
     for (dom::Canvas *c : g_win.doc.allCanvases) {
@@ -3907,6 +4179,9 @@ static void drainButtonsAfterModal() {
 int main(int argc, char **argv) {
     fhBootMark("main-enter");
     vita_mem::preloadUx0DataIndex();
+    if (vita_mem::ux0DataMayExist("ux0:/data/runtime_old_malloc_lock.flag"))
+        vita_malloc_lock::useOldLock();
+    vita_hurry::g_off = vita_mem::ux0DataMayExist("ux0:/data/runtime_plain_loader_locks.flag");
     signal(SIGSEGV, fhFaultHandler);
     signal(SIGILL, fhFaultHandler);
     signal(SIGBUS, fhFaultHandler);
@@ -3914,6 +4189,10 @@ int main(int argc, char **argv) {
     logInit();
     logV("[vita] starting VitaRuntime (%s)\n", kHardRpgMvmzMarker);
     loadFaultHelper();
+    startHangWatch();
+    vita_stall_log::start(g_mainThreadId);
+    if (!vita_mem::ux0DataMayExist("ux0:/data/runtime_plain_malloc_lock.flag"))
+        vita_malloc_lock::raiseFor(g_mainThreadId);
     fhBootMark("main-loginit-done");
 
     // Run at the clocks HardRPG's RPG Maker engine uses (src/main.cpp). The
@@ -3948,7 +4227,7 @@ int main(int argc, char **argv) {
     // becomes its RAM pool. With no pool, textures that do not fit in VRAM
     // spill into the game heap and fragment it (V8 build: 48 MB, heap 256 MB).
 #ifdef QUICKJS_ON_V8
-    static constexpr int kVglRamReserve = 104 * 1024 * 1024;
+    static constexpr int kVglRamReserve = 216 * 1024 * 1024;
 #else
     static constexpr int kVglRamReserve = 64 * 1024 * 1024;
 #endif
@@ -4022,8 +4301,14 @@ int main(int argc, char **argv) {
         const uintptr_t nlLo = reinterpret_cast<uintptr_t>(__malloc_sbrk_base);
         const uintptr_t nlHi = nlLo + static_cast<uintptr_t>(_newlib_heap_size_user);
         vita_mem::enableLargeAlloc(nlLo, nlHi);
+        // Empty texture blocks first: nothing has to be rebuilt.
+        vita_mem::registerReclaimHook([](size_t) -> size_t { return vglSpillTrim(); });
         vita_mem::registerReclaimHook(&vita_canvas_backend::trimTransientCaches);
         vita_mem::registerReclaimHook(&vita_audio::trimIdlePcm);
+        vita_mem::registerReclaimHook(&canvas2d::trimFallbackFonts);
+#ifdef QUICKJS_ON_V8
+        vita_mem::registerReclaimHook(&v8_vita_trim_idle_chunks);
+#endif
         logV("[vita-mem] large-alloc on: newlib=[0x%08x..0x%08x) thresh=%uKB kernel_headroom=%uMB\n",
              (unsigned)nlLo, (unsigned)nlHi,
              (unsigned)(vita_mem::kLargeThreshold >> 10),
@@ -4108,8 +4393,19 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Folders a crashed run left moved go back, then this game's folders too
+    // deep to open move to a short path for the run (issue 65: OMORI's js-yaml).
+    vitaDeepDirsRecover();
+    {
+        std::string gameFolder = root;
+        if (gameFolder.size() > 4 && !strcasecmp(gameFolder.c_str() + gameFolder.size() - 4, "/www"))
+            gameFolder.resize(gameFolder.size() - 4);
+        vitaDeepDirsPrepare(gameFolder.c_str());
+    }
+
     if (!initGLPipeline()) {
         logV("[gl] presentation GXP pipeline failed\n");
+        vitaDeepDirsRestore();
         return 2;
     }
     host::hostimpl::setGameRoot(root);
@@ -4124,6 +4420,7 @@ int main(int argc, char **argv) {
         "app0:/mv_natives.js",
         "app0:/mv_logic_fast.js",
         "app0:/pixi_walk_fast.js",
+        "app0:/canvas_filters.js",
     });
 #ifdef QUICKJS_ON_V8
     {
@@ -4264,6 +4561,10 @@ int main(int argc, char **argv) {
             }
         }
         frameNo++;
+        g_frameBeat.store(frameNo, std::memory_order_relaxed);
+        vita_stall_log::frameBegin();
+        g_cardWaitUs = 0;
+        vita_malloc_lock::takeWaitUs();
         if ((frameNo % 60u) == 0u)
             sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
         const canvas2d::Stats frameOpsBefore = canvas2d::stats();
@@ -4272,6 +4573,11 @@ int main(int argc, char **argv) {
         JS_HrpgFinalizerStats(&finalUsBefore, &finalNBefore);
         uint64_t gcMinorBefore = 0, gcMajorBefore = 0; uint32_t gcMinorNB = 0, gcMajorNB = 0;
         JS_HrpgGcStats(&gcMinorBefore, &gcMinorNB, &gcMajorBefore, &gcMajorNB);
+#ifdef QUICKJS_ON_V8
+        uint32_t compiledBefore = 0;
+        uint64_t compileUsBefore = 0, optimizeUsBefore = 0;
+        JS_V8_CompileStats(&compiledBefore, &compileUsBefore, &optimizeUsBefore);
+#endif
 #endif
         if (frameNo == 1 || frameNo == 10 || frameNo == 60 || frameNo == 300)
             fhBootMark(frameNo == 1 ? "loop-f1" : frameNo == 10 ? "loop-f10"
@@ -4370,6 +4676,19 @@ int main(int argc, char **argv) {
                 tJsEnd = sceKernelGetProcessTimeWide();
                 perfJsUs += tJsEnd - jsStart;
                 releaseAutoHarnessKey();  // one engine frame is enough for trigger
+                if (g_ctx) {
+                    // The game quit itself (nw.App.quit, window.close): leave as
+                    // from the HardRPG menu, without a quick-exit save.
+                    JSValue global = JS_GetGlobalObject(g_ctx);
+                    JSValue quit = JS_GetPropertyStr(g_ctx, global, "__hrpgQuit");
+                    if (JS_ToBool(g_ctx, quit) == 1) {
+                        logV("[vita] the game quit; frame=%u\n", frameNo);
+                        g_returnToLauncher = g_hardrpgLaunch;
+                        running = false;
+                    }
+                    JS_FreeValue(g_ctx, quit);
+                    JS_FreeValue(g_ctx, global);
+                }
                 if (g_runtimePlaytest && g_ctx) {
                     JSValue global = JS_GetGlobalObject(g_ctx);
                     JSValue done = JS_GetPropertyStr(g_ctx, global, "__vitaPlaytestDone");
@@ -4383,6 +4702,22 @@ int main(int argc, char **argv) {
                         logV("[playtest-native] FAIL total deadline; clean exit\n");
                         running = false;
                     }
+                }
+                // Set by the error hook of
+                // crash_rescue_mvmz.js: the game stopped for good and
+                // its report is written, so nothing will draw again.
+                if (g_hardrpgLaunch && !g_returnToLauncher && g_ctx && (frameNo % 15u) == 0u) {
+                    JSValue global = JS_GetGlobalObject(g_ctx);
+                    JSValue ended = JS_GetPropertyStr(g_ctx, global, "__hrpgGameEnded");
+                    if (JS_ToBool(g_ctx, ended) == 1) {
+                        const char *why = JS_ToCString(g_ctx, ended);
+                        logV("[vita] game ended (%s); returning to the launcher\n", why ? why : "?");
+                        if (why) JS_FreeCString(g_ctx, why);
+                        g_returnToLauncher = true;
+                        running = false;
+                    }
+                    JS_FreeValue(g_ctx, ended);
+                    JS_FreeValue(g_ctx, global);
                 }
                 if (g_runtimeBench && g_ctx && (frameNo % 15u) == 0u) {
                     JSValue global = JS_GetGlobalObject(g_ctx);
@@ -4453,11 +4788,29 @@ int main(int argc, char **argv) {
             const uint64_t us = sceKernelGetProcessTimeWide() - t0;
             if (us >= 20000) logV("[heaplog-slow] frame=%u ms=%.1f\n", frameNo, us / 1000.0);
         }
+#ifdef QUICKJS_ON_V8
+        if (g_runtimeBench && g_ctx && !g_forceCpuCanvas) {   // memory over a long run
+            static uint64_t s_first = tScene, s_minute = 0;
+            const uint64_t minute = (tScene - s_first) / 120000000u * 2u;
+            if (minute > s_minute) jsbridge::logLongRunMemory(g_ctx, (unsigned)(s_minute = minute));
+        }
+#endif
         const uint64_t tHeap = sceKernelGetProcessTimeWide();
-        if (!g_hardrpgLaunch && frameNo % 120 == 0) {
+        if ((!g_hardrpgLaunch || g_runtimeBench) && frameNo % 120 == 0) {
             const canvas2d::Stats &st = canvas2d::stats();
-            double areaDraw, areaFill, areaGrad, areaClear;
-            vita_canvas_backend::takeGpuArea(areaDraw, areaFill, areaGrad, areaClear);
+            double areaDraw = 0, areaFill = 0, areaGrad = 0, areaClear = 0;
+            unsigned targetSw = 0;
+            if (!g_hardrpgLaunch) {
+                vita_canvas_backend::takeGpuArea(areaDraw, areaFill, areaGrad, areaClear);
+                targetSw = vita_canvas_backend::takeTargetSwitches();
+            } else {
+                const vita_canvas_backend::BenchGpuStats bs = vita_canvas_backend::takeBenchGpuStats();
+                areaDraw = (double)bs.areaDrawPx;
+                areaFill = (double)bs.areaFillPx;
+                areaGrad = (double)bs.areaGradPx;
+                areaClear = (double)bs.areaClearPx;
+                targetSw = bs.targetSwitches;
+            }
             logV("[canvas-prof] fill=%llu/%llu clear=%llu/%llu draw=%llu/%llu "
                  "text=%llu/%llu path=%llu/%llu stroke=%llu/%llu put=%llu/%llu "
                  "readbacks=%llu full=%llu pixels=%llu fill_ms=%.2f clear_ms=%.2f draw_ms=%.2f targets=%.1f area_mpx[draw=%.2f fill=%.2f grad=%.2f clear=%.2f] (per frame)\n",
@@ -4472,13 +4825,17 @@ int main(int argc, char **argv) {
                  (unsigned long long)st.fullReadbacks,
                  (unsigned long long)st.readbackPixels,
                  st.fillRectUs / 120000.0, st.clearRectUs / 120000.0, st.drawImageUs / 120000.0,
-                 vita_canvas_backend::takeTargetSwitches() / 120.0,
+                 targetSw / 120.0,
                  areaDraw / 120e6, areaFill / 120e6, areaGrad / 120e6, areaClear / 120e6);
             if (st.batchCalls)
                 logV("[draw-batch] items=%.1f batches=%.1f gl_draws=%.1f (per frame)\n",
                      st.batchItems / 120.0, st.batchCalls / 120.0, st.batchGlDraws / 120.0);
+            unsigned textQueued = 0, textWaited = 0;
+            vita_canvas_backend::takeTextQueueStats(textQueued, textWaited);
+            if (textQueued || textWaited)
+                logV("[text-queue] in 120 frames: queued=%u waited=%u\n", textQueued, textWaited);
             canvas2d::resetStats();
-            vita_canvas_backend::logGpuPlacement();
+            if (!g_hardrpgLaunch) vita_canvas_backend::logGpuPlacement();
         }
 
         const uint64_t tProf = sceKernelGetProcessTimeWide();
@@ -4520,6 +4877,7 @@ int main(int argc, char **argv) {
                  g_logLockWaitMaxUs.exchange(0) / 1000.0);
         if (g_lastFrameEndUs && frameStart - g_lastFrameEndUs >= 50000)
             logV("[gap-slow] frame=%u between_frames=%.1f\n", frameNo, (frameStart - g_lastFrameEndUs) / 1000.0);
+        canvas2d::finishRepaints();   // the render thread must find every canvas complete
         const bool wantDiagSync = (g_dumpCanvasPixels && dumpFrameWanted(frameNo)) || !g_mapShotDone;
         uint64_t swapStart = presentStart;
         uint64_t postSwapStart = presentStart;
@@ -4547,6 +4905,7 @@ int main(int argc, char **argv) {
             pj.fastForward = false;
 #endif
             pj.gpuFinishProbe = gpuFinishProbe;
+            pj.publishBenchStats = g_hardrpgLaunch && g_runtimeBench;
             swapStart = sceKernelGetProcessTimeWide();
             perfPresentDrawUs += swapStart - presentStart;
             const uint64_t waitUs = vita_render_thread::submitFrameAndPace(execPresentFrame, &pj);
@@ -4656,6 +5015,8 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (vita_stall_log::on())
+            vita_stall_log::frameEnd(frameUs, [](const char *line) { logV("%s", line); });
         if ((g_runtimeBench || g_runtimeProfile || logPlaytestDrops) && frameNo >= 60u && frameUs >= 25000u) {
             static uint32_t s_dropLogs = 0;
             if (s_dropLogs < 2500u) {
@@ -4672,9 +5033,12 @@ int main(int argc, char **argv) {
                 uint32_t dFinN = 0, dGcMinN = 0, dGcMajN = 0;
                 JS_HrpgFinalizerStats(&dFinUs, &dFinN);
                 JS_HrpgGcStats(&dGcMinUs, &dGcMinN, &dGcMajUs, &dGcMajN);
+                uint32_t dCompiled = 0;
+                uint64_t dCompileUs = 0, dOptimizeUs = 0;
+                JS_V8_CompileStats(&dCompiled, &dCompileUs, &dOptimizeUs);
                 logV("[drop] f=%u tot=%.1f | js=%.1f (raf=%.1f jobs=%.1f aud=%.1f img=%.1f xhr=%.1f sgc=%.1f) post=%.1f | "
                      "gcMin=%u/%.1f gcMaj=%u/%.1f fin=%u/%.1f | gpu(draw=%.1f fill=%.1f clr=%.1f rb=%llu) | "
-                     "pres(dr=%.1f sw=%.1f ps=%.1f) | scene=%s map=%d\n",
+                     "pres(dr=%.1f sw=%.1f ps=%.1f) | scene=%s map=%d | compile=%u/%.1f opt=%.1f | card=%.1f malloc=%.1f | cpu(back=%.1f glyph=%.1f outline=%.1f)\n",
                      frameNo, frameUs / 1000.0,
                      ds.totalUs / 1000.0, ds.rafUs / 1000.0, ds.jobsUs / 1000.0,
                      ds.bgAudioUs / 1000.0, ds.bgImgUs / 1000.0, ds.xhrUs / 1000.0, ds.sceneGcUs / 1000.0,
@@ -4688,7 +5052,13 @@ int main(int argc, char **argv) {
                      (postSwapStart - swapStart) / 1000.0,
                      (swapEnd - postSwapStart) / 1000.0,
                      lastScene.empty() ? "unknown" : lastScene.c_str(),
-                     currentMapId(g_ctx));
+                     currentMapId(g_ctx),
+                     dCompiled - compiledBefore, (dCompileUs - compileUsBefore) / 1000.0,
+                     (dOptimizeUs - optimizeUsBefore) / 1000.0, g_cardWaitUs / 1000.0,
+                     vita_malloc_lock::takeWaitUs() / 1000.0,
+                     (frameOpsAfter.windowBackUs - frameOpsBefore.windowBackUs) / 1000.0,
+                     (frameOpsAfter.glyphUs - frameOpsBefore.glyphUs) / 1000.0,
+                     (frameOpsAfter.outlineUs - frameOpsBefore.outlineUs) / 1000.0);
 #endif
             }
         }
@@ -4755,10 +5125,18 @@ int main(int argc, char **argv) {
                 const double slowAvgUs = (double)slowSum / (double)slowCount;
                 onePctLowFps = slowAvgUs > 0.0 ? (1000000.0 / slowAvgUs) : 0.0;
             }
+            const uint64_t rthDrawUs = g_rthDrawUs.exchange(0, std::memory_order_relaxed);
+            const uint64_t rthSwapUs = g_rthSwapUs.exchange(0, std::memory_order_relaxed);
+            const uint64_t rthAfterUs = g_rthAfterUs.exchange(0, std::memory_order_relaxed);
+            const uint32_t rthN = g_rthFrames.exchange(0, std::memory_order_relaxed);
+            uint64_t waitDrawsUs = 0;
+            uint32_t waitDrawsN = 0;
+            vita_render_thread::takeWaitDrawsStats(waitDrawsUs, waitDrawsN);
+            const double rthDiv = rthN ? (1000.0 * rthN) : 1000.0;
             logV("[fps] frame=%u frames=%u window_ms=%.1f fps=%.2f "
                  "ft_ms[p50=%.2f p95=%.2f p99=%.2f 1pct_low=%.1f] over[17=%u 20=%u 33=%u] "
                  "update_ms=%.2f (pre_js=%.2f js=%.2f post_js=%.2f) present_ms=%.2f max_ms=%.2f "
-                 "slow100=%u slow250=%u slow1000=%u scene=%s map=%d clk=%d/%d pre[top=%.2f input=%.2f test=%.2f media=%.2f] present[draw=%.2f swap=%.2f post=%.2f gpu_finish=%.2f]\n",
+                 "slow100=%u slow250=%u slow1000=%u scene=%s map=%d clk=%d/%d pre[top=%.2f input=%.2f test=%.2f media=%.2f] present[draw=%.2f swap=%.2f post=%.2f gpu_finish=%.2f] rth[draw=%.2f swap=%.2f after=%.2f n=%u] wait_draws=%.2f/%u\n",
                  frameNo, perfFrames, elapsed / 1000.0,
                  perfFrames * 1000000.0 / elapsed,
                  p50Ms, p95Ms, p99Ms, onePctLowFps,
@@ -4775,7 +5153,9 @@ int main(int argc, char **argv) {
                  perfPreTestUs / (1000.0 * perfFrames), perfPreMediaUs / (1000.0 * perfFrames),
                  perfPresentDrawUs / (1000.0 * perfFrames), perfSwapUs / (1000.0 * perfFrames),
                  perfPostSwapUs / (1000.0 * perfFrames),
-                 perfGpuFinishUs / (1000.0 * perfFrames));
+                 perfGpuFinishUs / (1000.0 * perfFrames),
+                 rthDrawUs / rthDiv, rthSwapUs / rthDiv, rthAfterUs / rthDiv, rthN,
+                 waitDrawsUs / 1000.0, waitDrawsN);
             fflush(stdout);
             logRuntimeTelemetry(frameNo, "window");
             perfStart = frameEnd;
@@ -4824,6 +5204,7 @@ int main(int argc, char **argv) {
     if (g_returnToLauncher) {
         returnToHardRpgLauncher();
     }
+    vitaDeepDirsRestore();
     sceKernelExitProcess(0);
     return 0;
 }

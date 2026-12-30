@@ -32,17 +32,19 @@ typedef void (*LogFn)(const char *msg);
 // Replaces JSON.parse on ctx's global JSON object. log may be null.
 void install(JSContext *ctx, LogFn log);
 void setEnabled(bool enabled);
-// V8 build: called with every XHR text response; for big .json files it
-// records where the command lists are so JSON.parse can defer them
-// (path = the file on disk). The QuickJS build defers in JSON.parse itself.
-void registerXhrText(JSContext *ctx, const std::string &path, const uint8_t *data,
-                     size_t size, JSValueConst fullText);
 
 // Thread-safe off-main-thread preparation for V8 lazy JSON: scans command
 // lists and populates compressed list caches without touching JS/V8 state.
 struct PreparedXhr;
 PreparedXhr *prepareXhrText(const std::string &path, const uint8_t *data, size_t size);
-void commitPreparedXhr(JSContext *ctx, PreparedXhr *prep, JSValueConst fullText);
+// V8 build: registers a prepared cut and returns the response text for the
+// XHR (a new JS reference): the full text (as an external string) when
+// allowFullText and it fits in C memory, otherwise the cut text, which
+// JSON.parse turns into the lazy tree. Returns JS_UNDEFINED when nothing was
+// registered (the caller then builds the full text as usual). Always
+// consumes prep.
+JSValue commitPreparedXhr(JSContext *ctx, PreparedXhr *prep, const char *data,
+                          size_t size, bool allowFullText);
 void freePreparedXhr(PreparedXhr *prep);
 Stats stats();
 

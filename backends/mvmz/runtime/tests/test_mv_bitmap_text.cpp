@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
         s.globalAlpha = 1.f;
         s.strokeStyle = "rgba(36,64,12,0.6)";
         parseColor(s.strokeStyle, s.strokeR, s.strokeG, s.strokeB, s.strokeA);
-        s.lineWidth = line;
+        if (line > 0.f) s.lineWidth = line;
         s.lineJoin = "round";
         strokeText(&ref, "HP 120/165", 90, 36.4f, width);
         s.globalAlpha = alpha;
@@ -48,4 +48,25 @@ int main(int argc, char **argv) {
         assert(fast.state.patternCanvas == &c && fast.state.pathX == c.state.pathX);
         assert(fast.state.font == c.state.font && fast.state.lineJoin == c.state.lineJoin);
     }
+
+    // strokeText draws a line of lineWidth along the letters' edges: wider
+    // lines cover more, and the inside of a big letter stays empty.
+    dom::Canvas o;
+    o.width = 160;
+    o.height = 160;
+    o.state.font = "150px GameFont";
+    auto covered = [&](float line) {
+        o.pixels.assign(o.width * o.height, {});
+        o.state.lineWidth = line;
+        strokeText(&o, "I", 60, 140, 0);
+        int n = 0;
+        for (const dom::RGBA &p : o.pixels) n += p.a;
+        return n;
+    };
+    const int thin = covered(1.f), thick = covered(4.f);
+    o.pixels.assign(o.width * o.height, {});
+    fillText(&o, "I", 60, 140, 0);
+    int filled = 0;
+    for (const dom::RGBA &p : o.pixels) filled += p.a;
+    assert(thin > 0 && thick > 2 * thin && thick < filled);
 }

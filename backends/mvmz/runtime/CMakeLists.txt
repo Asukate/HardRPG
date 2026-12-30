@@ -25,6 +25,7 @@ if(JS_ENGINE STREQUAL "V8")
     target_link_libraries(jsengine PUBLIC ${V8_LIB})
     if(VITA)
         target_compile_definitions(jsengine PRIVATE V8_TARGET_ARCH_ARM V8_VITA=1 VITA)
+        target_compile_options(jsengine PRIVATE -O3 -mtune=cortex-a9 -mfpu=neon -fomit-frame-pointer)
     else()
         target_link_libraries(jsengine PUBLIC pthread dl)
     endif()
@@ -62,9 +63,12 @@ endif()
 # ---- runtime lib --------------------------------------------------------------
 add_library(runtime STATIC
     src/canvas2d.cpp
+    src/canvas_encode.cpp
     src/apng_player.cpp
+    src/svg_image.cpp
     src/jsbridge.cpp
     src/host_fs.cpp
+    src/vita_mem.cpp
     ${RUNTIME_ENGINE_SOURCES}
 )
 target_include_directories(runtime PUBLIC
@@ -77,16 +81,21 @@ if(JS_ENGINE STREQUAL "V8")
         target_compile_definitions(runtime PRIVATE V8_TARGET_ARCH_ARM V8_VITA=1)
     endif()
 endif()
-target_link_libraries(runtime PUBLIC jsengine png z webp)
+target_link_libraries(runtime PUBLIC jsengine png z webp zstd)
+if(JS_ENGINE STREQUAL "V8")
+    target_link_libraries(jsengine PRIVATE runtime)   # lazy_json reads packed files through host_fs
+endif()
 if(VITA)
     target_link_libraries(runtime PUBLIC sharpyuv)
     target_sources(runtime PRIVATE
-        src/vita_mem.cpp
+        src/webp_memory.cpp
         src/vita_render_thread.cpp
         src/vita_canvas_backend.cpp
         src/vita_effekseer.cpp
         src/vita_shader_binary.cpp
         src/vita_ime.cpp
+        src/vita_stall_log.cpp
+        src/vita_malloc_lock.cpp
         src/vita_rescue.cpp
         src/audio.cpp
         src/video.cpp
@@ -94,6 +103,7 @@ if(VITA)
         src/mp4_video.cpp
     )
     target_compile_definitions(runtime PUBLIC VITA)
+    target_compile_options(runtime PRIVATE -O3 -mtune=cortex-a9 -mfpu=neon -fomit-frame-pointer)
     # WebM movies (VP8/VP9, Opus/Vorbis): decoder-only FFmpeg from
     # scripts/bootstrap-ffmpeg-webm-vita.sh.
     if(MVMZ_FFMPEG_PREFIX)
@@ -121,7 +131,7 @@ endif()
 if(NOT VITA)
     find_package(SDL2 REQUIRED)
     find_package(OpenGL REQUIRED)
-    add_executable(vita_runtime_host src/main.cpp)
+    add_executable(vita_runtime_host src/main.cpp src/host_draw_log.cpp src/host_js_profile.cpp)
     target_include_directories(vita_runtime_host PRIVATE
         ${SDL2_INCLUDE_DIRS}
         ${OPENGL_INCLUDE_DIR}
@@ -133,6 +143,22 @@ if(NOT VITA)
         m pthread dl
     )
     target_compile_options(vita_runtime_host PRIVATE -O2 -g)
+    if(JS_ENGINE STREQUAL "V8")
+        target_include_directories(vita_runtime_host PRIVATE ${V8_DIR} ${V8_DIR}/include)
+        set_source_files_properties(src/host_js_profile.cpp PROPERTIES COMPILE_OPTIONS "-std=gnu++20")
+        target_link_options(vita_runtime_host PRIVATE
+            -Wl,--wrap=_ZN2v88internal9LocalHeap33PerformCollectionAndAllocateAgainEiNS0_14AllocationTypeENS0_16AllocationOriginENS0_19AllocationAlignmentE
+            -Wl,--wrap=_ZN2v88internal13HeapAllocator34AllocateRawWithRetryOrFailSlowPathEiNS0_14AllocationTypeENS0_16AllocationOriginENS0_19AllocationAlignmentE
+            -Wl,--wrap=_ZN2v88internal15MemoryAllocator12AllocatePageENS1_14AllocationModeEPNS0_5SpaceENS0_13ExecutabilityE
+            -Wl,--wrap=_ZN2v88internal8JSRegExp10TierUpTickEv
+            -Wl,--wrap=_ZN2v88internal18SharedFunctionInfo19DisableOptimizationEPNS0_7IsolateENS0_13BailoutReasonE
+            -Wl,--wrap=_ZN2v88internal8JSRegExp21MarkTierUpForNextExecEv
+            -Wl,--wrap=_ZN2v88internal15MemoryAllocator17AllocateLargePageEPNS0_16LargeObjectSpaceEmNS0_13ExecutabilityE
+            -Wl,--wrap=_ZN2v88internal4Heap28AllocateExternalBackingStoreERKSt8functionIFPvmEEm
+            -Wl,--wrap=_ZN2v88internal19AccountingAllocator15AllocateSegmentEmb
+            -Wl,--wrap=_ZN2v88internal19AccountingAllocator13ReturnSegmentEPNS0_7SegmentEb)
+    endif()
+    target_compile_definitions(vita_runtime_host PRIVATE HOST_APP0_DIR="${CMAKE_SOURCE_DIR}/src")
     target_link_options(vita_runtime_host PRIVATE -Wl,--no-as-needed)
 
   # Canvas paths need no JS engine: the canvas code and its CPU drawing only.
@@ -145,12 +171,245 @@ if(NOT VITA)
   target_include_directories(canvas_effects_test PRIVATE src third_party/stb)
   target_link_libraries(canvas_effects_test PRIVATE png z m pthread)
   add_test(NAME canvas_effects COMMAND canvas_effects_test)
+  foreach(name fonts font_gaps few_glyphs)
+    add_executable(${name}_test tests/test_${name}.cpp src/canvas2d.cpp src/apng_player.cpp)
+    target_include_directories(${name}_test PRIVATE src third_party/stb)
+    target_link_libraries(${name}_test PRIVATE png z m pthread)
+  endforeach()
+  add_test(NAME fonts COMMAND fonts_test ${CMAKE_SOURCE_DIR}/src/mz/mz_font_fallback.ttf ${CMAKE_BINARY_DIR})
+  add_test(NAME font_gaps COMMAND font_gaps_test ${CMAKE_SOURCE_DIR}/src/mz/mz_font_fallback.ttf ${CMAKE_SOURCE_DIR}/tests/fixtures/digits_only.ttf)
+  add_test(NAME few_glyphs COMMAND few_glyphs_test ${CMAKE_SOURCE_DIR}/tests/fixtures/digits_only.ttf ${CMAKE_SOURCE_DIR}/src/mz/mz_font_fallback.ttf)
+  add_executable(queued_draws_test tests/test_queued_draws.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_compile_definitions(queued_draws_test PRIVATE CANVAS2D_TEST_QUEUE)
+  target_include_directories(queued_draws_test PRIVATE src third_party/stb)
+  target_link_libraries(queued_draws_test PRIVATE png z m pthread)
+  add_test(NAME queued_draws COMMAND queued_draws_test)
+  add_executable(text_queue_test tests/test_text_queue.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(text_queue_test PRIVATE src third_party/stb)
+  target_link_libraries(text_queue_test PRIVATE png z m pthread)
+  add_test(NAME text_queue COMMAND text_queue_test ${CMAKE_SOURCE_DIR}/src/mz/mz_font_fallback.ttf)
+  add_executable(plain_patterns_test tests/test_plain_patterns.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(plain_patterns_test PRIVATE src third_party/stb)
+  target_link_libraries(plain_patterns_test PRIVATE png z m pthread)
+  add_test(NAME plain_patterns COMMAND plain_patterns_test)
+  add_executable(shape_blends_test tests/test_shape_blends.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(shape_blends_test PRIVATE src third_party/stb)
+  target_link_libraries(shape_blends_test PRIVATE png z m pthread)
+  add_test(NAME shape_blends COMMAND shape_blends_test)
+  add_executable(triangles_test tests/test_triangles.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(triangles_test PRIVATE src third_party/stb)
+  target_link_libraries(triangles_test PRIVATE png z m pthread)
+  add_test(NAME triangles COMMAND triangles_test)
+  add_executable(matrix_blit_test tests/test_matrix_blit.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(matrix_blit_test PRIVATE src third_party/stb)
+  target_link_libraries(matrix_blit_test PRIVATE png z m pthread)
+  add_test(NAME matrix_blit COMMAND matrix_blit_test)
+  add_executable(svg_image_test tests/test_svg_image.cpp src/svg_image.cpp)
+  target_include_directories(svg_image_test PRIVATE src)
+  add_test(NAME svg_image COMMAND svg_image_test)
+  add_executable(script_compact_test tests/test_script_compact.cpp)
+  target_include_directories(script_compact_test PRIVATE src)
+  add_test(NAME script_compact COMMAND script_compact_test)
+  add_executable(note_tags_test tests/test_note_tags.cpp)
+  target_include_directories(note_tags_test PRIVATE src)
+  add_test(NAME note_tags COMMAND note_tags_test)
+  add_executable(code_pack_test tests/test_code_pack.cpp)
+  target_include_directories(code_pack_test PRIVATE src)
+  add_test(NAME code_pack COMMAND code_pack_test)
+  add_executable(pattern_tiles_test tests/test_pattern_tiles.cpp)
+  target_include_directories(pattern_tiles_test PRIVATE src)
+  add_test(NAME pattern_tiles COMMAND pattern_tiles_test)
+  add_executable(bilinear_scale_test tests/test_bilinear_scale.cpp)
+  target_include_directories(bilinear_scale_test PRIVATE src)
+  add_test(NAME bilinear_scale COMMAND bilinear_scale_test)
+  add_executable(canvas_encode_test tests/test_canvas_encode.cpp src/canvas_encode.cpp)
+  target_include_directories(canvas_encode_test PRIVATE src third_party/stb)
+  target_link_libraries(canvas_encode_test PRIVATE z)
+  add_test(NAME canvas_encode COMMAND canvas_encode_test)
+  add_executable(shared_bytes_test tests/test_shared_bytes.cpp)
+  target_include_directories(shared_bytes_test PRIVATE src)
+  target_link_libraries(shared_bytes_test PRIVATE pthread)
+  add_test(NAME shared_bytes COMMAND shared_bytes_test)
+  add_executable(cut_alpha_test tests/test_cut_alpha.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(cut_alpha_test PRIVATE src third_party/stb)
+  target_link_libraries(cut_alpha_test PRIVATE png z m pthread)
+  add_test(NAME cut_alpha COMMAND cut_alpha_test)
+
+  add_executable(pixel_font_rows_test tests/test_pixel_font_rows.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(pixel_font_rows_test PRIVATE src third_party/stb)
+  target_link_libraries(pixel_font_rows_test PRIVATE png z m pthread)
+  add_test(NAME pixel_font_rows COMMAND pixel_font_rows_test)
+  add_executable(mv_page_scripts_test tests/test_mv_page_scripts.cpp)
+  target_include_directories(mv_page_scripts_test PRIVATE src)
+  add_test(NAME mv_page_scripts COMMAND mv_page_scripts_test)
+  add_executable(radial_fill_test tests/test_radial_fill.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(radial_fill_test PRIVATE src third_party/stb)
+  target_link_libraries(radial_fill_test PRIVATE png z m pthread)
+  add_test(NAME radial_fill COMMAND radial_fill_test)
+  add_executable(repaint_skip_test tests/test_repaint_skip.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(repaint_skip_test PRIVATE src third_party/stb)
+  target_link_libraries(repaint_skip_test PRIVATE png z m pthread)
+  add_test(NAME repaint_skip COMMAND repaint_skip_test)
+  add_executable(repaint_threads_test tests/test_repaint_threads.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_compile_definitions(repaint_threads_test PRIVATE CANVAS2D_TEST_QUEUE)
+  target_include_directories(repaint_threads_test PRIVATE src third_party/stb)
+  target_link_libraries(repaint_threads_test PRIVATE png z m pthread)
+  add_test(NAME repaint_threads COMMAND repaint_threads_test)
+  add_executable(image_coverage_test tests/test_image_coverage.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(image_coverage_test PRIVATE src third_party/stb)
+  target_link_libraries(image_coverage_test PRIVATE png z m pthread)
+  add_test(NAME image_coverage COMMAND image_coverage_test)
+  add_executable(additive_runs_test tests/test_additive_runs.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(additive_runs_test PRIVATE src third_party/stb)
+  target_link_libraries(additive_runs_test PRIVATE png z m pthread)
+  add_test(NAME additive_runs COMMAND additive_runs_test)
+  add_executable(fast_pixels_test tests/test_fast_pixels.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(fast_pixels_test PRIVATE src third_party/stb)
+  target_link_libraries(fast_pixels_test PRIVATE png z m pthread)
+  add_test(NAME fast_pixels COMMAND fast_pixels_test)
+  add_executable(window_tone_test tests/test_window_tone.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(window_tone_test PRIVATE src third_party/stb)
+  target_link_libraries(window_tone_test PRIVATE png z m pthread)
+  add_test(NAME window_tone COMMAND window_tone_test)
+  add_executable(lazy_glyphs_test tests/test_lazy_glyphs.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(lazy_glyphs_test PRIVATE src third_party/stb)
+  target_link_libraries(lazy_glyphs_test PRIVATE png z m pthread)
+  add_test(NAME lazy_glyphs COMMAND lazy_glyphs_test ${CMAKE_CURRENT_SOURCE_DIR}/src/mz/mz_font_fallback.ttf)
+  add_executable(lazy_blank_canvas_test tests/test_lazy_blank_canvas.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(lazy_blank_canvas_test PRIVATE src third_party/stb)
+  target_link_libraries(lazy_blank_canvas_test PRIVATE png z m pthread)
+  add_test(NAME lazy_blank_canvas COMMAND lazy_blank_canvas_test)
+  add_executable(fallback_font_reload_test tests/test_fallback_font_reload.cpp src/canvas2d.cpp src/apng_player.cpp)
+  target_include_directories(fallback_font_reload_test PRIVATE src third_party/stb)
+  target_link_libraries(fallback_font_reload_test PRIVATE png z m pthread)
+  add_test(NAME fallback_font_reload COMMAND fallback_font_reload_test)
+  add_executable(lz_string_native_test tests/test_lz_string_native.cpp)
+  add_test(NAME lz_string_native COMMAND lz_string_native_test)
+  add_executable(object_room_test tests/test_object_room.cpp)
+  add_test(NAME object_room COMMAND object_room_test)
+  add_executable(gc_rules_test tests/test_gc_rules.cpp)
+  add_test(NAME gc_rules COMMAND gc_rules_test)
+  add_executable(canvas_park_test tests/test_canvas_park.cpp)
+  target_include_directories(canvas_park_test PRIVATE src)
+  add_test(NAME canvas_park COMMAND canvas_park_test)
+  add_executable(picture_queue_test tests/test_picture_queue.cpp)
+  add_test(NAME picture_queue COMMAND picture_queue_test)
+  add_executable(tile_textures_test tests/test_tile_textures.cpp)
+  target_include_directories(tile_textures_test PRIVATE src)
+  add_test(NAME tile_textures COMMAND tile_textures_test)
+  add_executable(tile_boxes_test tests/test_tile_boxes.cpp)
+  target_include_directories(tile_boxes_test PRIVATE src)
+  target_link_libraries(tile_boxes_test PRIVATE png z)
+  add_test(NAME tile_boxes COMMAND tile_boxes_test)
+  add_executable(stbvorbis_stub_test tests/test_stbvorbis_stub.cpp)
+  target_link_libraries(stbvorbis_stub_test PRIVATE runtime z m pthread dl)
+  add_test(NAME stbvorbis_stub COMMAND stbvorbis_stub_test)
+  add_executable(gpu_blocks_test tests/test_gpu_blocks.cpp)
+  target_include_directories(gpu_blocks_test PRIVATE src)
+  target_link_libraries(gpu_blocks_test PRIVATE zstd webp z)
+  add_test(NAME gpu_blocks COMMAND gpu_blocks_test)
+  add_executable(malloc_lock_test tests/test_malloc_lock.cpp)
+  target_include_directories(malloc_lock_test PRIVATE src)
+  target_link_libraries(malloc_lock_test PRIVATE pthread)
+  add_test(NAME malloc_lock COMMAND malloc_lock_test)
 
   if(JS_ENGINE STREQUAL "V8")
     enable_testing()
+    add_executable(turbofan_turns_test tests/test_turbofan_turns.cpp)
+    target_include_directories(turbofan_turns_test PRIVATE ${V8_DIR}/include)
+    target_compile_features(turbofan_turns_test PRIVATE cxx_std_20)
+    target_link_libraries(turbofan_turns_test PRIVATE ${V8_LIB} pthread dl)
+    add_test(NAME turbofan_turns COMMAND turbofan_turns_test)
+    add_executable(script_compact_v8_test tests/test_script_compact_v8.cpp)
+    target_link_libraries(script_compact_v8_test PRIVATE runtime z m pthread dl)
+    add_test(NAME script_compact_v8 COMMAND script_compact_v8_test)
+    add_executable(note_tags_v8_test tests/test_note_tags_v8.cpp)
+    target_link_libraries(note_tags_v8_test PRIVATE runtime z m pthread dl)
+    add_test(NAME note_tags_v8 COMMAND note_tags_v8_test)
     add_executable(v8_external_string_test tests/test_v8_external_string.cpp)
     target_link_libraries(v8_external_string_test PRIVATE runtime z m pthread dl)
     add_test(NAME v8_external_string COMMAND v8_external_string_test)
+    add_executable(lazy_json_v8_test tests/test_lazy_json_v8.cpp)
+    target_link_libraries(lazy_json_v8_test PRIVATE runtime z m pthread dl)
+    add_test(NAME lazy_json_v8 COMMAND lazy_json_v8_test)
+
+    add_executable(script_dom_release_test tests/test_script_dom_release.cpp)
+    target_link_libraries(script_dom_release_test PRIVATE runtime z m pthread dl)
+    add_test(NAME script_dom_release COMMAND script_dom_release_test)
+    add_executable(v8_gc_steps_test tests/test_v8_gc_steps.cpp)
+    target_link_libraries(v8_gc_steps_test PRIVATE runtime z m pthread dl)
+    add_test(NAME v8_gc_steps COMMAND v8_gc_steps_test)
+    add_executable(v8_heap_room_test tests/test_v8_heap_room.cpp)
+    target_include_directories(v8_heap_room_test PRIVATE ${V8_DIR}/include)
+    target_link_libraries(v8_heap_room_test PRIVATE runtime z m pthread dl)
+    add_test(NAME v8_heap_room COMMAND v8_heap_room_test roomy)
+    add_test(NAME v8_heap_room_short COMMAND v8_heap_room_test short)
+    add_test(NAME v8_heap_room_off COMMAND v8_heap_room_test roomy off)
+    add_test(NAME v8_heap_room_double COMMAND v8_heap_room_test roomy double)
+    add_test(NAME v8_heap_room_less COMMAND v8_heap_room_test roomy less)
+    # The shim learns V8's heap from the first page V8 asks for.
+    add_executable(v8_gc_keeps_code_test tests/test_v8_gc_keeps_code.cpp)
+    target_link_libraries(v8_gc_keeps_code_test PRIVATE runtime z m pthread dl)
+    add_executable(v8_buffer_refused_test tests/test_v8_buffer_refused.cpp)
+    target_link_libraries(v8_buffer_refused_test PRIVATE runtime z m pthread dl)
+    target_link_options(v8_buffer_refused_test PRIVATE
+            -Wl,--wrap=_ZN2v88internal4Heap28AllocateExternalBackingStoreERKSt8functionIFPvmEEm
+    )
+    add_test(NAME v8_buffer_refused COMMAND v8_buffer_refused_test)
+    add_test(NAME v8_buffer_refused_off COMMAND v8_buffer_refused_test off)
+    add_executable(v8_near_limit_test tests/test_v8_near_limit.cpp)
+    target_link_libraries(v8_near_limit_test PRIVATE runtime z m pthread dl)
+    add_test(NAME v8_near_limit COMMAND v8_near_limit_test)
+    add_test(NAME v8_near_limit_off COMMAND v8_near_limit_test off)
+    add_executable(v8_zone_refused_test tests/test_v8_zone_refused.cpp)
+    target_link_libraries(v8_zone_refused_test PRIVATE runtime z m pthread dl)
+    target_link_options(v8_zone_refused_test PRIVATE
+        -Wl,--wrap=_ZN2v88internal19AccountingAllocator15AllocateSegmentEmb
+        -Wl,--wrap=_ZN2v88internal19AccountingAllocator13ReturnSegmentEPNS0_7SegmentEb)
+    add_test(NAME v8_zone_refused COMMAND v8_zone_refused_test)
+    add_test(NAME v8_zone_refused_off COMMAND v8_zone_refused_test off)
+    add_executable(v8_code_ban_test tests/test_v8_code_ban.cpp)
+    target_link_libraries(v8_code_ban_test PRIVATE runtime z m pthread dl)
+    target_link_options(v8_code_ban_test PRIVATE
+        -Wl,--wrap=_ZN2v88internal18SharedFunctionInfo19DisableOptimizationEPNS0_7IsolateENS0_13BailoutReasonE
+        -Wl,--wrap=_ZN2v88internal9LocalHeap33PerformCollectionAndAllocateAgainEiNS0_14AllocationTypeENS0_16AllocationOriginENS0_19AllocationAlignmentE
+        -Wl,--wrap=_ZN2v88internal15MemoryAllocator12AllocatePageENS1_14AllocationModeEPNS0_5SpaceENS0_13ExecutabilityE)
+    add_test(NAME v8_code_ban COMMAND v8_code_ban_test)
+    add_test(NAME v8_code_ban_v8_way COMMAND v8_code_ban_test ban)
+    add_executable(v8_code_window_test tests/test_v8_code_window.cpp)
+    target_include_directories(v8_code_window_test PRIVATE ${V8_DIR}/include)
+    target_link_libraries(v8_code_window_test PRIVATE runtime z m pthread dl)
+    add_executable(v8_small_pauses_test tests/test_v8_small_pauses.cpp)
+    target_link_libraries(v8_small_pauses_test PRIVATE runtime z m pthread dl)
+    add_executable(v8_code_trial_test tests/test_v8_code_trial.cpp)
+    target_include_directories(v8_code_trial_test PRIVATE ${V8_DIR}/include)
+    target_link_libraries(v8_code_trial_test PRIVATE runtime z m pthread dl)
+    foreach(t v8_gc_steps_test v8_gc_keeps_code_test v8_code_window_test v8_small_pauses_test v8_code_trial_test)
+        target_link_options(${t} PRIVATE
+            -Wl,--wrap=_ZN2v88internal15MemoryAllocator12AllocatePageENS1_14AllocationModeEPNS0_5SpaceENS0_13ExecutabilityE)
+    endforeach()
+    add_executable(v8_marking_share_test tests/test_v8_marking_share.cpp)
+    target_link_libraries(v8_marking_share_test PRIVATE runtime z m pthread dl)
+    # These need a V8 library built with ../v8/v8-12.4.254.21-vita.patch.
+    add_test(NAME v8_marking_share COMMAND v8_marking_share_test)
+    add_test(NAME v8_marking_share_off COMMAND v8_marking_share_test off)
+    set_tests_properties(v8_marking_share v8_marking_share_off PROPERTIES SKIP_RETURN_CODE 77)
+    foreach(way early steps forced)
+        add_test(NAME v8_gc_keeps_code_${way} COMMAND v8_gc_keeps_code_test ${way})
+    endforeach()
+    foreach(way early steps forced)
+        add_test(NAME v8_code_window_${way} COMMAND v8_code_window_test ${way})
+    endforeach()
+    foreach(way forced steps off)
+        add_test(NAME v8_code_trial_${way} COMMAND v8_code_trial_test ${way})
+    endforeach()
+    foreach(way sweep early queue lookup)
+        add_test(NAME v8_small_pauses_${way} COMMAND v8_small_pauses_test ${way})
+        add_test(NAME v8_small_pauses_${way}_off COMMAND v8_small_pauses_test ${way} off)
+    endforeach()
+    add_executable(v8_canvas_fast_calls_test tests/test_v8_canvas_fast_calls.cpp)
+    target_link_libraries(v8_canvas_fast_calls_test PRIVATE runtime z m pthread dl)
+    add_test(NAME v8_canvas_fast_calls COMMAND v8_canvas_fast_calls_test)
   endif()
   if(NOT JS_ENGINE STREQUAL "V8")
     add_executable(gc_repro src/gc_repro.cpp)
@@ -174,11 +433,63 @@ if(NOT VITA)
     add_executable(lazy_json_test tests/test_lazy_json.cpp)
     target_link_libraries(lazy_json_test PRIVATE runtime z m pthread dl)
     add_test(NAME lazy_json COMMAND lazy_json_test)
+    add_executable(picture_room_test tests/test_picture_room.cpp)
+    target_include_directories(picture_room_test PRIVATE src)
+    add_test(NAME picture_room COMMAND picture_room_test)
+    add_executable(decode_memory_test tests/test_decode_memory.cpp src/webp_memory.cpp)
+    target_include_directories(decode_memory_test PRIVATE src)
+    target_link_libraries(decode_memory_test PRIVATE runtime webp zstd m pthread dl)
+    add_test(NAME decode_memory COMMAND decode_memory_test)
+    add_executable(picture_rescue_test tests/test_picture_rescue.cpp)
+    add_test(NAME picture_rescue COMMAND picture_rescue_test)
+    add_executable(room_check_test tests/test_room_check.cpp src/vita_mem.cpp)
+    target_compile_options(room_check_test PRIVATE -O3)   # as on the Vita: the fault was an optimisation
+    add_test(NAME room_check COMMAND room_check_test)
+    add_executable(last_memory_test tests/test_last_memory.cpp)
+    target_include_directories(last_memory_test PRIVATE src)
+    add_test(NAME last_memory COMMAND last_memory_test)
+    add_executable(hue_rotate_test tests/test_hue_rotate.cpp)
+    target_link_libraries(hue_rotate_test PRIVATE runtime z m pthread dl)
+    add_test(NAME hue_rotate COMMAND hue_rotate_test)
+    add_executable(png_pack16_test tests/test_png_pack16.cpp)
+    target_include_directories(png_pack16_test PRIVATE src)
+    target_link_libraries(png_pack16_test PRIVATE runtime z m pthread dl)
+    add_test(NAME png_pack16 COMMAND png_pack16_test)
+    add_executable(code_write_lock_test tests/test_code_write_lock.cpp)
+    target_link_libraries(code_write_lock_test PRIVATE pthread)
+    add_test(NAME code_write_lock COMMAND code_write_lock_test)
+    add_executable(process_argv_test tests/test_process_argv.cpp)
+    target_link_libraries(process_argv_test PRIVATE runtime z m pthread dl)
+    add_test(NAME process_argv COMMAND process_argv_test "${CMAKE_BINARY_DIR}/process-argv")
     add_executable(mz_context_lifetime_test tests/test_mz_context_lifetime.cpp)
     target_link_libraries(mz_context_lifetime_test PRIVATE runtime z m pthread dl)
     add_test(NAME mz_context_lifetime COMMAND mz_context_lifetime_test
         "${CMAKE_SOURCE_DIR}/src/mz/mz_adapter_early.js")
   endif()
+  add_executable(string_lookup_flat_test tests/test_string_lookup_flat.cpp)
+  target_link_libraries(string_lookup_flat_test PRIVATE runtime z m pthread dl)
+  add_test(NAME string_lookup_flat COMMAND string_lookup_flat_test)
+  add_executable(mz_tile_skip_test tests/test_mz_tile_skip.cpp)
+  target_link_libraries(mz_tile_skip_test PRIVATE runtime z m pthread dl)
+  add_test(NAME mz_tile_skip COMMAND mz_tile_skip_test
+      "${CMAKE_SOURCE_DIR}/src/mv_logic_fast.js"
+      "${CMAKE_SOURCE_DIR}/src/mz/mz_canvas_tiles.js")
+  add_executable(zero_alloc_hot_test tests/test_zero_alloc_hot.cpp)
+  target_link_libraries(zero_alloc_hot_test PRIVATE runtime z m pthread dl)
+  add_test(NAME zero_alloc_hot COMMAND zero_alloc_hot_test
+      "${CMAKE_SOURCE_DIR}/src/mv_logic_fast.js")
+  add_executable(mz_closed_win_ut_test tests/test_mz_closed_win_ut.cpp)
+  target_link_libraries(mz_closed_win_ut_test PRIVATE runtime z m pthread dl)
+  add_test(NAME mz_closed_win_ut COMMAND mz_closed_win_ut_test
+      "${CMAKE_SOURCE_DIR}/src/pixi_walk_fast.js")
+  add_executable(empty_pic_skip_test tests/test_empty_pic_skip.cpp)
+  target_link_libraries(empty_pic_skip_test PRIVATE runtime z m pthread dl)
+  add_test(NAME empty_pic_skip COMMAND empty_pic_skip_test
+      "${CMAKE_SOURCE_DIR}/src/mv_logic_fast.js")
+  add_executable(runtime_zero_alloc_test tests/test_runtime_zero_alloc.cpp)
+  target_link_libraries(runtime_zero_alloc_test PRIVATE runtime z m pthread dl)
+  add_test(NAME runtime_zero_alloc COMMAND runtime_zero_alloc_test
+      "${CMAKE_SOURCE_DIR}/src/mz/mz_adapter_early.js")
 endif()
 
 # ---- Vita build -----------------------------------------------------------------
@@ -268,6 +579,7 @@ if(VITA)
 
     add_executable(vita_runtime_vita.elf
         src/vita_main.cpp
+        src/vita_deep_dirs.c
         $<$<STREQUAL:${JS_ENGINE},V8>:src/vita_v8_sync_wrap.cpp>
     )
     # vita-elf-create appends ~4 KB of module info after the code segment,
@@ -337,15 +649,41 @@ if(VITA)
     )
     # exceptions ON: QuickJS throws InternalError on OOM; with
     # -fno-exceptions that path aborts the process instead
-    target_compile_options(vita_runtime_vita.elf PRIVATE -O2 -g -fno-rtti)
+    target_compile_options(vita_runtime_vita.elf PRIVATE -O3 -mtune=cortex-a9 -mfpu=neon -fomit-frame-pointer -g -fno-rtti)
     target_link_options(vita_runtime_vita.elf PRIVATE
         -Wl,--wrap=sceGxmCreateContext
         -Wl,--wrap=sceCommonDialogUpdate
         -Wl,--wrap=abort
+        -Wl,--wrap=sceKernelCreateThread   # vita_stall_log.cpp
+        -Wl,--wrap=_init_vita_malloc -Wl,--wrap=__malloc_lock -Wl,--wrap=__malloc_unlock   # vita_malloc_lock.cpp
+        -Wl,--wrap=WebPSafeMalloc -Wl,--wrap=WebPSafeCalloc   # webp_memory.cpp
+        -Wl,--wrap=WebPSafeFree -Wl,--wrap=WebPFree
         -Wl,-u,pthread_cancel
+        # vita_deep_dirs.c: game folders too deep to open run from a short path
+        -Wl,--wrap=sceIoOpen -Wl,--wrap=sceIoDopen -Wl,--wrap=sceIoGetstat
+        -Wl,--wrap=sceIoChstat -Wl,--wrap=sceIoRename -Wl,--wrap=sceIoMkdir
+        -Wl,--wrap=sceIoRmdir -Wl,--wrap=sceIoRemove
+        # there too: how long the game's thread waited for the card
+        -Wl,--wrap=sceIoRead -Wl,--wrap=sceIoPread -Wl,--wrap=sceIoWrite -Wl,--wrap=sceIoClose
     )
     if(JS_ENGINE STREQUAL "V8")
         target_link_options(vita_runtime_vita.elf PRIVATE
+            -Wl,--wrap=_ZN2v88internal9LocalHeap33PerformCollectionAndAllocateAgainEiNS0_14AllocationTypeENS0_16AllocationOriginENS0_19AllocationAlignmentE
+            -Wl,--wrap=_ZN2v88internal13HeapAllocator34AllocateRawWithRetryOrFailSlowPathEiNS0_14AllocationTypeENS0_16AllocationOriginENS0_19AllocationAlignmentE
+            -Wl,--wrap=_ZN2v88internal15MemoryAllocator12AllocatePageENS1_14AllocationModeEPNS0_5SpaceENS0_13ExecutabilityE
+            -Wl,--wrap=_ZN2v88internal8JSRegExp10TierUpTickEv
+            -Wl,--wrap=_ZN2v88internal18SharedFunctionInfo19DisableOptimizationEPNS0_7IsolateENS0_13BailoutReasonE
+            -Wl,--wrap=_ZN2v88internal8JSRegExp21MarkTierUpForNextExecEv
+            -Wl,--wrap=_ZN2v88internal15MemoryAllocator17AllocateLargePageEPNS0_16LargeObjectSpaceEjNS0_13ExecutabilityE
+            -Wl,--wrap=_ZN2v88internal4Heap28AllocateExternalBackingStoreERKSt8functionIFPvjEEj
+            -Wl,--wrap=_ZN2v88internal19AccountingAllocator15AllocateSegmentEjb
+            -Wl,--wrap=_ZN2v88internal19AccountingAllocator13ReturnSegmentEPNS0_7SegmentEb
+            -Wl,--wrap=_ZN2v88internal8GCTracer10StartCycleENS0_16GarbageCollectorENS0_23GarbageCollectionReasonEPKcNS1_11MarkingTypeE
+            -Wl,--wrap=_ZN2v88internal8GCTracer18UpdateCurrentEventENS0_23GarbageCollectionReasonEPKc
+            -Wl,--wrap=_ZN2v84base2OS10PrintErrorEPKcz
+            -Wl,--wrap=_ZN2v84base2OS5PrintEPKcz
+            -Wl,--wrap=_ZN2v84base2OS6VPrintEPKcSt9__va_list
+            -Wl,--wrap=_ZN2v84base2OS11VPrintErrorEPKcSt9__va_list
             -Wl,--wrap=_ZN2v84base5MutexC1Ev
             -Wl,--wrap=_ZN2v84base5MutexC2Ev
             -Wl,--wrap=_ZN2v84base5MutexD1Ev
@@ -390,7 +728,7 @@ if(VITA)
     target_compile_definitions(vita_runtime_vita.elf PRIVATE VITA)
     if(HARDRPG_SRC AND HARDRPG_DEPS)
         set(HARDRPG_LAUNCHER_NAMES
-            model ui save_backups achievements achievement_fetch view home home_view
+            model ui save_backups achievements achievement_fetch view home storage storage_view game_sizes home_view
             image art_loader art_fetch sheet_view welcome welcome_view i18n
             text_input update_check theme game_menu keyboard_view
         )
@@ -425,7 +763,7 @@ if(VITA)
             "${HARDRPG_DEPS}/prefix/lib/libbz2.a"
             "${HARDRPG_DEPS}/prefix/lib/libiconv.a"
             "${HARDRPG_DEPS}/release-network/prefix/lib/libcurl.a"
-            turbojpeg webp sharpyuv mbedtls mbedx509 mbedcrypto jpeg png z
+            turbojpeg webp sharpyuv zstd mbedtls mbedx509 mbedcrypto jpeg png z
             SceDisplay_stub SceAppMgr_stub SceAppUtil_stub SceIme_stub
             SceCommonDialog_stub ScePower_stub SceCtrl_stub SceTouch_stub
             SceNet_stub SceNetCtl_stub SceSysmodule_stub SceIofilemgr_stub
@@ -482,6 +820,7 @@ if(VITA)
                 -a ${CMAKE_SOURCE_DIR}/src/mv_window_release.js=mv_window_release.js
                 -a ${CMAKE_SOURCE_DIR}/src/mv_image_adopt.js=mv_image_adopt.js
                 -a ${CMAKE_SOURCE_DIR}/src/pixi_walk_fast.js=pixi_walk_fast.js
+                -a ${CMAKE_SOURCE_DIR}/src/canvas_filters.js=canvas_filters.js
                 -a ${CMAKE_SOURCE_DIR}/src/pixi7_canvas.js=pixi7_canvas.js
                 -a ${CMAKE_SOURCE_DIR}/src/cheats.js=cheats.js
                 -a ${CMAKE_SOURCE_DIR}/src/mvmz_osk.js=mvmz_osk.js
@@ -491,7 +830,6 @@ if(VITA)
                 -a ${CMAKE_SOURCE_DIR}/src/mz/mz_adapter_early.js=mz/mz_adapter_early.js
                 -a ${CMAKE_SOURCE_DIR}/src/mz/mz_file_store.js=mz/mz_file_store.js
                 -a ${CMAKE_SOURCE_DIR}/src/mz/mz_adapter_late.js=mz/mz_adapter_late.js
-                -a ${CMAKE_SOURCE_DIR}/src/mz/mz_canvas_screen.js=mz/mz_canvas_screen.js
                     -a ${CMAKE_SOURCE_DIR}/src/mz/mz_canvas_tiles.js=mz/mz_canvas_tiles.js
                 -a ${CMAKE_SOURCE_DIR}/src/mz/mz_webaudio_stream.js=mz/mz_webaudio_stream.js
                 -a ${CMAKE_SOURCE_DIR}/src/mz/mz_pattern_release.js=mz/mz_pattern_release.js
@@ -507,6 +845,7 @@ if(VITA)
                 -a ${CMAKE_SOURCE_DIR}/shaders/bin/text_f.gxp=shaders/text_f.gxp
                 -a ${CMAKE_SOURCE_DIR}/shaders/bin/gradient_f.gxp=shaders/gradient_f.gxp
                 -a ${CMAKE_SOURCE_DIR}/shaders/bin/tint_f.gxp=shaders/tint_f.gxp
+                -a ${CMAKE_SOURCE_DIR}/shaders/bin/matrix_f.gxp=shaders/matrix_f.gxp
                 -a ${CMAKE_SOURCE_DIR}/shaders/bin/efk_v.gxp=shaders/efk_v.gxp
                 -a ${CMAKE_SOURCE_DIR}/shaders/bin/efk_f.gxp=shaders/efk_f.gxp
                 ${CMAKE_BINARY_DIR}/FearHunger.vpk

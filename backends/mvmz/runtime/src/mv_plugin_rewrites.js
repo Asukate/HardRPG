@@ -209,8 +209,33 @@
             bmp._setDirty();
             return;
         }
-        // Fallback if backend refused (e.g. tiny canvas)
-        bmp.fillRect(0, 0, bmp.width, bmp.height, 'black');
+        // The native pass refuses small masks (and the PC tool has none): draw
+        // the same lights with gradients, or the whole map would stay black.
+        if (!ctx) return;
+        function css(r, g, b) {
+            return 'rgb(' + Math.round(r * 255) + ',' + Math.round(g * 255) + ',' + Math.round(b * 255) + ')';
+        }
+        ctx.save();
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.fillStyle = css(bmp.__hrpgBgR || 0, bmp.__hrpgBgG || 0, bmp.__hrpgBgB || 0);
+        ctx.fillRect(0, 0, bmp.width, bmp.height);
+        ctx.globalCompositeOperation = 'lighter';
+        for (var i = 0, o = 0; i < n; i++, o += 12) {
+            var L = lightBuf, grad = ctx.createRadialGradient(L[o], L[o + 1], L[o + 2], L[o], L[o + 1], L[o + 3]);
+            var color = css(L[o + 4], L[o + 5], L[o + 6]), bright = L[o + 7];
+            if (bright > 0) {
+                grad.addColorStop(0, '#FFFFFF');
+                grad.addColorStop(Math.min(1, bright), color);
+            } else {
+                grad.addColorStop(0, color);
+            }
+            grad.addColorStop(1, '#000000');
+            ctx.fillStyle = grad;
+            ctx.fillRect(L[o + 8], L[o + 9], L[o + 10] - L[o + 8], L[o + 11] - L[o + 9]);
+        }
+        ctx.restore();
+        bmp._setDirty();
     };
     window.__hrpgLightBatchTint = function(bmp, x1, y1, color1) {
         if (!bmp || !bmp.__hrpgBatch) return false;
@@ -557,7 +582,122 @@
         return true;
     };
 
+    // Khas lighting draws its lights into a render texture; a shader then adds
+    // the ambient light and multiplies the result onto the screen
+    // (blendFunc ZERO, SRC_COLOR). The same picture on a 2D canvas: fill the
+    // texture with the ambient color, add the lights, draw it with 'multiply'.
+    window.__hrpgKhasBlendModes = function(renderer) {
+        if (renderer.state || !renderer.blendModes) return false;
+        renderer.blendModes[PIXI.BLEND_MODES.KHAS_LIGHT] = 'lighter';
+        renderer.blendModes[PIXI.BLEND_MODES.KHAS_LIGHTING] = 'multiply';
+        return true;
+    };
+    window.__hrpgKhasRender = function(renderer, layer, rt, ambient, sprite) {
+        if (renderer.state || !renderer.blendModes) { renderer.render(layer, rt); return; }
+        var css = 'rgba(0,0,0,0)';
+        if (ambient) {
+            var i = ambient.intensity, r = ambient.red * i, g = ambient.green * i, b = ambient.blue * i;
+            // Full daylight: every light is clipped to white, nothing to draw.
+            sprite.renderable = !(r >= 1 && g >= 1 && b >= 1);
+            if (!sprite.renderable) return;
+            var c = function(v) { return Math.max(0, Math.min(255, Math.round(v * 255))); };
+            css = 'rgb(' + c(r) + ',' + c(g) + ',' + c(b) + ')';
+        }
+        var target = rt.baseTexture._canvasRenderTarget;
+        if (!target) {
+            renderer.render(new PIXI.Container(), rt);
+            target = rt.baseTexture._canvasRenderTarget;
+        }
+        var ctx = target.context;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.clearRect(0, 0, target.canvas.width, target.canvas.height);
+        if (ambient) {
+            ctx.fillStyle = css;
+            ctx.fillRect(0, 0, target.canvas.width, target.canvas.height);
+        }
+        renderer.render(layer, rt, false);
+    };
+
     var rules = [
+        {
+            file: /(^|[\/\\])Khas(Ultra|Advanced)Lighting\.js$/,
+            swaps: [
+                ['var gl = this._renderer.gl;', 'var gl = this._renderer.gl || {};'],
+                ['this._renderer.state.blendModes[PIXI.BLEND_MODES.KHAS_LIGHT] = [gl.SRC_ALPHA, gl.ONE];',
+                 'if (__hrpgKhasBlendModes(this._renderer)) return; this._renderer.state.blendModes[PIXI.BLEND_MODES.KHAS_LIGHT] = [gl.SRC_ALPHA, gl.ONE];'],
+                ['this._layerSprite.addFilter(this._filter);',
+                 'if (Graphics.isWebGL()) this._layerSprite.addFilter(this._filter); else this._layerSprite.blendMode = PIXI.BLEND_MODES.KHAS_LIGHTING;'],
+                ['Graphics._renderer.render(this._layer, this._lightMap);',
+                 '__hrpgKhasRender(Graphics._renderer, this._layer, this._lightMap, this._lightingState.ambientLight, this._layerSprite);']
+            ]
+        },
+        {
+            // The per-light shadow texture is never cleared by the canvas renderer.
+            file: /(^|[\/\\])KhasUltraLighting\.js$/,
+            swaps: [
+                ['Graphics._renderer.render(this._light, this._renderedLight);',
+                 '__hrpgKhasRender(Graphics._renderer, this._light, this._renderedLight, null, null);']
+            ]
+        },
+        {
+            // MKR checks each tile in the sensor fan. CheckParam has already
+            // parsed literal booleans. Keep escape/variable references live.
+            file: /(^|[\/\\])MKR_PlayerSensor\.js$/,
+            check: function(text) {
+                return text.length === 116261 && typeof window.__hrpgSha256Hex === 'function' &&
+                    window.__hrpgSha256Hex(text) === '8f3f5b2c06dc6b07d8d805519c2045b2b308a9cc794f7ef53bbce541d78811e2';
+            },
+            swaps: [
+                ['const CEC = function (params) {',
+                 'const CEC = function (params) {\n' +
+                 '    if (params[1] === "bool" && typeof params[0] === "boolean") return params[0];'],
+                // Both creation and update paint a private range bitmap even
+                // at zero opacity. Keep detection, positions, sizes and sprite
+                // bookkeeping intact. Only skip the invisible fan raster.
+                ['this.bitmap.fillViewRangeFan(color, this._character);',
+                 'if (opacity !== 0) this.bitmap.fillViewRangeFan(color, this._character);']
+            ]
+        },
+        {
+            // MKR_PlayerSensor asks for its settings ("true", "2") for every
+            // tile in sight of every enemy on every frame, and each time runs
+            // them through all text code converters. Plain words come out
+            // unchanged, so their answer is kept. Settings that name a
+            // variable (\V[n]) are still read every time.
+            file: /(^|[\/\\])MKR_PlayerSensor\.js$/,
+            check: function(text) { return !window.__hrpgNoSensorFast && text.split('getRegionIds(').length === 3; },
+            swaps: [
+                ['const CEC = function(params) {',
+                 'const hrpgSettings = new Map(), hrpgRegions = new Map();\n' +
+                 '    const CEC = function(params) {\n' +
+                 '        const m = hrpgSettings.get(params);\n' +
+                 '        if (m && m[0] === params[0] && m[1] === params[1] && m[2] === params[2] && m[3] === params[3] && m[4] === params[4]) return m[5];\n' +
+                 '        const value = hrpgReadSetting(params), text = String(params[0]);\n' +
+                 '        if (hrpgSettings.size < 256 && /^\\w*$/.test(text) && convertEscapeCharacters(text) === text)\n' +
+                 '            hrpgSettings.set(params, [params[0], params[1], params[2], params[3], params[4], value]);\n' +
+                 '        return value;\n' +
+                 '    };\n' +
+                 '    const hrpgRegionIds = function(character) {\n' +
+                 '        const own = character._regionDecision;\n' +
+                 '        if (typeof own !== "string" || !/^\\w*$/.test(own)) return getRegionIds(DefRegionDecisions, character.getRegionDecision());\n' +
+                 '        const all = DefRegionDecisions.length > 0 ? CEC(DefRegionDecisions[0]) : undefined;\n' +
+                 '        let m = hrpgRegions.get(own);\n' +
+                 '        if (!m || m[0] !== all) {\n' +
+                 '            if (hrpgRegions.size > 256) hrpgRegions.clear();\n' +
+                 '            hrpgRegions.set(own, m = [all, getRegionIds(DefRegionDecisions, character.getRegionDecision())]);\n' +
+                 '        }\n' +
+                 '        return m[1];\n' +
+                 '    };\n' +
+                 '    const hrpgReadSetting = function(params) {'],
+                ['const ConvVb = function(text) {',
+                 'const ConvVb = function(text) {\n' +
+                 '        if (typeof text === "string" && text.indexOf("\\\\") < 0 && text.indexOf("\\x1b") < 0) return text;'],
+                ['regionDecisions = getRegionIds(DefRegionDecisions, this.getRegionDecision());',
+                 'regionDecisions = hrpgRegionIds(this);']
+            ]
+        },
         {
             // QM+CollisionMap: exact single-pixel lookups instead of one
             // full-bitmap getImageData (see __hrpgExactColor).
@@ -947,7 +1087,8 @@
             // createFilter() every frame, tearing down and recreating PIXI WebGL
             // Filter shader instances 60 times/sec even when CanvasRenderer does
             // not run WebGL filters. Reuse unchanged filter controllers in
-            // createFilter and skip WebGL filter instantiation on CanvasRenderer.
+            // createFilter and make filters on CanvasRenderer only for a scene
+            // that uses one canvas_filters.js draws.
             file: /(^|[\/\\])FilterController\.js$/,
             swaps: [
                 [
@@ -956,11 +1097,11 @@
                 ],
                 [
                     'Scene_Map.prototype.updateTKMfilters = function() {',
-                    'Scene_Map.prototype.updateTKMfilters = function() { if (typeof Graphics !== "undefined" && typeof Graphics.isWebGL === "function" && !Graphics.isWebGL()) { if ($gameMap._filterConArr && $gameMap._filterConArr.size) { $gameMap._filterConArr.forEach(function(FC, key, map) { if (FC._erase) map.delete(key); }); } return; }'
+                    'Scene_Map.prototype.updateTKMfilters = function() { if (typeof Graphics !== "undefined" && typeof Graphics.isWebGL === "function" && !Graphics.isWebGL() && !(window.__hrpgAnyFilterDrawn && (this.__hrpgFx = this.__hrpgFx || __hrpgAnyFilterDrawn($gameMap._filterConArr)))) { if ($gameMap._filterConArr && $gameMap._filterConArr.size) { $gameMap._filterConArr.forEach(function(FC, key, map) { if (FC._erase) map.delete(key); }); } return; }'
                 ],
                 [
                     'Scene_Battle.prototype.updateTKMfilters = function() {',
-                    'Scene_Battle.prototype.updateTKMfilters = function() { if (typeof Graphics !== "undefined" && typeof Graphics.isWebGL === "function" && !Graphics.isWebGL()) { if ($gameMap._filterConArr && $gameMap._filterConArr.size) { $gameMap._filterConArr.forEach(function(FC, key, map) { if (FC._erase) map.delete(key); }); } return; }'
+                    'Scene_Battle.prototype.updateTKMfilters = function() { if (typeof Graphics !== "undefined" && typeof Graphics.isWebGL === "function" && !Graphics.isWebGL() && !(window.__hrpgAnyFilterDrawn && (this.__hrpgFx = this.__hrpgFx || __hrpgAnyFilterDrawn($gameMap._filterConArr)))) { if ($gameMap._filterConArr && $gameMap._filterConArr.size) { $gameMap._filterConArr.forEach(function(FC, key, map) { if (FC._erase) map.delete(key); }); } return; }'
                 ]
             ]
         },
@@ -1008,6 +1149,28 @@
                 [
                     'var notedata = obj.note.split(/[\\r\\n]+/);',
                     'var notedata = (obj.note && obj.note.indexOf("<") >= 0) ? obj.note.split(/[\\r\\n]+/) : [];'
+                ]
+            ]
+        },
+        {
+            // YEP_KeyboardConfig reads every common event at the start, only for
+            // the notes in its comments. Take those texts without building the
+            // lists (F&H 2: 5.6 MB of them).
+            file: /(^|[\/\\])YEP_KeyboardConfig\.js$/,
+            swaps: [
+                [
+                    [
+                        '    var list = obj.list;\n    var length = list.length;\n    var comment = \'\';\n    for (var i = 0; i < length; ++i) {\n      var ev = list[i];\n      if ([108, 408].contains(ev.code)) comment += ev.parameters[0] + \'\\n\';\n    }\n    this.extraKeyConfigCommentTags(obj, comment);',
+                        '    var list = obj.list;\r\n    var length = list.length;\r\n    var comment = \'\';\r\n    for (var i = 0; i < length; ++i) {\r\n      var ev = list[i];\r\n      if ([108, 408].contains(ev.code)) comment += ev.parameters[0] + \'\\n\';\r\n    }\r\n    this.extraKeyConfigCommentTags(obj, comment);'
+                    ],
+                    '    var texts = window.__hrpgListComments ? window.__hrpgListComments(obj) : null;\n' +
+                    '    var comment = \'\';\n' +
+                    '    var list = texts || obj.list;\n' +
+                    '    for (var i = 0, length = list.length; i < length; ++i) {\n' +
+                    '      if (texts) comment += texts[i] + \'\\n\';\n' +
+                    '      else if ([108, 408].contains(list[i].code)) comment += list[i].parameters[0] + \'\\n\';\n' +
+                    '    }\n' +
+                    '    this.extraKeyConfigCommentTags(obj, comment);'
                 ]
             ]
         },
@@ -1451,6 +1614,90 @@
         var optimized = text.replace(bootstrap, '$2$1');
         if (optimized !== text) console.log('[rewrite] MZ string lookup initialized once: ' + path);
         return optimized;
+    }
+
+    // MV3D (3D rendering for RPG Maker MV) needs Babylon.js + WebGL. This
+    // runtime is Canvas2D only: Graphics.hasWebGL() is false, so the plugin's
+    // SceneManager.initGraphics wrapper throws "MV3D requires WebGL" and its
+    // async setup() fails inside BABYLON.Engine. Run MV3D in its own disabled
+    // (2D) mode instead of crashing the game: stock Tilemap rendering stays,
+    // title/menus/maps work, and the 3D-only hooks stay inert.
+    function installMv3dCanvasFallback(mv3d) {
+        if (!mv3d || mv3d.__hrpgCanvasFallback) return;
+        if (typeof Graphics === 'undefined' || typeof Graphics.hasWebGL !== 'function' || Graphics.hasWebGL()) return;
+        mv3d.__hrpgCanvasFallback = true;
+        var initGraphics = SceneManager.initGraphics;
+        SceneManager.initGraphics = function () {
+            try { return initGraphics.apply(this, arguments); }
+            catch (e) {
+                if (e && /MV3D requires WebGL/.test(String(e.message))) return;
+                throw e;
+            }
+        };
+        // Babylon stand-ins for the few non-rendering paths that read them
+        // while disabled (clearColor, camera.fov in setupBlenders).
+        if (!mv3d.scene) {
+            mv3d.scene = {
+                clearColor: { set: function () {} },
+                onBeforeRenderObservable: { add: function () {} },
+                onAfterRenderObservable: { add: function () {} },
+                onAfterDrawPhaseObservable: { add: function () {} }
+            };
+        }
+        if (!mv3d.camera) mv3d.camera = { fov: 0.87, mode: 0 };
+        mv3d.isDisabled = function () { return true; };
+        mv3d.callFeatures = function () {};
+        mv3d.updateClearColor = function () {};
+        mv3d.updateBlenders = function () {};
+        mv3d.getWalkHeight = function () { return 0; };
+        mv3d.setup = function () {
+            mv3d.canvas = document.createElement('canvas');
+            mv3d.texture = PIXI.Texture.from(mv3d.canvas);
+            mv3d.texture.destroy = function () {};
+            mv3d.texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
+            mv3d.setupParameters();
+            mv3d.setupBlenders();
+            mv3d.setupInput();
+            mv3d.setupComplete = false;
+            return Promise.resolve();
+        };
+        if (typeof console !== 'undefined') console.log('[mv3d] no WebGL: 2D fallback (3D disabled)');
+    }
+
+    // Irina_PerformanceUpgrade blurs a menu's background with a Pixi filter of
+    // its own strength where there is WebGL and leaves the engine's much stronger
+    // blur otherwise. Its strength is used here too, once, on the snapshot.
+    function installIrinaBackgroundBlur(own) {
+        if (!own || !(own.BlurIntensity >= 0) || typeof own.SceneManager_snapForBackground !== 'function' ||
+            String(own.SceneManager_snapForBackground).replace(/\s+/g, '') !==
+            'function(){this._backgroundBitmap=this.snap();this._backgroundBitmap.blur();}') return;
+        own.SceneManager_snapForBackground = function() {
+            var picture = this._backgroundBitmap = this.snap();
+            if (!window.__hrpgBlurCanvas || !picture._canvas) { picture.blur(); return; }
+            window.__hrpgBlurCanvas(picture._canvas, own.BlurIntensity);
+            picture._setDirty();
+        };
+    }
+
+    // Called by the PluginManager.loadScript wrapper below right after a
+    // plugin script finished evaluating.
+    window.__hrpgAfterPluginLoad = function (name) {
+        if (/(^|[\/\\])Irina_PerformanceUpgrade(\.js)?$/.test(String(name)) && typeof Imported !== 'undefined')
+            installIrinaBackgroundBlur(Imported.Irina_PerformanceUpgrade);
+        if (!/(^|[\/\\])mv3d(\.js)?$/i.test(String(name))) return;
+        if (typeof window === 'undefined' || typeof window.mv3d === 'undefined') return;
+        try { installMv3dCanvasFallback(window.mv3d); }
+        catch (e) {
+            if (typeof console !== 'undefined') console.log('[mv3d] 2D fallback failed: ' + (e && e.message));
+        }
+    };
+    if (typeof PluginManager !== 'undefined' && typeof PluginManager.loadScript === 'function') {
+        var hrpgOrigLoadScript = PluginManager.loadScript;
+        PluginManager.loadScript = function (name) {
+            var ret = hrpgOrigLoadScript.apply(this, arguments);
+            if (typeof window.__hrpgAfterPluginLoad === 'function') window.__hrpgAfterPluginLoad(name);
+            return ret;
+        };
     }
 
     window.__hrpgHasPluginRewrite = function(path) {

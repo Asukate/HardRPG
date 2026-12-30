@@ -3,10 +3,9 @@
 // compressToBase64 / decompressFromBase64 (16-bit code-unit bit packing
 // + standard Base64 framing). Byte-for-byte compatible with lz-string.js.
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace lz_native {
@@ -77,14 +76,53 @@ static inline void utf16ToUtf8(const std::u16string &in, std::string &out) {
     }
 }
 
+// The dictionary of the packer: every entry is an earlier entry plus one
+// character, so (entry, character) names it and no strings are built. A plain
+// open-addressed table; growing it moves the entries.
+class PairTable {
+public:
+    PairTable() : keys_(8192, 0), vals_(8192, 0), mask_(8191) {}
+    // The entry for `key` (never 0), or a free place to put it in.
+    size_t find(uint64_t key) const {
+        size_t i = (size_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask_;
+        while (keys_[i] != 0 && keys_[i] != key) i = (i + 1) & mask_;
+        return i;
+    }
+    bool has(size_t i) const { return keys_[i] != 0; }
+    uint32_t value(size_t i) const { return vals_[i]; }
+    void put(size_t i, uint64_t key, uint32_t value) {
+        keys_[i] = key;
+        vals_[i] = value;
+        if (++count_ * 2 > keys_.size()) grow();
+    }
+private:
+    void grow() {
+        std::vector<uint64_t> k(keys_.size() * 2, 0);
+        std::vector<uint32_t> v(k.size(), 0);
+        k.swap(keys_);
+        v.swap(vals_);
+        mask_ = keys_.size() - 1;
+        for (size_t i = 0; i < k.size(); ++i)
+            if (k[i] != 0) {
+                const size_t to = find(k[i]);
+                keys_[to] = k[i];
+                vals_[to] = v[i];
+            }
+    }
+    std::vector<uint64_t> keys_;
+    std::vector<uint32_t> vals_;
+    size_t mask_, count_ = 0;
+};
+
 static inline std::vector<uint16_t> compressU16(const std::u16string &input) {
     std::vector<uint16_t> out;
-    out.reserve(input.size() / 2 + 16);
+    out.reserve(input.size() / 8 + 16);
 
-    std::unordered_map<std::u16string, uint32_t> dict;
-    std::unordered_set<std::u16string> dictToCreate;
-    dict.reserve(4096);
-    dictToCreate.reserve(256);
+    PairTable pairs;
+    // Entry of each single character (0: not seen), and whether its first use
+    // still has to spell it out.
+    std::vector<uint32_t> single(65536, 0);
+    std::vector<uint8_t> isNew(65536, 0);
 
     uint32_t enlargeIn = 2;
     uint32_t dictSize = 3;
@@ -106,9 +144,13 @@ static inline std::vector<uint16_t> compressU16(const std::u16string &input) {
         }
     };
 
-    auto emitWord = [&](const std::u16string &w) {
-        if (dictToCreate.count(w)) {
-            const uint32_t ch = (uint16_t)w[0];
+    uint32_t w = 0;          // entry of the text matched so far (0: none)
+    bool wIsChar = false;    // that text is one character
+    char16_t wChar = 0;
+
+    auto emitWord = [&]() {
+        if (wIsChar && isNew[(uint16_t)wChar]) {
+            const uint32_t ch = (uint16_t)wChar;
             if (ch < 256u) {
                 writeBits(0u, numBits);
                 writeBits(ch, 8);
@@ -120,9 +162,9 @@ static inline std::vector<uint16_t> compressU16(const std::u16string &input) {
                 enlargeIn = 1u << numBits;
                 ++numBits;
             }
-            dictToCreate.erase(w);
+            isNew[ch] = 0;
         } else {
-            writeBits(dict[w], numBits);
+            writeBits(w, numBits);
         }
         if (--enlargeIn == 0u) {
             enlargeIn = 1u << numBits;
@@ -130,29 +172,32 @@ static inline std::vector<uint16_t> compressU16(const std::u16string &input) {
         }
     };
 
-    std::u16string w;
-    std::u16string wc;
-    std::u16string cStr(1, u'\0');
-
     for (size_t i = 0; i < input.size(); ++i) {
-        cStr[0] = input[i];
-        if (dict.find(cStr) == dict.end()) {
-            dict.emplace(cStr, dictSize++);
-            dictToCreate.insert(cStr);
+        const uint16_t c = (uint16_t)input[i];
+        if (single[c] == 0) {
+            single[c] = dictSize++;
+            isNew[c] = 1;
         }
-        wc = w;
-        wc.push_back(input[i]);
-        if (dict.find(wc) != dict.end()) {
-            w = std::move(wc);
+        if (w == 0) {
+            w = single[c];
+            wIsChar = true;
+            wChar = (char16_t)c;
+            continue;
+        }
+        const uint64_t key = ((uint64_t)w << 16) | c;
+        const size_t at = pairs.find(key);
+        if (pairs.has(at)) {
+            w = pairs.value(at);
+            wIsChar = false;
         } else {
-            emitWord(w);
-            dict.emplace(std::move(wc), dictSize++);
-            w = cStr;
+            emitWord();
+            pairs.put(at, key, dictSize++);
+            w = single[c];
+            wIsChar = true;
+            wChar = (char16_t)c;
         }
     }
-    if (!w.empty()) {
-        emitWord(w);
-    }
+    if (w != 0) emitWord();
 
     // Mark end of stream (token 2).
     writeBits(2u, numBits);
@@ -245,8 +290,10 @@ static inline bool decompressFromBase64(const char *b64, size_t len, std::string
             dataPos >>= 1;
             if (dataPos == 0u) {
                 dataPos = 32u;
-                dataVal = (dataIdx < symLen) ? syms[dataIdx++] : 0u;
-                if (dataIdx > symLen + 1) dataIdx = symLen + 1;
+                // Past the end counts on (once), for the check in the loop below:
+                // a file cut short must end here, not run on for ever.
+                dataVal = (dataIdx < symLen) ? syms[dataIdx] : 0u;
+                if (dataIdx <= symLen) ++dataIdx;
             }
             if (resb != 0u) bits |= power;
             power <<= 1;
@@ -254,9 +301,12 @@ static inline bool decompressFromBase64(const char *b64, size_t len, std::string
         return bits;
     };
 
-    std::vector<std::u16string> dict;
+    // Every entry is a piece of the text unpacked so far (an entry is written
+    // right before it is added), so only its place and length are kept.
+    struct Piece { uint32_t at, len; };
+    std::vector<Piece> dict;
     dict.reserve(4096);
-    dict.resize(4);
+    dict.resize(4, Piece{0u, 0u});
 
     uint32_t enlargeIn = 4;
     uint32_t dictSize = 4;
@@ -269,52 +319,58 @@ static inline bool decompressFromBase64(const char *b64, size_t len, std::string
     else if (first == 2u) return true;
     else return false;
 
-    dict[3] = std::u16string(1, firstCh);
-    std::u16string w = dict[3];
     std::u16string result;
-    result.reserve(len * 4);
-    result.append(w);
+    result.reserve(len * 2);
+    result.push_back(firstCh);
+    dict[3] = Piece{0u, 1u};
+    Piece w = dict[3];
 
     for (;;) {
         if (dataIdx > symLen) return false;
         uint32_t c = readBits(1u << numBits);
-        if (c == 0u) {
-            const char16_t ch = (char16_t)readBits(256u);
-            dict.push_back(std::u16string(1, ch));
+        // A character spelled out: it is the entry, and is written just below.
+        if (c == 0u || c == 1u) {
+            const char16_t ch = (char16_t)readBits(c == 0u ? 256u : 65536u);
+            const uint32_t at = (uint32_t)result.size();
+            result.push_back(ch);
+            dict.push_back(Piece{at, 1u});
             c = dictSize++;
             --enlargeIn;
-        } else if (c == 1u) {
-            const char16_t ch = (char16_t)readBits(65536u);
-            dict.push_back(std::u16string(1, ch));
-            c = dictSize++;
-            --enlargeIn;
-        } else if (c == 2u) {
-            utf16ToUtf8(result, outUtf8);
-            return true;
-        }
-
-        if (enlargeIn == 0u) {
-            enlargeIn = 1u << numBits;
-            ++numBits;
-        }
-
-        std::u16string entry;
-        if (c < dict.size() && c >= 3u) {
-            entry = dict[c];
-        } else if (c == dictSize) {
-            entry = w;
-            entry.push_back(w[0]);
+            if (enlargeIn == 0u) {
+                enlargeIn = 1u << numBits;
+                ++numBits;
+            }
+            // Old text plus this character, which now follows it.
+            dict.push_back(Piece{w.at, w.len + 1u});
+            w = Piece{at, 1u};
         } else {
-            return false;
+            if (c == 2u) {
+                utf16ToUtf8(result, outUtf8);
+                return true;
+            }
+            // (enlargeIn cannot be 0 here: it was reset when it got there.)
+            const uint32_t at = (uint32_t)result.size();
+            uint32_t entryLen;
+            if (c < dict.size() && c >= 3u) {
+                const Piece p = dict[c];
+                entryLen = p.len;
+                result.resize((size_t)at + p.len);
+                std::copy(result.begin() + p.at, result.begin() + p.at + p.len,
+                          result.begin() + at);
+            } else if (c == dictSize) {
+                entryLen = w.len + 1u;
+                result.resize((size_t)at + entryLen);
+                std::copy(result.begin() + w.at, result.begin() + w.at + w.len,
+                          result.begin() + at);
+                result[(size_t)at + w.len] = result[w.at];
+            } else {
+                return false;
+            }
+            dict.push_back(Piece{w.at, w.len + 1u});
+            w = Piece{at, entryLen};
         }
-
-        result.append(entry);
-        std::u16string nextEntry = w;
-        nextEntry.push_back(entry[0]);
-        dict.push_back(std::move(nextEntry));
         ++dictSize;
         --enlargeIn;
-        w = std::move(entry);
         if (enlargeIn == 0u) {
             enlargeIn = 1u << numBits;
             ++numBits;

@@ -6,7 +6,10 @@
 #include "audio.h"
 #include "video.h"
 #include "host_iface.h"
+#include "vita_mem.h"
+#include "vita_hurry.h"
 
+#include <utility>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
@@ -36,6 +39,8 @@
 
 #define DR_MP3_IMPLEMENTATION
 #include "dr_mp3.h"
+#include "mp3_file.h"
+#include "wav_reader.h"
 
 static void alogf(const char *fmt, ...) {
     va_list ap;
@@ -110,6 +115,7 @@ struct StreamStore {
     int handle = 0;
     stb_vorbis *decoder = nullptr;
     drmp3 *mp3Decoder = nullptr;
+    WavReader *wavDecoder = nullptr;
     bool autoReclaim = false;                // one-shot SE stream: auto-reclaim after EOF
     VitaAtomicMutex decMu;
     std::string sourcePath;
@@ -123,6 +129,7 @@ struct StreamStore {
     uint64_t loopEndFrame = 0;               // exclusive, 0 = totalFrames
     bool active = false;                     // decoder should keep ring filled
     bool closing = false;                    // closeStream draining decMu
+    bool closeHere = false;                  // the decoder thread closes it
     bool seekPending = false;
     uint64_t seekFrame = 0;
     uint32_t seekEpoch = 0;
@@ -266,12 +273,13 @@ static uint64_t parseLoopComment(const char *comment, const char *key) {
 }
 
 static inline bool hasStreamDecoder(const StreamStore &st) {
-    return st.decoder != nullptr || st.mp3Decoder != nullptr;
+    return st.decoder || st.mp3Decoder || st.wavDecoder;
 }
 
 static bool seekStreamDecoder(StreamStore &st, uint64_t frame) {
     if (st.decoder) return stb_vorbis_seek(st.decoder, (unsigned)frame) != 0;
     if (st.mp3Decoder) return drmp3_seek_to_pcm_frame(st.mp3Decoder, (drmp3_uint64)frame) == DRMP3_TRUE;
+    if (st.wavDecoder) return st.wavDecoder->seek(frame);
     return false;
 }
 
@@ -280,6 +288,7 @@ static int readStreamDecoder(StreamStore &st, int16_t *scratch, uint32_t req) {
         return stb_vorbis_get_samples_short_interleaved(
             st.decoder, kChannels, scratch, (int)(req * kChannels));
     }
+    if (st.wavDecoder) return st.wavDecoder->read(scratch, req);
     if (st.mp3Decoder) {
         const drmp3_uint64 got = drmp3_read_pcm_frames_s16(st.mp3Decoder, (drmp3_uint64)req, scratch);
         if (got == 0) return 0;
@@ -302,10 +311,11 @@ static void closeStreamDecoder(StreamStore &st) {
         st.decoder = nullptr;
     }
     if (st.mp3Decoder) {
-        drmp3_uninit(st.mp3Decoder);
-        delete st.mp3Decoder;
+        mp3_file::close(st.mp3Decoder);
         st.mp3Decoder = nullptr;
     }
+    delete st.wavDecoder;
+    st.wavDecoder = nullptr;
 }
 
 static size_t pickStreamSlotLocked() {
@@ -400,9 +410,17 @@ int admitBufferLocked(PcmStore &&store) {
 struct PcmReservation {
     uint64_t bytes = 0;
     bool acquire(uint64_t requested) {
+        vita_hurry::Scope hurry;
         std::lock_guard<std::mutex> lock(g_mutex);
         while (requested > kPcmBudget - (pcmBytesLocked() + g_pendingPcmBytes)) {
             if (!evictOldestUnownedLocked()) return false;
+        }
+        // operator new throws nothing on the Vita: without memory it ends the
+        // game, and one missing sound is better than that.
+        while (!vita_mem::canAlloc((size_t)requested)) {
+            if (evictOldestUnownedLocked()) continue;
+            alogf("[audio] no memory for a sound of %lluKB: left out\n", (unsigned long long)(requested >> 10));
+            return false;
         }
         bytes = requested;
         g_pendingPcmBytes += bytes;
@@ -414,6 +432,7 @@ struct PcmReservation {
     }
     ~PcmReservation() {
         if (bytes) {
+            vita_hurry::Scope hurry;
             std::lock_guard<std::mutex> lock(g_mutex);
             g_pendingPcmBytes -= bytes;
         }
@@ -543,9 +562,48 @@ bool decodeMp3(const uint8_t *data, size_t size, PcmStore &out,
     return true;
 }
 
+// A short sound effect that is really PCM WAV.
+bool decodeWav(const uint8_t *data, size_t size, PcmStore &out,
+               PcmReservation &reservation) {
+    std::unique_ptr<WavReader> wav(WavReader::openMemory(data, size));
+    if (!wav) return false;
+    const uint32_t sr = wav->sampleRate();
+    const uint64_t frames = wav->frames();
+    const uint64_t outFrames = (frames * kSampleRate + sr - 1) / sr;
+    if (!reservation.acquire(outFrames * kChannels * sizeof(int16_t))) {
+        alogf("[audio] WAV PCM budget exceeded: requested=%llu\n",
+              (unsigned long long)(outFrames * kChannels * sizeof(int16_t)));
+        return false;
+    }
+    if (!vita_mem::canAlloc((size_t)frames * kChannels * sizeof(int16_t))) return false;
+    std::vector<int16_t> source((size_t)frames * kChannels);
+    if (wav->read(source.data(), (uint32_t)frames) != (int)frames) return false;
+    if (sr == kSampleRate) {
+        out.samples = std::move(source);
+    } else {
+        out.samples.resize((size_t)outFrames * kChannels);
+        for (uint64_t i = 0; i < outFrames; ++i) {
+            const uint64_t at = i * sr;
+            const uint64_t a = at / kSampleRate, b = std::min(a + 1, frames - 1);
+            const double fraction = (double)(at % kSampleRate) / kSampleRate;
+            for (int c = 0; c < kChannels; ++c) {
+                const int x = source[a * kChannels + c], y = source[b * kChannels + c];
+                out.samples[i * kChannels + c] = (int16_t)(x + (y - x) * fraction);
+            }
+        }
+    }
+    logf("[audio] decoded WAV %u frames @%uHz -> %u frames @%dHz\n",
+         (unsigned)frames, sr, (unsigned)outFrames, kSampleRate);
+    return true;
+}
+
 bool probeCompressedAudio(const uint8_t *data, size_t size, float &outDurationSec) {
     outDurationSec = 0.0f;
     if (!data || !size) return false;
+    if (std::unique_ptr<WavReader> wav{WavReader::openMemory(data, size)}) {
+        outDurationSec = (float)((double)wav->frames() / wav->sampleRate());
+        return true;
+    }
     if (size <= (size_t)std::numeric_limits<int>::max()) {
         int err = 0;
         if (stb_vorbis *v = stb_vorbis_open_memory(data, (int)size, &err, nullptr)) {
@@ -817,6 +875,7 @@ static uint32_t decodeStreamChunk(StreamStore &st, StreamRing &ring,
     return pushed;
 }
 
+void finishClose(StreamStore &st);
 static void streamDecodeThread() {
     // Pin to Core 2 so high-priority OGG streaming never preempts Core 0's V8
     // game frame. Priority 140 stays below real-time mixer (120) on Core 2.
@@ -835,6 +894,15 @@ static void streamDecodeThread() {
             bool isActive = false;
             uint64_t seekFrame = 0;
             uint32_t seekEpoch = 0;
+            bool closeIt = false;
+            {
+                std::lock_guard<VitaLwMutex> lk(g_streamCtrlMutex);
+                closeIt = std::exchange(g_streams[si].closeHere, false);
+            }
+            if (closeIt) {
+                finishClose(g_streams[si]);
+                continue;
+            }
             {
                 std::lock_guard<VitaLwMutex> lk(g_streamCtrlMutex);
                 StreamStore &st = g_streams[si];
@@ -1198,7 +1266,7 @@ int createEmptyBuffer(int channels, int length, int sampleRate) {
     if (length <= 0 || channels < 1 || channels > 2 || sampleRate <= 0) return 0;
     std::lock_guard<std::mutex> lock(g_mutex);
     const uint64_t bytes = (uint64_t)length * kChannels * sizeof(int16_t);
-    if (bytes > kPcmBudget - pcmBytesLocked() - g_pendingPcmBytes) return 0;
+    if (bytes > kPcmBudget - pcmBytesLocked() - g_pendingPcmBytes || !vita_mem::canAlloc((size_t)bytes)) return 0;
     try {
         PcmStore store;
         store.samples.assign((size_t)length * kChannels, 0);
@@ -1282,6 +1350,7 @@ int createBuffer(const uint8_t *data, size_t size) {
     if (!data || !size) return 0;
     const uint64_t hash = fingerprintOgg(data, size);
     {
+        vita_hurry::Scope hurry;
         std::lock_guard<std::mutex> lock(g_mutex);
         const int cached = findBufferLocked(hash, size);
         if (cached) return cached;
@@ -1292,10 +1361,12 @@ int createBuffer(const uint8_t *data, size_t size) {
         if (size > kSeStreamThresholdBytes) {
             float durSec = 0.0f;
             if (probeCompressedAudio(data, size, durSec)) {
+                if (!vita_mem::canAlloc(size)) return 0;
                 store.compressed.assign(data, data + size);
                 store.streamDurationSec = durSec;
                 store.sourceHash = hash;
                 store.sourceBytes = size;
+                vita_hurry::Scope hurry;
                 std::lock_guard<std::mutex> lock(g_mutex);
                 const int cached = findBufferLocked(hash, size);
                 if (cached) return cached;
@@ -1306,10 +1377,12 @@ int createBuffer(const uint8_t *data, size_t size) {
             }
         }
         if (!decodeOgg(data, size, store, reservation) &&
+            !decodeWav(data, size, store, reservation) &&
             !decodeMp3(data, size, store, reservation))
             return 0;
         store.sourceHash = hash;
         store.sourceBytes = size;
+        vita_hurry::Scope hurry;
         std::lock_guard<std::mutex> lock(g_mutex);
         const int cached = findBufferLocked(hash, size);
         if (cached) return cached;
@@ -1438,28 +1511,32 @@ static void reapFinishedAutoStreams() {
     for (int h : toClose) closeStream(h);
 }
 
-static int admitMp3Stream(drmp3 *mp3, const std::string &path,
+// MP3 and WAV streams: no Vorbis loop comments. Takes ownership of the decoder.
+static int admitPlainStream(drmp3 *mp3, WavReader *wav, const std::string &path,
                           const std::string &prepared,
                           std::vector<uint8_t> &&memory, size_t sourceBytes,
                           StreamInfo *outInfo, bool autoReclaim = false) {
-    struct Mp3PtrGuard {
+    struct PtrGuard {
         drmp3 *p;
-        ~Mp3PtrGuard() {
-            if (p) { drmp3_uninit(p); delete p; }
+        WavReader *w;
+        ~PtrGuard() {
+            mp3_file::close(p);
+            delete w;
         }
-    } guard{mp3};
-    const uint32_t sr = mp3->sampleRate;
-    const uint32_t ch = mp3->channels;
-    const uint64_t totalFrames = (uint64_t)drmp3_get_pcm_frame_count(mp3);
+    } guard{mp3, wav};
+    const uint32_t sr = wav ? wav->sampleRate() : mp3->sampleRate;
+    const uint32_t ch = wav ? 2 : mp3->channels;   // WavReader always gives stereo
+    const uint64_t totalFrames =
+        wav ? wav->frames() : (uint64_t)drmp3_get_pcm_frame_count(mp3);
     if (!sr || ch < 1 || ch > 2 || !totalFrames) return 0;
-    drmp3_seek_to_pcm_frame(mp3, 0);
+    if (mp3) drmp3_seek_to_pcm_frame(mp3, 0);
     const double duration = (double)totalFrames / (double)sr;
 
     reapFinishedAutoStreams();
     std::lock_guard<VitaLwMutex> lock(g_streamCtrlMutex);
     const size_t slot = pickStreamSlotLocked();
     if (!slot || g_nextStreamHandle == std::numeric_limits<int>::max()) {
-        logf("[audio-stream] no free stream slots for MP3 path=%s\n", path.c_str());
+        logf("[audio-stream] no free stream slots for MP3/WAV path=%s\n", path.c_str());
         return 0;
     }
     StreamRing &ring = g_streamRings[slot];
@@ -1472,6 +1549,7 @@ static int admitMp3Stream(drmp3 *mp3, const std::string &path,
     st.handle = newHandle;
     st.decoder = nullptr;
     st.mp3Decoder = mp3;
+    st.wavDecoder = wav;
     st.autoReclaim = autoReclaim;
     st.sourcePath = path;
     st.preparedPath = prepared;
@@ -1508,6 +1586,7 @@ static int admitMp3Stream(drmp3 *mp3, const std::string &path,
     ring.handle.store(newHandle, std::memory_order_release);
 
     guard.p = nullptr;
+    guard.w = nullptr;
     if (outInfo) {
         outInfo->sampleRate = (int)sr;
         outInfo->channels = (int)ch;
@@ -1516,8 +1595,8 @@ static int admitMp3Stream(drmp3 *mp3, const std::string &path,
         outInfo->loopLengthFrames = 0;
         outInfo->duration = duration;
     }
-    logf("[audio-stream] open MP3 id=%d path=%s bytes=%u sr=%u ch=%u dur=%.2fs\n",
-         newHandle, path.c_str(), (unsigned)sourceBytes, sr, ch, duration);
+    logf("[audio-stream] open %s id=%d path=%s bytes=%u sr=%u ch=%u dur=%.2fs\n",
+         wav ? "WAV" : "MP3", newHandle, path.c_str(), (unsigned)sourceBytes, sr, ch, duration);
     return newHandle;
 }
 
@@ -1526,9 +1605,14 @@ void prepareStream(host::VorbisOpen &job) {
 }
 
 int finishStream(host::VorbisOpen &job, const std::string &path, StreamInfo *outInfo) {
-    if (!job.decoder || !init()) return 0;
+    if (!job.ready() || !init()) return 0;
     reapFinishedAutoStreams();
     const std::string kind = job.memory.empty() ? "(direct)" : "(memory)";
+    if (WavReader *wav = job.wav) {
+        job.wav = nullptr;
+        return admitPlainStream(nullptr, wav, path, kind, std::move(job.memory),
+                                job.sourceBytes, outInfo);
+    }
     stb_vorbis *decoder = job.decoder;
     job.decoder = nullptr;
     return admitStream(decoder, path, kind, std::move(job.memory), job.sourceBytes, outInfo);
@@ -1549,23 +1633,20 @@ int createStream(const std::string &path, StreamInfo *outInfo) {
         if (isMp3Ext) {
             const std::string resolved = host::resolvePath(path);
             if (host::FileData *fd = host::readFile(path)) {
-                if (fd->size <= kStreamMemoryMaxBytes) {
+                if (fd->size <= kStreamMemoryMaxBytes && vita_mem::canAlloc(fd->size)) {
                     std::vector<uint8_t> mem(fd->data, fd->data + fd->size);
                     host::freeFile(fd);
                     drmp3 *mp3 = new (std::nothrow) drmp3{};
                     if (mp3 && drmp3_init_memory(mp3, mem.data(), mem.size(), nullptr)) {
                         const size_t n = mem.size();
-                        return admitMp3Stream(mp3, path, "(memory)", std::move(mem), n, outInfo);
+                        return admitPlainStream(mp3, nullptr, path, "(memory)", std::move(mem), n, outInfo);
                     }
                     delete mp3;
                 } else {
                     const size_t n = fd->size;
                     host::freeFile(fd);
-                    drmp3 *mp3 = new (std::nothrow) drmp3{};
-                    if (mp3 && drmp3_init_file(mp3, resolved.c_str(), nullptr)) {
-                        return admitMp3Stream(mp3, path, resolved, {}, n, outInfo);
-                    }
-                    delete mp3;
+                    if (drmp3 *mp3 = mp3_file::open(std::unique_ptr<WakeFile>(host::openWakeFile(path))))
+                        return admitPlainStream(mp3, nullptr, path, resolved, {}, n, outInfo);
                 }
             }
             return 0;
@@ -1586,6 +1667,11 @@ int createStream(const std::string &path, StreamInfo *outInfo) {
                 return admitStream(memDec, path, "(memory)",
                                    std::move(memBytes), n, outInfo);
             }
+            if (WavReader *wav = WavReader::openMemory(memBytes.data(), memBytes.size())) {
+                const size_t n = memBytes.size();
+                return admitPlainStream(nullptr, wav, path, "(memory)",
+                                        std::move(memBytes), n, outInfo);
+            }
             memBytes.clear();
         }
 
@@ -1594,6 +1680,9 @@ int createStream(const std::string &path, StreamInfo *outInfo) {
         if (sourceBytes > kStreamMemoryMaxBytes) {
             if (auto *direct = host::openVorbisStream(path, sourceBytes))
                 return admitStream(direct, path, "(direct)", {}, sourceBytes, outInfo);
+            // Before the MP3 fallback below, which copies the whole track.
+            if (WavReader *wav = host::openWavStream(path, sourceBytes))
+                return admitPlainStream(nullptr, wav, path, "(direct)", {}, sourceBytes, outInfo);
         }
 
         std::string prepared;
@@ -1617,11 +1706,8 @@ int createStream(const std::string &path, StreamInfo *outInfo) {
         if (!decoder) {
             // stb_vorbis_open_file owns f even on failure (close_on_free=1).
             // Fallback: try MP3 in case an encrypted/renamed track is MP3.
-            drmp3 *mp3 = new (std::nothrow) drmp3{};
-            if (mp3 && drmp3_init_file(mp3, prepared.c_str(), nullptr)) {
-                return admitMp3Stream(mp3, path, prepared, {}, sourceBytes, outInfo);
-            }
-            delete mp3;
+            if (drmp3 *mp3 = mp3_file::open(prepared))
+                return admitPlainStream(mp3, nullptr, path, prepared, {}, sourceBytes, outInfo);
             logf("[audio-stream] open FAILED path=%s prepared=%s error=%d\n",
                  path.c_str(), prepared.c_str(), error);
             return 0;
@@ -1643,10 +1729,14 @@ int createMemoryStream(std::vector<uint8_t> &&bytes, const std::string &label,
             return admitStream(decoder, label, "(memory)", std::move(bytes), n,
                                outInfo);
         }
+        if (WavReader *wav = WavReader::openMemory(bytes.data(), bytes.size())) {
+            const size_t n = bytes.size();
+            return admitPlainStream(nullptr, wav, label, "(memory)", std::move(bytes), n, outInfo);
+        }
         drmp3 *mp3 = new (std::nothrow) drmp3{};
         if (mp3 && drmp3_init_memory(mp3, bytes.data(), bytes.size(), nullptr)) {
             const size_t n = bytes.size();
-            return admitMp3Stream(mp3, label, "(memory)", std::move(bytes), n, outInfo);
+            return admitPlainStream(mp3, nullptr, label, "(memory)", std::move(bytes), n, outInfo);
         }
         delete mp3;
         logf("[audio-stream] memory open FAILED label=%s bytes=%u error=%d\n",
@@ -1655,8 +1745,11 @@ int createMemoryStream(std::vector<uint8_t> &&bytes, const std::string &label,
     } catch (...) { return 0; }
 }
 
+// Closing waits for a decode or a card read under way: 45-537 ms on the Vita,
+// in the middle of a map. The decoder thread does it, unless slots run low.
 void closeStream(int stream) {
     size_t slot = 0;
+    bool later = false;
     std::string closedPath;
     {
         std::lock_guard<VitaLwMutex> lock(g_streamCtrlMutex);
@@ -1671,11 +1764,20 @@ void closeStream(int stream) {
         ring.playing.store(0u, std::memory_order_release);
         ring.wantPlaying.store(0u, std::memory_order_release);
         ring.handle.store(0, std::memory_order_release);
+        size_t room = 0;
+        for (size_t i = 1; i < kMaxStreamSlots; ++i)
+            if (!g_streams[i].closing && g_streams[i].handle == 0) ++room;
+        later = st.closeHere = room >= 6 && g_streamWakeSema >= 0 &&
+                               g_running.load(std::memory_order_acquire);
     }
     logf("[audio-stream] close id=%d path=%s\n", stream, closedPath.c_str());
+    if (later) sceKernelSignalSema(g_streamWakeSema, 1);
+    else finishClose(g_streams[slot]);
+}
 
+namespace {
+void finishClose(StreamStore &st) {
     // Wait for any in-flight decode on THIS slot only (never nested with ctrl lock).
-    StreamStore &st = g_streams[slot];
     {
         std::lock_guard<VitaAtomicMutex> dlk(st.decMu);
         closeStreamDecoder(st);
@@ -1696,6 +1798,7 @@ void closeStream(int stream) {
         st.closing = false;
     }
 }
+} // namespace
 
 void playStream(int stream, bool loop, float volume, double offsetSeconds) {
     uint64_t frame = 0;

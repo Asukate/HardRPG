@@ -1,6 +1,9 @@
 #pragma once
 
+#include "quiet_bytes.h"
+#include "shared_bytes.h"
 #include "dom_shim.h"
+#include <cmath>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -40,6 +43,9 @@ struct Stats {
     uint64_t fillRectUs = 0;
     uint64_t clearRectUs = 0;
     uint64_t drawImageUs = 0;
+    uint64_t windowBackUs = 0;   // window backgrounds and tints on the CPU
+    uint64_t glyphUs = 0;        // letters drawn into a font sheet
+    uint64_t outlineUs = 0;      // their outlines
 
     // Batched sprite draws (drawImageBatch): items, batches, GPU draw calls.
     uint64_t batchItems = 0;
@@ -60,7 +66,32 @@ struct DrawItem {
     float m[6] = {1, 0, 0, 1, 0, 0};
     float alpha = 1;
     dom::Gco gco = dom::Gco::SOURCE_OVER;
+    bool smooth = false;    // sample between pixels, see smoothScaling
+    uint32_t tint = 0xFFFFFF;   // 0xRRGGBB the picture's colours are multiplied by
 };
+
+// Whether the 2x2 part of a transform changes an image's size or turns it.
+inline bool resizes(float a, float b, float c, float d) {
+    const auto unit = [](float v) { return std::fabs(std::fabs(v) - 1.f) < 1e-3f; };
+    const auto none = [](float v) { return std::fabs(v) < 1e-3f; };
+    return !(unit(a) && unit(d) && none(b) && none(c));
+}
+
+// Whether a scaled image is filtered. A browser always does; here it is an
+// image drawn whole and enlarged (light maps) or drawn whole under a transform
+// that scales or turns it (Pixi's sprites: it clears imageSmoothingEnabled for
+// textures that ask for hard pixels), and any scaling on a context that asks
+// for imageSmoothingQuality "high". Parts of tile and window sheets keep hard
+// pixels.
+inline bool smoothScaling(const dom::CanvasStyle &s, const dom::Canvas *src,
+                          int sx, int sy, int sw, int sh, int dw, int dh) {
+    if (!s.imageSmoothingEnabled) return false;
+    const bool turned = s.hasTransform && resizes(s.m00, s.m01, s.m10, s.m11);
+    if (sw == dw && sh == dh && !turned) return false;
+    if (s.imageSmoothingQuality == "high") return true;
+    return sx == 0 && sy == 0 && sw == src->width && sh == src->height &&
+           (turned || (dw >= sw && dh >= sh));
+}
 
 // One additive radial light (white -> color1 at brightness -> black at r1)
 // drawn into a cleared lightmask canvas in a single GPU pass.
@@ -92,11 +123,18 @@ struct TextRun {
     int dirtyY0 = 0, dirtyY1 = 0;
 };
 
+// The stored part of a picture tile, in pixels from its corner (w or h 0: the
+// tile is blank). See tile_boxes.h.
+struct TileBox {
+    int x = 0, y = 0, w = 0, h = 0;
+    uint8_t blocks = 0;   // gpu_blocks.h format; 0: plain pixels
+};
 struct PrepackedTile {
     int tw = 0;
     int th = 0;
+    TileBox box;
     uint8_t texFmt = 0;
-    std::vector<uint8_t> packed16;
+    std::vector<uint8_t> packed16;   // the pixels (or GPU blocks) of `box`
 };
 
 class Backend {
@@ -111,21 +149,34 @@ public:
     // CPU pixels (it fills its texture itself). CPU paths still get a zeroed
     // buffer through syncToCpu() when they need one.
     virtual bool lazyBlankCanvases() { return false; }
+    // The scene being built will draw this picture. A backend that dropped its
+    // texture may bring it back now; restoreAheadEnd() calls off what is left.
+    virtual void restoreAhead(dom::Canvas *c) {}
+    virtual void restoreAheadEnd() {}
     // A freshly decoded image has been uploaded successfully. Backends may
     // replace its CPU pixels with an exact, restorable representation.
-    // When encodedData/encodedSize are provided, the original compressed image
-    // bytes can be retained directly without re-running zlib deflate on raw RGBA.
-    virtual void imageDecoded(dom::Canvas *c, const uint8_t *encodedData = nullptr,
-                              size_t encodedSize = 0) {}
+    // When the original compressed image bytes are given, they are kept (shared,
+    // not copied) without running zlib deflate on raw RGBA.
+    virtual void imageDecoded(dom::Canvas *c, const SharedBytes &encoded = SharedBytes()) {}
     // Upload a decoded image that was already classified and packed to 16-bit
     // on a worker thread, avoiding main-thread scan/pack overhead.
     // Optional texW/texH (< c->width/c->height) store a downscaled GPU texture
     // while keeping the canvas's logical dimensions unchanged.
     virtual bool uploadPrepackedImage(dom::Canvas *c, uint8_t texFmt,
                                       const uint8_t *packed16, size_t packedBytes,
-                                      const uint8_t *encodedData, size_t encodedSize,
+                                      const SharedBytes &encoded,
                                       int texW = 0, int texH = 0) {
         return false;
+    }
+    // Same as uploadPrepackedImage, but transfers ownership of the packed 16-bit
+    // buffer so threaded GPU backends can enqueue the upload asynchronously on
+    // the render thread without stalling the main thread behind vglSwapBuffers.
+    virtual bool uploadPrepackedImageMove(dom::Canvas *c, uint8_t texFmt,
+                                          Bytes &&packed16,
+                                          const SharedBytes &encoded,
+                                          int texW = 0, int texH = 0) {
+        return uploadPrepackedImage(c, texFmt, packed16.data(), packed16.size(),
+                                    encoded, texW, texH);
     }
     // Upload a large tiled image whose 512x512 16-bit tiles were already
     // decoded, premultiplied, classified, and packed on a worker thread.
@@ -133,7 +184,12 @@ public:
     virtual bool uploadPrepackedTiledImage(dom::Canvas *c, int w, int h,
                                            int tileSize, int cols, int rows,
                                            std::vector<PrepackedTile> &tiles,
-                                           std::vector<uint8_t> &encoded) {
+                                           const SharedBytes &encoded,
+                                           const SharedBytes &backup = SharedBytes()) {
+        return false;
+    }
+    // Keep a big image as its PNG bytes; it gets tiles when first drawn.
+    virtual bool deferEncodedImage(dom::Canvas *c, int w, int h, const SharedBytes &encoded) {
         return false;
     }
     // Big decoded images as a grid of tile textures, filled strip by strip
@@ -141,8 +197,7 @@ public:
     // premultiplied RGBA; strips never cross a tile row. A backend without
     // tiling returns false from begin and the image is decoded whole.
     virtual bool beginTiledImage(dom::Canvas *c, int w, int h,
-                                 const uint8_t *encodedData = nullptr,
-                                 size_t encodedSize = 0) { return false; }
+                                 const SharedBytes &encoded = SharedBytes()) { return false; }
     virtual bool tiledImageRows(dom::Canvas *c, int y, int n,
                                 const dom::RGBA *rows) { return false; }
     virtual bool endTiledImage(dom::Canvas *c, bool ok) { return false; }
@@ -153,6 +208,13 @@ public:
                           int sx, int sy, int sw, int sh,
                           int br, int bg, int bb, int ba,
                           int tr, int tg, int tb, int tgray) {
+        return false;
+    }
+    // Draws an area of src recoloured by a matrix. m: rows for red, green and
+    // blue (three factors and a constant, 0..1 colours), then the opacity.
+    // Uses the canvas's blend mode, alpha and clip, not its transform.
+    virtual bool matrixBlit(dom::Canvas *dst, const dom::Canvas *src,
+                            const float *from, const int *to, const float *m) {
         return false;
     }
     // A CPU putImageData just replaced every pixel of `c`. A backend may turn
@@ -208,6 +270,8 @@ public:
     // Draw the longest leading run of items the GPU can take in one go
     // (same pixels as drawImage per item, fewer GL draws). Returns how many
     // items it drew; 0 means the first item needs the ordinary path.
+    // Touching quads never draw a shared pixel twice, at any offset.
+    virtual bool exactQuadEdges() const { return false; }
     virtual size_t drawImageRun(dom::Canvas *dst, const DrawItem *items, size_t n) { return 0; }
     // Clear a list of rectangles and draw a run of items inside a single target
     // pass (max 1 FBO scene regardless of dirty-rect count). Returns true when
@@ -223,6 +287,11 @@ public:
     // in a single target pass. Returns false if unsupported (caller falls back).
     virtual bool drawRadialLightBatch(dom::Canvas *dst, float bgR, float bgG, float bgB,
                                       const RadialLightItem *items, size_t n) { return false; }
+    // Textured triangles: x, y in canvas pixels, u, v in source pixels, three
+    // vertices each. Uses the canvas's alpha, blend mode and clip.
+    virtual bool drawTriangles(dom::Canvas *dst, const dom::Canvas *src, const float *xyuv, size_t verts) {
+        return false;
+    }
 };
 
 void setBackend(Backend *backend);
@@ -230,8 +299,11 @@ Backend *backend();
 // Called after each GPU->CPU readback (full sync or getImageData), with its size
 // and duration, so the runtime can log who asked for it.
 void setReadbackObserver(void (*fn)(int w, int h, double ms, bool full));
-void syncToCpu(dom::Canvas *c);
+bool syncToCpu(dom::Canvas *c);
 uint32_t nativeTexture(dom::Canvas *c);
+// Main thread, before canvases are shown: does what repaints left out
+// (canvas2d_repaint.inc). Nothing on the render thread.
+void finishRepaints();
 float nativeTextureScale(dom::Canvas *c);
 
 void init();
@@ -255,14 +327,36 @@ void clearAndDrawImageBatch(dom::Canvas *dst, const ClearRect *clears, size_t cl
                             const DrawItem *items, size_t n);
 bool drawRadialLightBatch(dom::Canvas *dst, float bgR, float bgG, float bgB,
                           const RadialLightItem *items, size_t n);
+// Textured triangles (Spine, meshes) under the canvas's transform, as x, y and
+// u, v in source pixels. False: nothing drawn, the caller draws them itself.
+bool drawTriangles(dom::Canvas *dst, const dom::Canvas *src, const float *xyuv, size_t verts);
 // Off: every item goes through drawImage (no GPU runs), for comparisons.
 void setBatchRuns(bool on);
+void setGroupAdditive(bool on);   // additive draws put together by picture, see additive_runs.h
+void setFewGlyphs(bool on);   // off: a fallback font is always read whole
+void setTrimDraws(bool on);   // image_coverage.h
+void setFastPixels(bool on);   // paths and light maps drawn on the CPU, a row at a time
+void setOutlineEdge(bool on); // an outline's scratch sheet has no edge pixels to spread
+void setLazyGlyphs(bool on);  // a font size's letters drawn when first used
+void setFastTone(bool on);    // adjustTone eight pixels at a time, and windowBack
+bool windowBack(dom::Canvas *dst, dom::Canvas *skin, int q, double r, double g, double b);
+void setPlainPaths(bool on);   // a path filled with a one-colour pattern is filled with that colour
+void setRepeatPixels(bool on); // light maps: opaque multiply in blocks, equal pixels blended once
+void setWebglMultiply(bool on); // textures Pixi draws into multiply as in WebGL
+void setRedrawnTextures(bool on); // textures drawn into every frame go to the GPU, see dom::gpuSized
+void drawnInto(dom::Canvas *c, int frame); // Pixi starts drawing into this texture
+void setClipSources(bool on);   // draws are cut to what their source has
+void setLazyBlankAll(bool on);  // defer CPU pixel allocation on blank canvases of any size
+bool lazyBlankAll();
 // Backends count each GL draw a run issues.
 void noteBatchGlDraw();
 void putImageData(dom::Canvas *c, const uint8_t *rgba, int x, int y, int w, int h);
 void getImageData(dom::Canvas *c, int x, int y, int w, int h, uint8_t *out);
 // Bitmap.adjustTone(r, g, b) on the whole canvas (same pixels as the ImageData loop).
 void adjustTone(dom::Canvas *c, double r, double g, double b);
+// Clears every pixel whose alpha is under `cut`: what a getImageData, loop,
+// putImageData over the whole canvas leaves, without the two copies.
+void cutAlpha(dom::Canvas *c, int cut);
 // Bitmap.rotateHue(offset) on the whole canvas in-place (avoids getImageData/putImageData).
 void rotateHue(dom::Canvas *c, double offset);
 // One exact straight pixel (0xRRGGBBAA) without an ImageData; false when the
@@ -270,6 +364,9 @@ void rotateHue(dom::Canvas *c, double offset);
 bool exactPixel(dom::Canvas *c, int x, int y, uint32_t *rgba);
 // Single-pass MV Sprite._executeTint: copies src(sx,sy,sw,sh) into dst(0,0,sw,sh)
 // applying optional tone (tr,tg,tb,tgray) and source-atop blend color (br,bg,bb,ba).
+// from, to: x, y, width, height; `from` may lie between pixels, up to one
+// pixel outside the source. m: see Backend::matrixBlit.
+void matrixBlit(dom::Canvas *dst, const dom::Canvas *src, const float *from, const int *to, const float *m);
 void tintBlit(dom::Canvas *dst, const dom::Canvas *src,
               int sx, int sy, int sw, int sh,
               int br, int bg, int bb, int ba,
@@ -278,6 +375,11 @@ void tintBlit(dom::Canvas *dst, const dom::Canvas *src,
 // Text: game fonts are TTF files loaded from disk; each canvas lazily builds
 // a stb_truetype atlas cache keyed by (fontFile, size, style).
 void loadFont(const std::string &family, const std::string &ttfPath);
+// The family is read from its file when a text first uses it.
+void declareFont(const std::string &family, const std::string &path);
+// Fonts of dir/gamefont.css: loads GameFont, declares the others. True when
+// GameFont is usable.
+bool loadCssFonts(const std::string &dir);
 bool isFontLoaded(const std::string &family);
 // A font file tried, in order of adding, for characters the game's fonts
 // lack (read only when first needed).
@@ -345,5 +447,9 @@ bool parseColorStrict(const std::string &spec, dom::RGBA &out);
 bool validFilter(const std::string &spec);
 bool parseColor(const std::string &spec, uint8_t &r, uint8_t &g, uint8_t &b,
                 uint8_t &a);
+
+// Release idle fallback TTF buffers under memory pressure (reclaim hook).
+// Already-rasterized glyphs stay in the atlas; buffers reload on demand.
+size_t trimFallbackFonts(size_t wantBytes);
 
 } // namespace canvas2d

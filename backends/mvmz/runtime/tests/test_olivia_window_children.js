@@ -28,7 +28,7 @@ Window.prototype.update = function() {
 };
 const prior = Window.prototype.update;
 const srcLet = fn => String(fn).replace(/\s+/g, '');
-vm.runInNewContext(source.slice(from, to), { Sprite, Window, Olivia, srcLet });
+vm.runInNewContext(source.slice(from, to), { Sprite, Window, Olivia, srcLet, window: {} });
 assert.notEqual(Window.prototype.update, prior);
 const w = new Window();
 function check(fields, expected) {

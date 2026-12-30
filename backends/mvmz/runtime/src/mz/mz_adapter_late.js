@@ -157,15 +157,25 @@ try {
         .then(() => log("localforage driver := vitaMzFiles"));
 })();
 
-// FontFace state-machine stub: the real raster font is provided by the
-// runtime (canvas2d loadFont under the MZ family name). This only lets
-// FontManager.startLoading resolve instead of throwing.
+// FontFace: hands the file to the native canvas, which reads it when a text
+// first uses the family. The main and number fonts are already loaded by the
+// native boot. A missing file only logs: the text then uses the main font.
 G.FontFace = function(family, source) {
-    this.family = family;
+    this.family = String(family).replace(/^['"]|['"]$/g, "");
     this.source = source;
-    this.status = "loaded";
+    this.status = "unloaded";
 };
-G.FontFace.prototype.load = function() { return Promise.resolve(this); };
+G.FontFace.prototype.load = function() {
+    const url = /url\(\s*(['"]?)(.*?)\1\s*\)/.exec(String(this.source));
+    if (url && G.__hrpgDeclareFont) {
+        let file = url[2];
+        try { file = decodeURIComponent(file); } catch (e) {}
+        if (!G.__hrpgDeclareFont(this.family, file)) log("font file missing: " + file);
+    }
+    this.status = "loaded";
+    this.loaded = Promise.resolve(this);
+    return this.loaded;
+};
 if (document.fonts && !document.fonts.add) {
     document.fonts.add = function() {};
     log("document.fonts.add stubbed");
@@ -328,8 +338,43 @@ function _wlVisibleStrips(idx, count, rects, maxStrips) {
     }
     return cur;
 }
+// Stock MZ cuts the client area (cursor, contents) to the window's inner
+// rectangle with a filter area, which the canvas renderer ignores: the row
+// after the last one showed in the bottom padding of every list.
+const clientAreaRender = function(renderer) {
+    const w = this.parent;
+    const stock = Object.getPrototypeOf(this).renderCanvas;
+    const cs = w && w._contentsSprite, bm = cs && cs.bitmap;
+    if (!w || !w._isWindow || !this.visible || !(w.innerWidth > 0) || !(w.innerHeight > 0) ||
+        !(w.origin.x !== 0 || w.origin.y !== 0 ||
+          (bm && (bm.width > w.innerWidth || bm.height > w.innerHeight)))) {
+        stock.call(this, renderer);
+        return;
+    }
+    const ctx = ctxOf(renderer);
+    const wt = this.worldTransform;
+    if (window.__hrpgDrawFlush) window.__hrpgDrawFlush();
+    ctx.save();
+    ctx.setTransform(wt.a, wt.b, wt.c, wt.d, wt.tx, wt.ty);
+    ctx.beginPath();
+    ctx.rect(w.origin.x, w.origin.y, w.innerWidth, w.innerHeight);
+    ctx.clip();
+    stock.call(this, renderer);
+    if (window.__hrpgDrawFlush) window.__hrpgDrawFlush();
+    ctx.restore();
+};
+clientAreaRender.__hrpgBatchSafe = true;
+if (typeof Window === "function" && typeof Window.prototype._createClientArea === "function") {
+    const stockCreateClientArea = Window.prototype._createClientArea;
+    Window.prototype._createClientArea = function() {
+        stockCreateClientArea.apply(this, arguments);
+        if (this._clientArea) this._clientArea.renderCanvas = clientAreaRender;
+    };
+}
 function _wlNeedsClip(w) {
     if (w._openness < 255) return true;
+    // The client area cuts itself; back and frame never leave the window.
+    if (w._clientArea && w._clientArea.renderCanvas === clientAreaRender) return false;
     if (w.origin && (w.origin.x !== 0 || w.origin.y !== 0)) return true;
     const cs = w._contentsSprite;
     if (cs && cs.bitmap && (cs.bitmap.width > w.width || cs.bitmap.height > w.height)) return true;
@@ -356,7 +401,11 @@ WindowLayer.prototype.renderCanvas = function(renderer) {
         }
     }
     let overlaps = false;
-    for (let i = 0; i < wins.length && !overlaps; i++) {
+    // VisuMZ Core Engine can turn window masking off (its default): windows
+    // then blend over each other, and what is behind one stays visible
+    // (Clinical Trial's button help behind the empty help window).
+    const masking = typeof this.isMaskingEnabled !== "function" || this.isMaskingEnabled();
+    for (let i = 0; masking && i < wins.length && !overlaps; i++) {
         const ax0 = rects[i * 4], ay0 = rects[i * 4 + 1], ax1 = rects[i * 4 + 2], ay1 = rects[i * 4 + 3];
         for (let j = i + 1; j < wins.length; j++) {
             if (ax0 < rects[j * 4 + 2] && ax1 > rects[j * 4] &&
@@ -512,9 +561,10 @@ WindowLayer.prototype.render = function(renderer) {
 
 // --- MZ Canvas scene snapshot & transition lifetime -----------------------
 // MZ Bitmap.snap expects PIXI.RenderTexture+renderer.extract.canvas(), which
-// CanvasRenderer does not implement. Reuse the last *presented* frame instead
-// of allocating a temporary render texture/FBO (also saves peak memory during
-// Menu/Name scene changes). This is one frame old at most.
+// CanvasRenderer does not implement. Draw the scene once more on the screen's
+// canvas and copy that, instead of allocating a temporary render texture/FBO
+// (also saves peak memory during Menu/Name scene changes). The last presented
+// frame would not do: the game has just hidden what the menu must not show.
 if (typeof Bitmap !== "undefined" && typeof Bitmap.snap === "function") {
     const stockSnap = Bitmap.snap;
     let reusableBgSnap = null;
@@ -526,6 +576,8 @@ if (typeof Bitmap !== "undefined" && typeof Bitmap.snap === "function") {
             ? targetBitmap : new Bitmap(w, h);
         const view = renderer.view || Graphics._canvas;
         if (stage && view && view.width > 0 && view.height > 0) {
+            try { renderer.render(stage); }
+            catch (e) { log("Bitmap.snap: last frame kept, " + e); }
             const ctx = bitmap.context;
             ctx.save();
             ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -556,7 +608,62 @@ if (typeof Bitmap !== "undefined" && typeof Bitmap.snap === "function") {
             this._backgroundBitmap = Bitmap.snap(this._scene, reusableBgSnap);
         };
     }
-    log("Bitmap.snap := Canvas last-frame copy (reusable FBO)");
+    log("Bitmap.snap := Canvas scene copy (reusable FBO)");
+}
+
+// Menu backgrounds: stock MZ (and VisuMZ, which adds a strength setting) puts
+// a PIXI BlurFilter on the snapshot of the last scene. The canvas renderer has
+// no filters, so make the blurred picture once when the menu starts. Two
+// rounds of a 5-tap average across and down, with taps b and a pixels apart,
+// have the same spread as Pixi's four Gaussian passes (0.4176 * strength^2).
+// The snapshot itself stays sharp for scenes that show it without the filter;
+// the blurred copy goes with its scene (releaseMzSceneCanvases).
+function blurAverage(ctx, src, w, h, dx, dy) {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = "copy";
+    ctx.globalAlpha = 1;
+    ctx.drawImage(src, 0, 0, w, h, 0, 0, w, h);
+    ctx.globalCompositeOperation = "source-over";
+    const taps = [-1, 1, -2, 2];
+    for (let i = 0; i < 4; i++) {
+        ctx.globalAlpha = 1 / (i + 2);
+        ctx.drawImage(src, 0, 0, w, h, taps[i] * dx, taps[i] * dy, w, h);
+    }
+    ctx.restore();
+}
+if (typeof Scene_Base === "function" && typeof SceneManager !== "undefined" &&
+    typeof Scene_Base.prototype.start === "function" && !G.__hrpgNoMenuBlur) {
+    const stockSceneStart = Scene_Base.prototype.start;
+    Scene_Base.prototype.start = function() {
+        const r = stockSceneStart.apply(this, arguments);
+        const sp = this._backgroundSprite, snap = SceneManager._backgroundBitmap;
+        const f = this._backgroundFilter;
+        if (sp && snap && f && sp.bitmap === snap && sp.filters && sp.filters.indexOf(f) >= 0 &&
+            f instanceof PIXI.filters.BlurFilter && f.enabled !== false) {
+            const t = 0.2088 * f.blur * f.blur;
+            const b = Math.round(Math.sqrt(t * 0.69));
+            const a = Math.round(Math.sqrt(Math.max(0, t - b * b)));
+            const src = snap._canvas || snap.canvas, w = snap.width, h = snap.height;
+            if (b > 0 && src && w > 0 && h > 0) {
+                const out = new Bitmap(w, h), ctx = out.context;
+                const tmp = document.createElement("canvas");
+                tmp.width = w; tmp.height = h;
+                const tctx = tmp.getContext("2d");
+                blurAverage(tctx, src, w, h, b, 0);
+                blurAverage(ctx, tmp, w, h, 0, b);
+                if (a > 0) {
+                    blurAverage(tctx, out.canvas, w, h, a, 0);
+                    blurAverage(ctx, tmp, w, h, 0, a);
+                }
+                if (typeof tmp.__hrpgRelease === "function") tmp.__hrpgRelease();
+                out.baseTexture.update();
+                sp.bitmap = out;
+            }
+        }
+        return r;
+    };
+    log("menu background blur on");
 }
 
 // The existing native bridge recognizes __vitaSceneGcPending at the end of a
@@ -631,48 +738,9 @@ if (typeof ImageManager !== "undefined" && typeof ImageManager.clear === "functi
     log("ImageManager.clear := bounded LRU (" + (IMG_LRU_MAX_PIXELS / 1e6) + "Mpx)");
 }
 
-// Cache recent parsed Map JSON objects in memory so closing Pause or stepping
-// back through a door skips SD card re-read and JSON re-parse.
-if (typeof DataManager !== "undefined" && typeof DataManager.loadMapData === "function" &&
-    !DataManager.__vitaMapCache) {
-    DataManager.__vitaMapCache = true;
-    const stockLoadMap = DataManager.loadMapData;
-    const stockOnLoad = DataManager.onLoad;
-    const mapCache = new Map();
-    const MAP_CACHE_LIMIT = 4;
-    let pendingMapId = 0;
-    DataManager.loadMapData = function(mapId) {
-        if (mapId > 0) {
-            const cached = mapCache.get(mapId);
-            if (cached) {
-                mapCache.delete(mapId);
-                mapCache.set(mapId, cached);
-                window.$dataMap = cached;
-                pendingMapId = 0;
-                return;
-            }
-            pendingMapId = mapId;
-        } else {
-            pendingMapId = 0;
-        }
-        return stockLoadMap.apply(this, arguments);
-    };
-    if (typeof stockOnLoad === "function") {
-        DataManager.onLoad = function(object) {
-            const r = stockOnLoad.apply(this, arguments);
-            if (object && object === window.$dataMap && pendingMapId > 0) {
-                if (mapCache.has(pendingMapId)) mapCache.delete(pendingMapId);
-                mapCache.set(pendingMapId, object);
-                while (mapCache.size > MAP_CACHE_LIMIT) {
-                    mapCache.delete(mapCache.keys().next().value);
-                }
-                pendingMapId = 0;
-            }
-            return r;
-        };
-    }
+// Recent maps stay parsed in memory (rpg_update_helpers.js).
+if (window.__hrpgInstallMapCache && window.__hrpgInstallMapCache(4))
     log("DataManager.loadMapData := 4-map in-memory LRU cache");
-}
 
 function releaseMzSceneCanvases(node, depth) {
     if (!node || depth > 8 || node.__hrpgStashed) return;
@@ -718,7 +786,7 @@ if (typeof SceneManager !== "undefined" &&
             }
             this._scene = null;
             this.__vitaSceneGcWaiting = true;
-            G.__vitaSceneGcPending = true;
+            G.__vitaSceneGcPending = oldName + ">" + nextName;
             log("MZ scene-gc armed " + oldName + " -> " + nextName);
             return;
         }
@@ -999,6 +1067,12 @@ function installPostPluginMzHooks() {
         const rbSrc = Function.prototype.toString.call(origRb).replace(/\s+/g, "");
         if (rbSrc.indexOf("tilingSprite.setFrame(0,96,96,96)") !== -1 &&
             rbSrc.indexOf("sprite.setColorTone(this._colorTone)") !== -1) {
+            // A plugin's own Bitmap.blt keeps being asked.
+            const plainBlt = typeof Bitmap === "function" &&
+                Function.prototype.toString.call(Bitmap.prototype.blt).replace(/\s+/g, "") ===
+                'function(source,sx,sy,sw,sh,dx,dy,dw,dh){dw=dw||sw;dh=dh||sh;try{constimage=source._canvas||source._image;' +
+                'this.context.globalCompositeOperation="source-over";this.context.drawImage(image,sx,sy,sw,sh,dx,dy,dw,dh);' +
+                'this._baseTexture.update();}catch(e){//}}';
             Window.prototype._refreshBack = function() {
                 const m = this._margin;
                 const w = Math.max(0, this._width - m * 2);
@@ -1035,16 +1109,26 @@ function installPostPluginMzHooks() {
                 const bm = new Bitmap(w, h);
                 const cv = bm._canvas || bm.__canvas;
                 if (cv && typeof cv.__hrpgSetPreferCpu === "function") cv.__hrpgSetPreferCpu(true);
-                bm.blt(skin, 0, 0, 95, 95, 0, 0, w, h);
-                for (let y = 0; y < h; y += 96) {
-                    const dh = Math.min(96, h - y);
-                    for (let x = 0; x < w; x += 96) {
-                        const dw = Math.min(96, w - x);
-                        bm.blt(skin, 0, 96, dw, dh, x, y, dw, dh);
+                // All of it in one pass over the pixels where the runtime can.
+                const inOne = cv && bm._context && plainBlt &&
+                    typeof bm._context.__hrpgWindowBack === "function" &&
+                    bm._context.__hrpgWindowBack(skin._canvas || skin._image, 95, t0, t1, t2);
+                if (inOne) {
+                    if (bm._baseTexture) bm._baseTexture.update();
+                } else {
+                    bm.blt(skin, 0, 0, 95, 95, 0, 0, w, h);
+                    for (let y = 0; y < h; y += 96) {
+                        const dh = Math.min(96, h - y);
+                        for (let x = 0; x < w; x += 96) {
+                            const dw = Math.min(96, w - x);
+                            bm.blt(skin, 0, 96, dw, dh, x, y, dw, dh);
+                        }
                     }
                 }
                 let bakedTone = true;
-                if (t0 !== 0 || t1 !== 0 || t2 !== 0) {
+                if (inOne) {
+                    // the tone is in it
+                } else if (t0 !== 0 || t1 !== 0 || t2 !== 0) {
                     const bctx = bm._context;
                     if (bctx && typeof bctx.__hrpgAdjustTone === "function") {
                         bctx.__hrpgAdjustTone(t0, t1, t2);
@@ -1486,6 +1570,23 @@ if (typeof Scene_Boot !== "undefined" && typeof Scene_Boot.prototype.start === "
         return text;
     };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
+
+// The game's main.js is not run here, but plugins may wrap its global `main`
+// (DKTools hooks main.onEffekseerLoad, #125). The boot code starts the game
+// through this object, so such a wrapper runs where it would on PC.
+if (typeof window.main === 'undefined') {
+    window.main = {
+        xhrSucceeded: true, loadCount: 0, numScripts: 0, error: null,
+        run: function() {},
+        eraseLoadingSpinner: function() {},
+        printError: function(name, message) { Graphics.printError(name, message); },
+        onEffekseerLoad: function() {
+            this.eraseLoadingSpinner();
+            SceneManager.run(Scene_Boot);
+        },
+        onEffekseerError: function() {}
+    };
+}
 
 log("late adapter installed");
 })();

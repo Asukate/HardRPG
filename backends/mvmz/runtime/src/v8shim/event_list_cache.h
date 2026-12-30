@@ -77,4 +77,68 @@ public:
                           it->packed.data(), it->packed.size()) == Z_OK && got == len;
     }
 };
+
+// The event lists of the last few maps as they are in the files, for the reads
+// that otherwise go to the card one by one, on the game's thread, while the
+// loading threads read the new map's pictures.
+class MapLists {
+public:
+    struct Map {
+        struct Part { uint32_t offset, length; size_t at; };
+        std::string path, bytes;
+        std::vector<Part> parts;      // in file order
+    };
+    // Any thread. False: nothing worth keeping, or no room.
+    static bool copy(Map &map, const std::string &path, const uint8_t *data, size_t n,
+                     const std::vector<double> &ranges, size_t budget) {
+        size_t all = 0;
+        for (size_t i = 1; i < ranges.size(); i += 2) all += (size_t)ranges[i];
+        if (!data || !all || all > budget || ranges.size() % 2) return false;
+        try {
+            map.parts.reserve(ranges.size() / 2);
+            map.bytes.reserve(all);
+            for (size_t i = 0; i < ranges.size(); i += 2) {
+                const size_t off = (size_t)ranges[i], len = (size_t)ranges[i + 1];
+                if (off > n || len > n - off || (i && off <= map.parts.back().offset)) return false;
+                map.parts.push_back({(uint32_t)off, (uint32_t)len, map.bytes.size()});
+                map.bytes.append((const char *)data + off, len);
+            }
+            map.path = path;
+            return true;
+        } catch (...) {
+            return false;             // the file is still there
+        }
+    }
+    // Takes the map in; the ones not loaded for longest go when all are over `budget`.
+    void add(Map &&map, size_t budget) {
+        forget(map.path);
+        size_t sum = map.bytes.size();
+        for (const Map &m : maps) sum += m.bytes.size();
+        while (!maps.empty() && sum > budget) {
+            sum -= maps.front().bytes.size();
+            maps.erase(maps.begin());
+        }
+        maps.push_back(std::move(map));
+    }
+    void forget(const std::string &path) {
+        for (size_t i = 0; i < maps.size(); ++i)
+            if (maps[i].path == path) { maps.erase(maps.begin() + i); return; }
+    }
+    void clear() { std::vector<Map>().swap(maps); }
+    size_t count() const { return maps.size(); }
+    bool read(const char *path, size_t off, size_t len, std::string &out) const {
+        for (const Map &m : maps) {
+            if (m.path != path) continue;
+            auto it = std::lower_bound(m.parts.begin(), m.parts.end(), off,
+                [](const Map::Part &p, size_t value) { return p.offset < value; });
+            if (it == m.parts.end() || it->offset != off || it->length != len) return false;
+            out.assign(m.bytes, it->at, len);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    std::vector<Map> maps;
+};
 } // namespace lazy_json

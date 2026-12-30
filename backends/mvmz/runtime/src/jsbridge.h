@@ -36,6 +36,9 @@ void pumpJobs(JSContext *ctx);
 // Best-effort name of the active RPG Maker scene (for boot/perf telemetry).
 // Returns empty when a packed title hides SceneManager in a closure.
 std::string currentSceneName(JSContext *ctx);
+#if defined(VITA) && defined(QUICKJS_ON_V8)
+void logLongRunMemory(JSContext *ctx, unsigned minute);
+#endif
 
 // Semantic state used by the opt-in hardware autoroute. This reads RPG Maker
 // state directly instead of guessing from host-frame timing, so it remains

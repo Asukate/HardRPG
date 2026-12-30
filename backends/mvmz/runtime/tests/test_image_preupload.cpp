@@ -8,14 +8,21 @@
 namespace {
 struct ProbeBackend final : canvas2d::Backend {
     bool allowUpload = true, badOrder = false;
-    int uploads = 0, decoded = 0;
+    int uploads = 0, decoded = 0, prepackCalls = 0;
+    size_t prepackBytes = 0;
     dom::Canvas *last = nullptr;
     uint32_t nativeTexture(dom::Canvas *c) override {
         uploads++; last = c; return allowUpload ? 1 : 0;
     }
-    void imageDecoded(dom::Canvas *c, const uint8_t *, size_t) override {
+    void imageDecoded(dom::Canvas *c, const SharedBytes &) override {
         if (!allowUpload || c != last || uploads <= decoded) badOrder = true;
         decoded++;
+    }
+    bool uploadPrepackedImage(dom::Canvas *, uint8_t, const uint8_t *p, size_t n,
+                              const SharedBytes &, int, int) override {
+        prepackCalls++;
+        prepackBytes = (p && n) ? n : 0;
+        return true;
     }
 };
 const unsigned char png[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 56, 145, 98, 212, 0, 0, 5, 53, 1, 223, 115, 98, 227, 219, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130};
@@ -67,11 +74,19 @@ int main() {
     const bool webpOk = webpWritten && evaluate(ctx, "var webpImage = new Image(); webpImage.src = __testImagePath;") &&
         backend.uploads == 3 && backend.decoded == 2 && !backend.badOrder && expectedPixels(backend.last);
     jsbridge::frame(ctx);
+    dom::Canvas dummyCanvas;
+    dummyCanvas.width = 4;
+    dummyCanvas.height = 4;
+    canvas2d::Bytes movedBuf;
+    movedBuf.alloc(32);
+    const bool moveOk = backend.uploadPrepackedImageMove(&dummyCanvas, 1, std::move(movedBuf), SharedBytes()) &&
+        backend.prepackCalls == 1 && backend.prepackBytes == 32;
     canvas2d::setBackend(nullptr);
     jsbridge::shutdownNativeMedia(ctx); JS_FreeContext(ctx); JS_FreeRuntime(rt);
     unlink(path.c_str()); rmdir(temp);
     if (!ok) { std::fprintf(stderr, "decoded image upload hook/pixel check failed\n"); return 4; }
     if (!webpOk) { std::fprintf(stderr, "WebP image under a PNG path failed\n"); return 5; }
+    if (!moveOk) { std::fprintf(stderr, "uploadPrepackedImageMove default forwarding failed\n"); return 6; }
     std::puts("image preupload: successful upload precedes hook; failed upload retains exact premultiplied pixels");
     return 0;
 }

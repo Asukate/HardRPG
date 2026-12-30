@@ -3,18 +3,27 @@
 #include "vita_render_thread.h"
 #include <zlib.h>
 #include "vita_shader_binary.h"
+#include "pattern_tiles.h"
+#include "triangle_clip.h"
 #include "canvas2d.h"
 #include "radial_light_bounds.h"
 #include "additive_layer.h"
 #include "canvas_backing.h"
+#include "canvas_park.h"
 #include "dom_shim.h"
 #include "host_iface.h"
+#include "text_queue.h"
 #include "tex16.h"
 #include "tile_textures.h"
+#include "picture_room.h"
 #include "pending_tiles.h"
+#include "tile_backup.h"
+#include "gpu_blocks.h"
+#include "tile_boxes.h"
 #include "upscale.h"
 
 #include <vitaGL.h>
+#include <psp2/kernel/dmac.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <malloc.h>
@@ -33,7 +42,12 @@
 extern unsigned int _newlib_heap_size_user;
 #endif
 
+// Per-draw vertex memory (backends/mvmz/vitagl/patch_vitagl_temp_pool_reserve.py).
+extern "C" uint32_t vgl_temp_pool_over, vgl_temp_pool_reserve, vgl_temp_pool_peak;
+
 namespace vita_canvas_backend {
+static uint64_t drainRetiredList(bool allowPool, bool &finishedGpu, unsigned &deletedOut,
+                                 unsigned &pooledOut, uint64_t &pooledBytesOut);
 namespace {
 
 // Route canvas diagnostics into the crash log (vita_log writes both stdout and
@@ -61,7 +75,7 @@ struct GpuCanvas {
     int height = 0;
     bool cpuValid = true;
     bool gpuValid = false;
-    std::vector<uint8_t> deflated;   // [v20] compressed CPU pixels (zlib RGBA or encoded PNG/JPEG)
+    SharedBytes deflated;   // [v20] compressed CPU pixels (zlib RGBA or encoded PNG/JPEG)
     bool deflatedIsEncoded = false;  // true when `deflated` stores original encoded image bytes
     uint64_t lastUseOp = 0;          // draw-op stamp; only idle backing is evicted
     uint32_t lastTargetFrame = 0;    // vitaGL frame of the last FBO use
@@ -75,6 +89,12 @@ struct GpuCanvas {
     // texture: the texture can be dropped when idle and rebuilt on next use.
     bool imageCopy = false;
     uint32_t lastSampleFrame = 0;    // vitaGL frame of the last upload/sample
+    // Compressed copy of the tiles, of the picture whose bytes start at
+    // `tileBackupOf` (tile_backup.h).
+    SharedBytes tileBackup;
+    const uint8_t *tileBackupOf = nullptr;
+    uint32_t restoreRetryFrame = 0;  // the same for a picture of one texture
+    uint32_t retileRetryFrame = 0;   // big picture that did not fit: not tried again before
     // Where the texture landed: V = VRAM, R = RAM pool, S = slow pool, H = game heap.
     char mem = '?';
     // Storage of `texture`: tex16::kRgba8, or a 16-bit format for decoded
@@ -82,7 +102,10 @@ struct GpuCanvas {
     uint8_t texFmt = tex16::kRgba8;
     // Storage size when the texture is smaller than the canvas (render
     // scale); 0 = same as width/height. Draws map canvas coordinates onto it.
+    // With `tiles`: the size the tiles together have (gpu_blocks.h).
     int texW = 0, texH = 0;
+    // Was in GPU blocks and is used in a way that needs one ordinary texture.
+    bool plainPicture = false;
     // Set when the entire GPU surface is known to hold a single solid RGBA
     // color (from a full clearRect or full-canvas opaque fillRect), allowing
     // redundant back-to-back full-canvas fills of the same color (e.g. Pixi
@@ -102,6 +125,13 @@ struct GpuCanvas {
     // evicted from VRAM/RAM so battle-exit restores avoid 200+ ms PNG re-decodes.
     std::vector<uint8_t> packedBackup;
     uint8_t packedFmt = tex16::kRgba8;
+    // A canvas that was drawn into and then left alone: its pixels as packed
+    // words (canvas_park.h) at texture size, instead of `texture`. The sizes
+    // above stay; neither copy is valid. Any use brings the texture back.
+    std::vector<uint32_t> parked;
+    uint32_t parkIdleFrames = 0;     // idle time before packing (0 = the default)
+    uint32_t unparkFrame = 0;        // frame it last came back
+    uint64_t parkRefusedOp = 0;      // lastUseOp of a canvas that does not pack well
 };
 static uint64_t g_pinnedCpuBytes = 0;
 static constexpr uint64_t kMaxPinnedCpuBytes = 4u << 20;
@@ -224,13 +254,53 @@ static bool transparentSourceIsNoop(dom::Gco gco) {
     case dom::Gco::SOURCE_OVER: case dom::Gco::LIGHTER: case dom::Gco::MULTIPLY:
     case dom::Gco::SCREEN: case dom::Gco::DIFFERENCE: case dom::Gco::DARKEN:
     case dom::Gco::SOURCE_ATOP: case dom::Gco::SUBTRACT:
+    case dom::Gco::DESTINATION_OUT: case dom::Gco::DESTINATION_OVER:
         return true;
     default:
         return false;
     }
 }
+// ---- Copies made when they are first needed ----
+// A save screen with a preview per slot copies a nearly screen-sized picture
+// into a canvas for each of its 71 slots, and shows one of them. When graphics
+// memory is short, such a first copy into a blank canvas is only written down;
+// it is made when anything reads, draws or changes the canvas, and never if
+// the canvas stays outside of what it is drawn into.
+// ux0:/data/runtime_no_late_copy.flag turns it off.
+struct LateCopy { canvas2d::DrawItem item; };
+static std::unordered_map<const dom::Canvas *, LateCopy> g_late;
+static std::unordered_map<const dom::Canvas *, unsigned> g_lateSources;
+// Stand-ins for pictures the game let go while a copy of them was still due.
+static std::set<const dom::Canvas *> g_lateGhosts;
+static bool g_lateBusy = false;
+static uint64_t g_lateNoted = 0, g_lateMade = 0, g_lateUnseen = 0;
+static constexpr int64_t kLateMinPixels = 131072;
+static constexpr size_t kLateRoom = 32u << 20;
+static bool lateEnabled() {
+    static const bool on = !ux0FlagExists("ux0:/data/runtime_no_late_copy.flag");
+    return on;
+}
+// Draws nothing: a canvas whose copy is still due, wholly outside the target.
+static bool lateUnseen(const dom::Canvas *dst, const canvas2d::DrawItem &it) {
+    if (g_late.empty() || !g_late.count(it.src)) return false;
+    const float x[2] = {(float)it.dx, (float)(it.dx + it.dw)}, y[2] = {(float)it.dy, (float)(it.dy + it.dh)};
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int i = 0; i < 4; ++i) {
+        const float px = it.m[0] * x[i & 1] + it.m[2] * y[i >> 1] + it.m[4];
+        const float py = it.m[1] * x[i & 1] + it.m[3] * y[i >> 1] + it.m[5];
+        x0 = std::min(x0, px); x1 = std::max(x1, px);
+        y0 = std::min(y0, py); y1 = std::max(y1, py);
+    }
+    return (x1 <= 0.f || y1 <= 0.f || x0 >= (float)dst->width || y0 >= (float)dst->height) &&
+           transparentSourceIsNoop(it.gco);
+}
+
 static bool skipEmptySource(const dom::Canvas *src, dom::Gco gco) {
-    return transparentSourceIsNoop(gco) && g_empty.count(src) != 0 && emptySkipEnabled();
+    return transparentSourceIsNoop(gco) &&
+           (g_empty.count(src) != 0 ||
+            (src && __atomic_load_n(&src->blank, __ATOMIC_RELAXED) &&
+             src->pixels.empty() && !src->gpuTargetDirty)) &&
+           emptySkipEnabled();
 }
 
 // ---- Render scale ----
@@ -253,10 +323,12 @@ static uint8_t *allocRestorePixels(void *ctx, int w, int h) {
     dom::Canvas *c = static_cast<dom::Canvas *>(ctx);
     const size_t count = (size_t)w * (size_t)h;
     if (w <= 0 || h <= 0 || w != c->width || h != c->height) return nullptr;
-    if (!vita_mem::canAlloc(count * sizeof(dom::RGBA))) return nullptr;
+    if (!vita_mem::canAllocLast(count * sizeof(dom::RGBA))) return nullptr;
     c->pixels.resize(count);
     return reinterpret_cast<uint8_t *>(c->pixels.data());
 }
+
+static bool canAllocBytes(size_t bytes) { return vita_mem::canAlloc(bytes); }
 
 // Restores c->pixels from g.deflated (either original encoded image bytes
 // or zlib-compressed premultiplied RGBA). Does NOT clear g.deflated.
@@ -286,7 +358,7 @@ static bool restorePixelsFromDeflated(dom::Canvas *c, const GpuCanvas &g) {
         }
         return true;
     }
-    if (!vita_mem::canAlloc(count * sizeof(dom::RGBA))) return false;
+    if (!vita_mem::canAllocLast(count * sizeof(dom::RGBA))) return false;
     c->pixels.resize(count);
     uLongf outLen = (uLongf)(count * sizeof(dom::RGBA));
     if (uncompress((Bytef *)c->pixels.data(), &outLen, g.deflated.data(),
@@ -329,6 +401,17 @@ static bool tiles32Enabled() {
     return on == 1;
 }
 
+// Blank borders of big pictures are left out of graphics memory
+// (tile_boxes.h); ux0:/data/runtime_no_tile_trim.flag keeps whole tiles.
+static bool tileTrimEnabled() {
+    static const bool on = !ux0FlagExists("ux0:/data/runtime_no_tile_trim.flag");
+    return on;
+}
+// Compressed copies of their tiles (tile_backup.h).
+static bool tileBackupEnabled() {
+    static const bool on = !ux0FlagExists("ux0:/data/runtime_no_tile_backup.flag");
+    return on;
+}
 static bool deferTiledEnabled() {
     static int on = -1;
     if (on < 0) {
@@ -585,9 +668,9 @@ static bool evictCpuBacking(dom::Canvas *c, GpuCanvas &g, const char *reason,
     // contiguous multi-megabyte block even when the final result was tiny.
     std::vector<uint8_t> compressed;
     if (!canvas_backing::compress(reinterpret_cast<const uint8_t *>(c->pixels.data()),
-                                  bytes, compressedLimit, compressed)) return false;
+                                  bytes, compressedLimit, compressed, canAllocBytes)) return false;
     const size_t outLen = compressed.size();
-    g.deflated.swap(compressed);
+    g.deflated = SharedBytes(std::move(compressed));
     g.deflatedIsEncoded = false;
     std::vector<dom::RGBA>().swap(c->pixels);
     g_cpuBytesEvicted += bytes;
@@ -621,9 +704,15 @@ struct Program {
 static Program g_solidProgram;
 static Program g_textureProgram;
 static Program g_spriteProgram;
+// Pictures with their own colour and alpha per vertex (the effects' shader).
+static Program g_colorProgram;
+static GLint g_colorProgramColor = -1;
 static Program g_gradientProgram;
 static Program g_textProgram;
 static Program g_tintProgram;
+// Colours through a matrix; blends like a sprite.
+static Program g_matrixProgram;
+static GLint g_matrixRows[3] = {-1, -1, -1};
 
 struct AtlasTexture {
     GLuint texture = 0;
@@ -634,8 +723,9 @@ struct AtlasTexture {
 static std::unordered_map<const uint8_t *, AtlasTexture> g_textAtlases;
 
 static bool buildProgram(Program &out, const char *fragmentPath,
-                         bool textured, bool gradient = false, bool tint = false) {
-    GLuint vs = vita_shader_binary::load(GL_VERTEX_SHADER, "app0:/shaders/canvas_v.gxp");
+                         bool textured, bool gradient = false, bool tint = false,
+                         const char *vertexPath = "app0:/shaders/canvas_v.gxp") {
+    GLuint vs = vita_shader_binary::load(GL_VERTEX_SHADER, vertexPath);
     GLuint fs = vita_shader_binary::load(GL_FRAGMENT_SHADER, fragmentPath);
     if (!vs || !fs) {
         if (vs) glDeleteShader(vs);
@@ -793,12 +883,18 @@ static void destroyGpuCanvas(GpuCanvas &g) {
     g = {};
 }
 
+static void dropParked(GpuCanvas &g);
+// Goes up when any canvas loses its texture: the next one may be stored at
+// another size, so dom::Canvas::textScale has to be asked again.
+static std::atomic<uint32_t> g_textScaleGen{1};
 static void retireGpuCanvas(GpuCanvas &g) {
+    ++g_textScaleGen;
     if (g.framebuffer && g.framebuffer == g_boundFb) unbindTarget();
     // The old Canvas is gone/resized; its CPU snapshot is not a GPU resource.
-    std::vector<uint8_t>().swap(g.deflated);
+    g.deflated.clear();
     g.deflatedIsEncoded = false;
     clearPackedBackup(g);
+    dropParked(g);
     deleteTiles(g);
     if (!g.texture && !g.framebuffer) {
         g = {};
@@ -819,6 +915,7 @@ static void retireGpuCanvas(GpuCanvas &g) {
 // Hands a texture that never had an FBO to the delayed-delete list (same
 // quarantine as resized canvases); the canvas keeps its CPU copies.
 static void retireTextureOnly(GpuCanvas &g) {
+    ++g_textScaleGen;
     RetiredGpuCanvas retired;
     retired.gpu.texture = g.texture;
     retired.gpu.width = g.width;
@@ -838,6 +935,38 @@ static void retireTextureOnly(GpuCanvas &g) {
     g.mem = '?';
 }
 
+// Same size rule as the JS-side tiled decode (kTiledImageMinBytes in jsbridge.cpp).
+static constexpr uint64_t kRetileMinBytes = 4u << 20;
+
+// Pictures the packer marked (gpu_blocks.h) go to the graphics chip as they are
+// stored: a half or a quarter of the 16-bit size, and nothing to decode.
+// Off with ux0:/data/runtime_no_gpu_blocks.flag.
+static bool blockPicture(const uint8_t *data, size_t size, HpicInfo *out = nullptr) {
+    static const bool off = host::fileExists("ux0:/data/runtime_no_gpu_blocks.flag");
+    HpicInfo info;
+    if (off || !tex16Enabled() || tiles32Enabled() || !host::packedGame() ||
+        !gpu_blocks::marked(data, size) || !hpic_info(data, size, &info) ||
+        (uint64_t)info.storedWidth * info.storedHeight < gpu_blocks::kMinPixels) return false;
+    if (out) *out = info;
+    return true;
+}
+static bool blockPicture(const SharedBytes &b, HpicInfo *out = nullptr) {
+    return blockPicture(b.data(), b.size(), out);
+}
+// Size of a picture's tiles together: smaller than w x h when it is stored so.
+static void tiledSize(const SharedBytes &encoded, int w, int h, int &tw, int &th) {
+    HpicInfo info;
+    tw = w; th = h;
+    if (blockPicture(encoded, &info) && info.width == w && info.height == h) {
+        tw = info.storedWidth;
+        th = info.storedHeight;
+    }
+}
+static canvas2d::TileGrid tileGrid(const GpuCanvas &g) {
+    return {g.width, g.height, texWidth(g), texHeight(g), g.tileCols,
+            g.tileCols > 0 ? (int)g.tiles.size() / g.tileCols : 0, kTile};
+}
+
 // A finished tiled image (big decoded picture) whose compressed copy is kept
 // can give its tiles back: it becomes a dropped image, and uploadCpu()
 // rebuilds it as one texture from that copy when it is drawn again.
@@ -846,7 +975,12 @@ static bool canEvictTiledImage(const dom::Canvas *c, const GpuCanvas &g, uint32_
     if (!c || g.tiles.empty() || !g.gpuValid || g.framebuffer || g.deflated.empty())
         return false;
     if (g.width != c->width || g.height != c->height) return false;
-    return now - g.lastSampleFrame >= idleFrames;
+    return now - g.lastSampleFrame >= idleFrames && (g.tiles.shared() || gpuBytes(g) > 0);
+}
+
+static canvas2d::TileBox tileBox(const GpuCanvas &g, size_t i) {
+    const canvas2d::TileGrid grid = tileGrid(g);
+    return g.tiles.box(i, grid.tileW((int)(i % (size_t)g.tileCols)), grid.tileH((int)(i / (size_t)g.tileCols)));
 }
 
 // Retires every tile through the same quarantine as retireTextureOnly().
@@ -857,8 +991,11 @@ static void retireTiledImage(GpuCanvas &g) {
         if (!g.tiles[i]) continue;
         RetiredGpuCanvas retired;
         retired.gpu.texture = g.tiles[i];
-        retired.gpu.width = std::min(kTile, g.width - (int)(i % (size_t)g.tileCols) * kTile);
-        retired.gpu.height = std::min(kTile, g.height - (int)(i / (size_t)g.tileCols) * kTile);
+        const canvas2d::TileBox box = tileBox(g, i);
+        retired.gpu.width = box.w;
+        retired.gpu.height = box.h;
+        if (g.tiles16) retired.gpu.texFmt = tex16::k4444;   // for the byte counts
+        if (box.blocks) retired.gpu.height = (int)(gpu_blocks::bytesOf(box.blocks, box.w, box.h) / (2u * box.w));
         retired.frame = now;
         retired.framebufferReleased = true;   // never reused; deleted after quarantine
         retired.noReuse = true;
@@ -875,6 +1012,55 @@ static void retireTiledImage(GpuCanvas &g) {
     g.texFmt = tex16::kRgba8;
     g.texW = g.texH = 0;
     g.mem = '?';
+}
+
+
+static constexpr uint64_t kSmallPicture = 512u << 10;
+
+// Storage for a big picture's tiles is short: give back pictures that have not
+// been drawn lately (each keeps its PNG and is rebuilt when drawn again),
+// least recently used first. Once Ever After (#77) kept three 14 MB map
+// backgrounds nobody was drawing while a fourth failed to load.
+static uint64_t makeRoomForTiles(uint64_t wanted, const dom::Canvas *keep) {
+    static constexpr uint32_t kIdleFrames = 10;   // never one this frame draws
+    const uint32_t now = vglGetFrameNumber();
+    // Small ones last: a picture stored without its blank borders gives little.
+    std::vector<std::tuple<bool, uint32_t, dom::Canvas *>> order;
+    for (auto &entry : g_canvases)
+        if (entry.first != keep && !entry.second.tiles.shared() &&
+            canEvictTiledImage(entry.first, entry.second, now, kIdleFrames))
+            order.emplace_back(gpuBytes(entry.second) < kSmallPicture,
+                               entry.second.lastSampleFrame, entry.first);
+    std::sort(order.begin(), order.end());
+    uint64_t asked = 0;
+    unsigned count = 0;
+    for (auto &item : order) {
+        if (asked >= wanted) break;
+        GpuCanvas &g = g_canvases[std::get<2>(item)];
+        asked += gpuBytes(g);
+        retireTiledImage(g);
+        ++count;
+    }
+    bool finishedGpu = false;
+    unsigned deleted = 0, pooled = 0;
+    uint64_t pooledBytes = 0;
+    const uint64_t released = drainRetiredList(false, finishedGpu, deleted, pooled, pooledBytes);
+    cbLog("[gpu-canvas-tile] make room wanted=%lluKB pictures=%u released=%lluKB\n",
+          (unsigned long long)(wanted >> 10), count, (unsigned long long)(released >> 10));
+    return released;
+}
+
+// A texture that did not fit asks for room here; evictIdleImagesAtFrameBoundary
+// serves it. Off with ux0:/data/runtime_no_make_room.flag.
+static picture_room::Request g_roomRequest;
+static unsigned g_texturesInGameHeap = 0;
+static bool makeRoomEnabled() {
+    static int on = -1;
+    if (on < 0) {
+        on = ux0FlagExists("ux0:/data/runtime_no_make_room.flag") ? 0 : 1;
+        cbLog("[gpu-room] idle pictures make room when memory is short: %s\n", on ? "on" : "off");
+    }
+    return on == 1;
 }
 
 static bool reuseRetired(int width, int height, int texW, int texH, uint8_t fmt, GpuCanvas &g) {
@@ -902,6 +1088,8 @@ static bool reuseRetired(int width, int height, int texW, int texH, uint8_t fmt,
         g.isSolid = false;
         g.imageCopy = false;
         g.freshlyZeroed = false;
+        g.parkIdleFrames = g.unparkFrame = 0;
+        g.parkRefusedOp = 0;
         g.lastTargetFrame = now;
         g.lastSampleFrame = now;
         cbLog("[gpu-canvas-life] reuse %dx%d tex=%u fb=%u age=%u pooled=%d\n",
@@ -1025,6 +1213,7 @@ static uint64_t dropIdleImageTextures(uint64_t wanted, uint32_t idleFrames,
     }
     for (dom::Canvas *c : victims) {
         GpuCanvas &g = g_canvases[c];
+        ++g_textScaleGen;
         glDeleteTextures(1, &g.texture);
         g.texture = 0;
         g.width = 0;
@@ -1048,7 +1237,6 @@ static uint64_t poolFree() {
     return (uint64_t)vglMemFree(VGL_MEM_VRAM) + vglMemFree(VGL_MEM_RAM) +
            vglMemFree(VGL_MEM_SLOW);
 }
-static unsigned g_texturesInGameHeap = 0;
 
 static void keepImageTexturesInBudget(uint64_t incoming, const dom::Canvas *keep) {
     uint64_t images = 0;
@@ -1076,6 +1264,25 @@ static void pinCpuCopyIfImage(dom::Canvas *c, GpuCanvas &g, size_t bytes) {
 // A tiled image used as anything but a drawImage source (target, pattern,
 // readback, CPU edit): restore its CPU pixels and drop the tiles; the normal
 // single-texture path then uploads it. Needs the full-size block once.
+static void notePlain(const dom::Canvas *c, GpuCanvas &g) {
+    HpicInfo info;
+    if (blockPicture(g.deflated, &info))   // rebuilt with 16 bits
+        g_imageFmt[c] = ImageFmt{info.format == HPIC_BC1 ? tex16::k565 : tex16::k4444, c->width, c->height};
+    g_decoded.insert(const_cast<dom::Canvas *>(c));
+    g.plainPicture = true;
+}
+// A picture in GPU blocks that is used as a repeating fill or drawn with a 3D
+// matrix: one ordinary 16-bit texture, made from its file, as without blocks.
+// The biggest ones are tiles either way.
+static bool makePlain(const dom::Canvas *c, GpuCanvas &g) {
+    if (!c || (uint64_t)c->width * c->height * 4u >= kRetileMinBytes || g.deflated.empty() ||
+        !g.gpuValid || !blockPicture(g.deflated)) return false;
+    cbLog("[gpu-blocks] plain texture c=%p %dx%d\n", (const void *)c, c->width, c->height);
+    retireTiledImage(g);
+    notePlain(c, g);
+    return true;
+}
+
 static bool untileCanvas(dom::Canvas *c, GpuCanvas &g) {
     const size_t count = (size_t)c->width * c->height;
     if (c->pixels.size() < count) {
@@ -1087,9 +1294,10 @@ static bool untileCanvas(dom::Canvas *c, GpuCanvas &g) {
             return false;
         }
     }
-    std::vector<uint8_t>().swap(g.deflated);
+    g.deflated.clear();
     g.deflatedIsEncoded = false;
     deleteTiles(g);
+    g.texW = g.texH = 0;
     g.width = 0;
     g.height = 0;
     g.cpuValid = true;
@@ -1114,9 +1322,17 @@ static bool oomRecoveryPointless() {
     return poolFree() <= g_oomFailPoolFree + (1ull << 20);
 }
 
+static bool unparkCanvas(dom::Canvas *c, GpuCanvas &g);
+
 static bool allocateTextureImpl(dom::Canvas *c, GpuCanvas &g,
                                 int overrideTexW, int overrideTexH) {
-    if (!g.tiles.empty() && !untileCanvas(c, g)) return false;
+    if (!g.parked.empty()) {
+        // New CPU contents or a new size replace what was packed.
+        if (!g.cpuValid && !g.texture && g.width == c->width && g.height == c->height)
+            return unparkCanvas(c, g);
+        dropParked(g);
+    }
+    if (!g.tiles.empty() && !(makePlain(c, g) || untileCanvas(c, g))) return false;
     const uint8_t fmt = g.framebuffer ? tex16::kRgba8 : desiredTexFmt(c, g);
     // A 16-bit texture that no longer fits (CPU edit, size change): swap it
     // for a new one; the CPU copy is still the master. Its compressed copy
@@ -1130,7 +1346,7 @@ static bool allocateTextureImpl(dom::Canvas *c, GpuCanvas &g,
     // A dropped image texture: its compressed copy must survive the entry
     // being replaced below (retired reuse, failure reset).
     struct KeptCopy {
-        std::vector<uint8_t> deflated;
+        SharedBytes deflated;
         std::vector<uint8_t> packedBackup;
         uint8_t packedFmt = tex16::kRgba8;
         bool encoded = false;
@@ -1309,6 +1525,7 @@ static bool allocateTextureImpl(dom::Canvas *c, GpuCanvas &g,
             if (!g_oomFailFrame) g_oomFailFrame = 1;
         }
         g_oomFailPoolFree = poolFree();
+        g_roomRequest.ask(allocBytes);
         g = {};
         kept.restore(g);
         return false;
@@ -1361,6 +1578,258 @@ static bool allocateTextureImpl(dom::Canvas *c, GpuCanvas &g,
 
 static bool allocateTexture(dom::Canvas *c, GpuCanvas &g) {
     return allocateTextureImpl(c, g, 0, 0);
+}
+
+// ---- Packing canvases that wait unused ----
+// Games keep dozens of drawn canvases alive that nothing shows: the contents
+// of hidden windows, old layers. Only decoded pictures could leave graphics
+// memory; these stayed at full size until their JS object died, and Karryn's
+// Prison held 35 MB of them in battle, which pushed new pictures into the game
+// heap until it was full. When graphics memory is short, such a canvas is
+// packed a slice per frame and its texture freed.
+// ux0:/data/runtime_no_canvas_park.flag turns it off.
+static constexpr uint32_t kParkIdleFrames = 240;
+static constexpr uint32_t kParkIdleMax = 7680;
+static constexpr uint64_t kParkMinBytes = 512u << 10;
+static constexpr size_t kParkSliceBytes = 256u << 10;
+static uint64_t g_parkedPacked = 0, g_parkedRaw = 0;
+static unsigned g_parkedLive = 0, g_parks = 0, g_unparks = 0, g_parkRefused = 0, g_parkForgotten = 0;
+
+static uint64_t parkRawBytes(const GpuCanvas &g) {
+    return (uint64_t)texWidth(g) * (uint64_t)texHeight(g) * 4u;
+}
+
+static void uncountParked(const GpuCanvas &g) {
+    const uint64_t packed = (uint64_t)g.parked.size() * 4u, raw = parkRawBytes(g);
+    g_parkedPacked -= std::min(g_parkedPacked, packed);
+    g_parkedRaw -= std::min(g_parkedRaw, raw);
+    if (g_parkedLive) --g_parkedLive;
+}
+
+static void dropParked(GpuCanvas &g) {
+    if (g.parked.empty()) return;
+    uncountParked(g);
+    std::vector<uint32_t>().swap(g.parked);
+}
+
+// The packed copy is all there is of this canvas.
+static bool packedOnly(const dom::Canvas *c, const GpuCanvas &g) {
+    return !g.parked.empty() && !g.cpuValid && !g.texture && c->pixels.empty() &&
+           g.width == c->width && g.height == c->height;
+}
+
+static bool unparkCanvas(dom::Canvas *c, GpuCanvas &g) {
+    const uint64_t t0 = tex16NowUs();
+    const GpuCanvas old = [&] {
+        GpuCanvas o;
+        o.width = g.width; o.height = g.height; o.texW = g.texW; o.texH = g.texH;
+        o.isSolid = g.isSolid; o.solidRgba = g.solidRgba; o.lastUseOp = g.lastUseOp;
+        o.parkIdleFrames = g.parkIdleFrames;
+        return o;
+    }();
+    uncountParked(g);
+    std::vector<uint32_t> packed;
+    packed.swap(g.parked);
+    const int tw = texWidth(old), th = texHeight(old);
+    bool ok = allocateTextureImpl(c, g, tw, th);
+    if (ok) {
+        // A recycled target may still be read by queued GPU work.
+        if (g.framebuffer) { unbindTarget(); glFinish(); }
+        glBindTexture(GL_TEXTURE_2D, g.texture);
+        uint32_t *dst = static_cast<uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D));
+        ok = dst && g.texFmt == tex16::kRgba8 &&
+             canvas_park::unpack(packed, dst, tw, th, ((size_t)tw + 7u) & ~size_t(7u));
+        if (!ok) retireGpuCanvas(g);
+    }
+    const uint32_t now = vglGetFrameNumber();
+    g.cpuValid = false;
+    g.isSolid = old.isSolid;
+    g.solidRgba = old.solidRgba;
+    g.lastUseOp = old.lastUseOp;
+    g.parkIdleFrames = old.parkIdleFrames;
+    if (!ok) {   // no memory now: keep the packed copy for the next try
+        g.width = old.width; g.height = old.height; g.texW = old.texW; g.texH = old.texH;
+        g.gpuValid = false;
+        g.parked.swap(packed);
+        g_parkedPacked += (uint64_t)g.parked.size() * 4u;
+        g_parkedRaw += parkRawBytes(g);
+        ++g_parkedLive;
+        return false;
+    }
+    g.gpuValid = true;
+    g.freshlyZeroed = false;
+    g.unparkFrame = now ? now : 1u;
+    g.lastTargetFrame = now;
+    g.lastSampleFrame = now;
+    if (++g_unparks <= 24 || (g_unparks % 32) == 0)
+        cbLog("[gpu-park] back c=%p %dx%d mem=%c ms=%.1f n=%u\n", (void *)c, g.width, g.height,
+              g.mem, (tex16NowUs() - t0) / 1000.0, g_unparks);
+    return true;
+}
+
+// Every pixel of a packed canvas is about to be replaced: unpacking it first
+// only costs time (10 ms for the picture behind a menu). It becomes a new,
+// blank canvas instead.
+static void forgetParked(dom::Canvas *c, GpuCanvas &g) {
+    dropParked(g);
+    g.cpuValid = true;
+    g.gpuValid = false;
+    g.isSolid = false;
+    g_blank.insert(c);
+    g_empty.insert(c);
+    c->dirty = true;
+    ++g_parkForgotten;
+}
+
+// The packed pixels straight into the CPU buffer (no texture needed).
+static bool unparkToCpu(dom::Canvas *c, GpuCanvas &g) {
+    const size_t count = (size_t)c->width * c->height;
+    const int tw = texWidth(g), th = texHeight(g);
+    if (g.width != c->width || g.height != c->height || (size_t)tw * th > count ||
+        !vita_mem::canAllocLast(count * sizeof(dom::RGBA))) return false;
+    c->pixels.resize(count);
+    uint32_t *buf = reinterpret_cast<uint32_t *>(c->pixels.data());
+    if (!canvas_park::unpack(g.parked, buf + (count - (size_t)tw * th), tw, th, tw)) {
+        std::vector<dom::RGBA>().swap(c->pixels);
+        return false;
+    }
+    if (g.texW) upscaleInPlace(reinterpret_cast<uint8_t *>(buf), tw, th, c->width, c->height);
+    dropParked(g);
+    g.cpuValid = true;
+    return true;
+}
+
+static bool parkEnabled() {
+    static int on = -1;
+    if (on < 0) {
+        on = ux0FlagExists("ux0:/data/runtime_no_canvas_park.flag") ? 0 : 1;
+        cbLog("[gpu-park] pack unused canvases: %s\n", on ? "on" : "off");
+    }
+    return on == 1;
+}
+
+static uint32_t parkLastUse(const GpuCanvas &g, uint32_t now) {
+    // The larger stamp, seen from now (frame numbers can wrap).
+    return std::min(now - g.lastSampleFrame, now - g.lastTargetFrame);
+}
+
+static bool canPark(const dom::Canvas *c, const GpuCanvas &g, uint32_t now) {
+    if (!c || !g.texture || !g.gpuValid || g.cpuValid || g.imageCopy || !g.tiles.empty() ||
+        g.texFmt != tex16::kRgba8 || g.keepCpuCopy || !g.deflated.empty() ||
+        !c->pixels.empty() || c->attachedToDOM || c->preferCpu ||
+        g.width != c->width || g.height != c->height) return false;
+    if (g.parkRefusedOp && g.parkRefusedOp == g.lastUseOp) return false;
+    if (g.framebuffer && g.framebuffer == g_boundFb) return false;
+    if (parkRawBytes(g) < kParkMinBytes) return false;
+    return parkLastUse(g, now) >= (g.parkIdleFrames ? g.parkIdleFrames : kParkIdleFrames);
+}
+
+static struct {
+    dom::Canvas *c = nullptr;
+    GLuint texture = 0;
+    uint64_t useOp = 0, us = 0;
+    int row = 0;
+    canvas_park::Packer packer;
+} g_parkJob;
+static uint32_t g_parkNotBefore = 0;
+
+// Called once per frame between frames, on the render thread.
+static void parkUnusedCanvasesStep() {
+    if (!parkEnabled()) return;
+    const uint32_t now = vglGetFrameNumber();
+    if (!g_parkJob.c) {
+        static uint32_t lastCheck = 0;
+        if (now - lastCheck < 15u || now < g_parkNotBefore) return;
+        lastCheck = now;
+        const bool tight = vglMemFree(VGL_MEM_VRAM) < (12u << 20) ||
+                           (g_texturesInGameHeap > 0 && poolFree() < (20ull << 20));
+        if (!tight) return;
+        dom::Canvas *best = nullptr;
+        bool bestHeap = false;
+        uint64_t bestBytes = 0;
+        for (auto &entry : g_canvases) {
+            if (!canPark(entry.first, entry.second, now)) continue;
+            const bool heap = entry.second.mem == 'H';
+            const uint64_t bytes = parkRawBytes(entry.second);
+            if (best && (heap != bestHeap ? bestHeap : bytes <= bestBytes)) continue;
+            best = entry.first; bestHeap = heap; bestBytes = bytes;
+        }
+        if (!best) return;
+        const GpuCanvas &g = g_canvases[best];
+        g_parkJob.c = best;
+        g_parkJob.texture = g.texture;
+        g_parkJob.useOp = g.lastUseOp;
+        g_parkJob.us = 0;
+        g_parkJob.row = 0;
+        g_parkJob.packer.start((size_t)(bestBytes / 4u / 2u), canAllocBytes);
+        return;
+    }
+    const auto it = g_canvases.find(g_parkJob.c);
+    if (it == g_canvases.end() || it->second.texture != g_parkJob.texture ||
+        it->second.lastUseOp != g_parkJob.useOp || !canPark(it->first, it->second, now)) {
+        g_parkJob.c = nullptr;   // used, changed or gone meanwhile
+        g_parkJob.packer.start(0);
+        return;
+    }
+    dom::Canvas *c = it->first;
+    GpuCanvas &g = it->second;
+    const uint64_t t0 = tex16NowUs();
+    glBindTexture(GL_TEXTURE_2D, g.texture);
+    const uint32_t *src = static_cast<const uint32_t *>(vglGetTexDataPointer(GL_TEXTURE_2D));
+    const int tw = texWidth(g), th = texHeight(g);
+    const size_t stride = ((size_t)tw + 7u) & ~size_t(7u);
+    // Graphics memory is not cached: copy a few rows with the DMA first.
+    static uint32_t rows[(64u << 10) / 4u] __attribute__((aligned(64)));
+    const int rowsPerCopy = (int)(sizeof(rows) / (stride * 4u));
+    bool ok = src && rowsPerCopy > 0;
+    size_t done = 0;
+    while (ok && g_parkJob.row < th && done < kParkSliceBytes) {
+        const int n = std::min(rowsPerCopy, th - g_parkJob.row);
+        const size_t bytes = (size_t)n * stride * 4u;
+        ok = sceDmacMemcpy(rows, src + (size_t)g_parkJob.row * stride, bytes) >= 0;
+        for (int y = 0; ok && y < n; ++y) ok = g_parkJob.packer.add(rows + (size_t)y * stride, tw);
+        g_parkJob.row += n;
+        done += bytes;
+    }
+    g_parkJob.us += tex16NowUs() - t0;
+    if (ok && g_parkJob.row < th) return;
+    std::vector<uint32_t> packed;
+    ok = ok && g_parkJob.packer.finish(packed) && !packed.empty();
+    g_parkJob.c = nullptr;
+    if (!ok) {
+        const bool noMemory = g_parkJob.packer.outOfMemory();
+        const int row = g_parkJob.row;
+        g_parkJob.packer.start(0);
+        if (noMemory) g_parkNotBefore = now + 600u;   // the heap is full, not the picture's fault
+        else g.parkRefusedOp = g.lastUseOp;
+        if (++g_parkRefused <= 16 || (g_parkRefused % 32) == 0)
+            cbLog("[gpu-park] kept c=%p %dx%d: %s after %d of %d rows n=%u\n", (void *)c,
+                  g.width, g.height, noMemory ? "no memory for the copy" : "does not pack well",
+                  row, th, g_parkRefused);
+        return;
+    }
+    // One that keeps coming back soon after packing waits longer each time.
+    if (g.unparkFrame && now - g.unparkFrame < 1800u)
+        g.parkIdleFrames = std::min(kParkIdleMax,
+                                    (g.parkIdleFrames ? g.parkIdleFrames : kParkIdleFrames) * 2u);
+    const uint64_t raw = parkRawBytes(g);
+    const int w = g.width, h = g.height, sw = g.texW, sh = g.texH;
+    const char from = g.mem;
+    if (g.framebuffer) { glDeleteFramebuffers(1, &g.framebuffer); g.framebuffer = 0; }
+    retireTextureOnly(g);
+    if (from == 'H' && g_texturesInGameHeap) --g_texturesInGameHeap;
+    g.width = w; g.height = h; g.texW = sw; g.texH = sh;
+    g.cpuValid = false;
+    packed.shrink_to_fit();
+    g.parked.swap(packed);
+    g_parkedPacked += (uint64_t)g.parked.size() * 4u;
+    g_parkedRaw += raw;
+    ++g_parkedLive;
+    if (++g_parks <= 24 || (g_parks % 32) == 0)
+        cbLog("[gpu-park] packed c=%p %dx%d from=%c %uKB -> %uKB work_ms=%.1f n=%u live=%u "
+              "saved=%lluKB\n", (void *)c, w, h, from, (unsigned)(raw >> 10),
+              (unsigned)(g.parked.size() * 4u >> 10), g_parkJob.us / 1000.0, g_parks, g_parkedLive,
+              (unsigned long long)((g_parkedRaw - std::min(g_parkedRaw, g_parkedPacked)) >> 10));
 }
 
 // Every live FBO owns a GXM render target (driver memory taken from the small
@@ -1501,7 +1970,7 @@ static const int64_t kMinGpuTargetPixels = 262144; // 512x512 of pixel area
 
 static GpuCanvas *ensureTarget(dom::Canvas *c) {
     if (c->preferCpu) return nullptr;
-    if ((int64_t)c->width * c->height < kMinGpuTargetPixels) {
+    if (!dom::gpuSized(c)) {
         static std::set<const dom::Canvas *> logged;
         if (logged.insert(c).second)
             cbLog("[gpu-canvas] tiny target %dx%d -> software path for this canvas\n",
@@ -1528,7 +1997,7 @@ static bool descaleCanvas(dom::Canvas *c, GpuCanvas &g) {
     const bool hadFb = g.framebuffer != 0;
     const bool cpuValid = g.cpuValid;
     const bool encoded = g.deflatedIsEncoded;
-    std::vector<uint8_t> zip;
+    SharedBytes zip;
     zip.swap(g.deflated);
     if (++g_descaled <= 24 || (g_descaled % 64) == 0)
         cbLog("[gpu-scale] full size again c=%p %dx%d (CPU contents) n=%llu\n", (void *)c,
@@ -1555,6 +2024,7 @@ static bool uploadCpu(dom::Canvas *c, GpuCanvas &g) {
     if (g.gpuValid) return true;
     const size_t count = (size_t)c->width * c->height;
     if (g.imageCopy && g.cpuValid && c->pixels.size() < count && !g.deflated.empty()) {
+        if (nowFrame < g.restoreRetryFrame) return false;
         // A dropped image texture: rebuild it from the compressed copy, which
         // stays as it is (no re-deflate), and let the pixels go again.
         // The texture may have been allocated at render scale (a deferred
@@ -1569,7 +2039,10 @@ static bool uploadCpu(dom::Canvas *c, GpuCanvas &g) {
                   (void *)c, c->width, c->height, texWidth(g), texHeight(g));
             return false;
         }
-        if (!restorePixelsFromDeflated(c, g)) return false;
+        if (!restorePixelsFromDeflated(c, g)) {
+            g.restoreRetryFrame = nowFrame + 30u;   // decoding it for every draw would take all the time
+            return false;
+        }
         glBindTexture(GL_TEXTURE_2D, g.texture);
         if (g.texFmt != tex16::kRgba8) {
             // Pack in place: the inflated pixels are thrown away right after.
@@ -1594,10 +2067,10 @@ static bool uploadCpu(dom::Canvas *c, GpuCanvas &g) {
         return true;
     }
     const bool blank = g.cpuValid && c->pixels.size() < count && g.deflated.empty() &&
-                       g_blank.count(c) != 0;
+                       (g_blank.count(c) != 0 || __atomic_load_n(&c->blank, __ATOMIC_RELAXED));
     if (!g.imageCopy && g.cpuValid && c->pixels.size() < count && !g.deflated.empty()) {
         if (!restorePixelsFromDeflated(c, g)) return false;
-        std::vector<uint8_t>().swap(g.deflated);
+        g.deflated.clear();
         g.deflatedIsEncoded = false;
     }
     if (!g.cpuValid || (c->pixels.size() < count && !blank))
@@ -1675,6 +2148,11 @@ static unsigned g_targetSwitches = 0;
 // 1 = gradient fills, 2 = solid fills, 4 = image draws, 8 = clears.
 static unsigned g_gpuSkipMask = 0;
 static double g_areaDraw = 0, g_areaFill = 0, g_areaGrad = 0, g_areaClear = 0;
+static std::atomic<uint32_t> g_benchTargetSwitches{0};
+static std::atomic<uint64_t> g_benchAreaDrawPx{0};
+static std::atomic<uint64_t> g_benchAreaFillPx{0};
+static std::atomic<uint64_t> g_benchAreaGradPx{0};
+static std::atomic<uint64_t> g_benchAreaClearPx{0};
 static double quadArea(const float *p, const dom::Canvas *c) {
     // p = 4 corners (x0,y0, x1,y0, x0,y1, x1,y1) after transform: a parallelogram.
     const double a = std::fabs((double)(p[2] - p[0]) * (p[5] - p[1]) -
@@ -1719,7 +2197,7 @@ static void endTarget(dom::Canvas *c, GpuCanvas &g) {
     g.cpuValid = false;
     // Only the GPU contains the new draw. A pre-draw snapshot would erase it
     // on a later CPU fallback. Release stale copies and read back when needed.
-    std::vector<uint8_t>().swap(g.deflated);
+    g.deflated.clear();
     g.deflatedIsEncoded = false;
     std::vector<dom::RGBA>().swap(c->pixels);
     c->dirty = true;
@@ -1741,6 +2219,59 @@ static bool applyBlend(dom::Gco gco) {
     }
 }
 
+// How far inside its source area an image is sampled, in source pixels, at the
+// left/top and at the right/bottom edge. Filtered: at the centres of the outer
+// pixels, so nothing from outside gets in. Unfiltered: on a canvas stored
+// smaller than its size (render scale) a pixel can fall exactly on the first
+// edge, and rounding then took the column of the next tile in the tileset: thin
+// lines between tiles while a map scrolls. The far edge is never drawn.
+struct SourceInset { float first, last; };
+
+// A canvas stored smaller than its size shows several image pixels on one of
+// its own. Taking the nearest one made pixel art uneven (some pixels three wide,
+// some four) and the map shimmered while it scrolled; filtering spreads them
+// evenly, as a screen that shows the full-size canvas smaller does.
+// ux0:/data/runtime_hard_pixels.flag brings the nearest pixel back.
+static bool softTarget() {
+    if (g_targetSX > 0.999f && g_targetSY > 0.999f) return false;
+    static int on = -1;
+    if (on < 0) on = ux0FlagExists("ux0:/data/runtime_hard_pixels.flag") ? 0 : 1;
+    return on == 1;
+}
+
+// The same for an image kept in kTile pieces. Drawn whole and filtered, the
+// pieces' own borders already keep everything else out.
+static SourceInset tiledInset(bool filtered, bool whole) {
+    if (!filtered) return {1.f / 16.f, 0.f};
+    return whole ? SourceInset{0.f, 0.f} : SourceInset{0.5f, 0.5f};
+}
+struct TiledLook { GLint filter; SourceInset inset; };
+static TiledLook tiledLook(bool smooth, const canvas2d::TileGrid &grid, bool whole) {
+    smooth = smooth || (!grid.scaled() && softTarget());
+    if (!smooth && grid.scaled()) return {GL_LINEAR, {0.f, 0.f}};
+    return {smooth ? GL_LINEAR : GL_NEAREST, tiledInset(smooth, whole)};
+}
+static SourceInset sourceInset(bool smooth, bool scaledSource) {
+    if (smooth) return {0.5f, 0.5f};
+    return {scaledSource ? 0.f : 1.f / 16.f, 0.f};
+}
+
+// Porter-Duff modes for a source with premultiplied colours.
+static bool applyShapeBlend(dom::Gco gco) {
+    GLenum src, dst;
+    switch (gco) {
+    case dom::Gco::SOURCE_IN:        src = GL_DST_ALPHA;           dst = GL_ZERO; break;
+    case dom::Gco::DESTINATION_OUT:  src = GL_ZERO;                dst = GL_ONE_MINUS_SRC_ALPHA; break;
+    case dom::Gco::DESTINATION_OVER: src = GL_ONE_MINUS_DST_ALPHA; dst = GL_ONE; break;
+    case dom::Gco::DESTINATION_ATOP: src = GL_ONE_MINUS_DST_ALPHA; dst = GL_SRC_ALPHA; break;
+    default: return false;
+    }
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(src, dst, src, dst);
+    return true;
+}
+
 static bool applyImageBlend(dom::Gco gco, bool &premultiplyRgb, bool premultiplied = false) {
     // For source-over and additive sprites, a premultiplied texture can
     // reach the blend unit directly. Other supported image modes already
@@ -1754,6 +2285,7 @@ static bool applyImageBlend(dom::Gco gco, bool &premultiplyRgb, bool premultipli
     }
     premultiplyRgb = false;
     if (applyBlend(gco)) return true;
+    if (applyShapeBlend(gco)) { premultiplyRgb = true; return true; }
 
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
@@ -1798,6 +2330,7 @@ static bool applySolidBlend(const dom::CanvasStyle &s,
                             bool &premultiplyRgb) {
     premultiplyRgb = false;
     if (applyBlend(s.gco)) return true;
+    if (applyShapeBlend(s.gco)) { premultiplyRgb = true; return true; }
 
     switch (s.gco) {
     case dom::Gco::COPY:
@@ -2133,9 +2666,26 @@ static void drawVertices(const Program &program, const float *verts,
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
-static GLuint ensureTextAtlas(const canvas2d::TextRun &run) {
+// queuedRows: the changed rows of a queued run. Such a run never reads
+// atlasPixels, which the game thread may be writing (or have freed) by now.
+static GLuint ensureTextAtlas(const canvas2d::TextRun &run,
+                              const std::vector<uint8_t> *queuedRows = nullptr) {
     if (!run.atlasPixels || run.atlasWidth <= 0 || run.atlasHeight <= 0)
         return 0;
+
+    if (queuedRows) {
+        auto it = g_textAtlases.find(run.atlasPixels);
+        if (it == g_textAtlases.end() || !it->second.texture ||
+            it->second.width != run.atlasWidth || it->second.height != run.atlasHeight) return 0;
+        AtlasTexture &known = it->second;
+        if (known.version == run.atlasVersion) return known.texture;
+        if (run.atlasVersion != known.version + 1 || queuedRows->empty()) return 0;
+        glBindTexture(GL_TEXTURE_2D, known.texture);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, text_queue::Sheets::firstRow(run), run.atlasWidth,
+                        text_queue::Sheets::rows(run), GL_ALPHA, GL_UNSIGNED_BYTE, queuedRows->data());
+        known.version = run.atlasVersion;
+        return known.texture;
+    }
 
     AtlasTexture &atlas = g_textAtlases[run.atlasPixels];
     if (atlas.texture && atlas.width == run.atlasWidth &&
@@ -2364,8 +2914,6 @@ static bool demoteVramImageToRam(GpuCanvas &g, bool &finishedGpu) {
     return true;
 }
 static uint64_t g_tiledEvicted = 0, g_tiledDeferred = 0, g_retiled = 0;
-// Same size rule as the JS-side tiled decode (kTiledImageMinBytes in jsbridge.cpp).
-static constexpr uint64_t kRetileMinBytes = 4u << 20;
 
 static canvas2d::PendingTiles pendingTiles;
 
@@ -2374,11 +2922,163 @@ static canvas2d::PendingTiles pendingTiles;
 static uint64_t g_psEvictUs = 0, g_psEvictMemUs = 0, g_psMoveUs = 0,
                 g_psTelMemUs = 0, g_psTelStatsUs = 0;
 
+// Textures that did not fit in the graphics pools lie in the game heap, where
+// everything else in the game needs room too. When little is left there, the
+// ones nobody has drawn for 5 seconds go, instead of only after 90.
+static size_t gameHeapFree() {
+#ifdef VITA
+    const unsigned used = (unsigned)mallinfo().uordblks;
+    return _newlib_heap_size_user > used ? (size_t)(_newlib_heap_size_user - used) : 0;
+#else
+    return 128u << 20;
+#endif
+}
+
+static bool textureInGameHeap(const GpuCanvas &g) {
+    if (g.tiles.empty()) return g.mem == 'H';
+    for (size_t i = 0; i < g.tiles.size(); ++i) {
+        if (!g.tiles[i]) continue;
+        glBindTexture(GL_TEXTURE_2D, g.tiles[i]);
+        if (vita_mem::inGameHeap(vglGetTexDataPointer(GL_TEXTURE_2D))) return true;
+    }
+    return false;
+}
+
+// Retires pictures nobody has drawn for `idle` frames, through the quarantine.
+static unsigned retireIdlePictures(uint32_t now, uint32_t idle, uint64_t wanted,
+                                   bool gameHeapOnly, uint64_t &bytes) {
+    std::vector<picture_room::Candidate> all;
+    std::vector<dom::Canvas *> canvases;
+    for (auto &entry : g_canvases) {
+        const GpuCanvas &g = entry.second;
+        if (!canDropImageTexture(entry.first, g, now, idle) &&
+            (g.tiles.shared() || !canEvictTiledImage(entry.first, g, now, idle))) continue;
+        const bool inHeap = textureInGameHeap(g);
+        if (gameHeapOnly && !inHeap) continue;
+        all.push_back({gpuBytes(g), g.lastSampleFrame, inHeap, canvases.size()});
+        canvases.push_back(entry.first);
+    }
+    unsigned count = 0;
+    for (size_t id : picture_room::choose(std::move(all), wanted, 8)) {
+        GpuCanvas &g = g_canvases[canvases[id]];
+        bytes += gpuBytes(g);
+        if (!g.tiles.empty()) {
+            retireTiledImage(g);
+        } else {
+            if (g.mem == 'H' && g_texturesInGameHeap) --g_texturesInGameHeap;
+            retireTextureOnly(g);
+        }
+        ++count;
+    }
+    return count;
+}
+
+// Karryn's Prison: 66 MB of battle pictures, most of them no longer drawn, left
+// no room for the canvas the figure is drawn on, and pictures only went after
+// 90 idle seconds. A refused texture now gets room within a few frames.
+static void serveRoomRequest(uint32_t now) {
+    if (!makeRoomEnabled()) return;
+    if (g_roomRequest.takeReady(now)) {
+        g_oomFailFrame = 0;
+        for (auto &entry : g_canvases) entry.second.retileRetryFrame = 0;
+    }
+    const uint64_t wanted = g_roomRequest.due();
+    if (!wanted) return;
+    uint64_t bytes = 0;
+    // Twice the size: free memory is in pieces.
+    const unsigned count = retireIdlePictures(now, 60, wanted * 2u, false, bytes);
+    g_roomRequest.retired(count, now, kTextureQuarantineFrames);
+    static unsigned s_times = 0;
+    if (++s_times <= 32 || s_times % 16 == 0)
+        cbLog("[gpu-room] refused texture: wanted=%lluKB pictures=%u bytes=%lluKB n=%u\n",
+              (unsigned long long)(wanted >> 10), count, (unsigned long long)(bytes >> 10), s_times);
+}
+
+static bool relieveGameHeap(uint32_t now) {
+    static constexpr size_t kLow = 24u << 20, kGoal = 32u << 20;
+    if (!makeRoomEnabled()) return false;
+    const size_t heapFree = gameHeapFree();
+    if (heapFree >= kLow) return false;
+    uint64_t bytes = 0;
+    const unsigned count = retireIdlePictures(now, 300, kGoal - heapFree, true, bytes);
+    if (!count) return false;
+    static unsigned s_times = 0;
+    if (++s_times <= 32 || s_times % 16 == 0)
+        cbLog("[gpu-room] game heap short: free=%uKB pictures=%u bytes=%lluKB n=%u\n",
+              (unsigned)(heapFree >> 10), count, (unsigned long long)(bytes >> 10), s_times);
+    return true;
+}
+
+// Pictures of the map before this one: out of graphics memory into the RAM pool
+// (a copy, still usable), and given up through the quarantine only when that is
+// full and graphics memory gets short. A few at a time.
+// Off with ux0:/data/runtime_keep_left_map.flag.
+static picture_room::LeftMap g_leftMap;
+static std::atomic<bool> g_mapLeftNow{false};
+static bool dropLeftMap(uint32_t now, size_t vramFree) {
+    static const bool off = ux0FlagExists("ux0:/data/runtime_keep_left_map.flag");
+    if (off || !g_leftMap.due(vramFree, now)) return false;
+    std::vector<std::pair<uint32_t, dom::Canvas *>> order;
+    for (auto &entry : g_canvases) {
+        const GpuCanvas &g = entry.second;
+        if (!g_leftMap.leftover(g.lastSampleFrame, now) || gpuBytes(g) < (128u << 10)) continue;
+        if (canDropImageTexture(entry.first, g, now, picture_room::LeftMap::kIdle)
+                ? g.mem == 'V'
+                : !g.tiles.shared() &&
+                      canEvictTiledImage(entry.first, g, now, picture_room::LeftMap::kIdle))
+            order.emplace_back(g.lastSampleFrame, entry.first);
+    }
+    std::sort(order.begin(), order.end());
+    unsigned moved = 0, retired = 0;
+    uint64_t bytes = 0;
+    bool finishedGpu = false;
+    for (auto &item : order) {
+        if (moved + retired >= 2u) break;
+        GpuCanvas &g = g_canvases[item.second];
+        const uint64_t size = gpuBytes(g);
+        if (demoteVramImageToRam(g, finishedGpu)) {
+            ++moved;
+        } else if (vramFree < picture_room::LeftMap::kRetire) {
+            if (!g.tiles.empty()) {
+                retireTiledImage(g);
+            } else {
+                savePackedBackupBeforeEvict(g, finishedGpu);
+                retireTextureOnly(g);
+            }
+            ++retired;
+        } else {
+            continue;
+        }
+        bytes += size;
+    }
+    if (!(moved + retired)) return false;
+    static unsigned s_times = 0;
+    if (++s_times <= 32 || s_times % 16 == 0)
+        cbLog("[gpu-room] map left: moved=%u given_up=%u bytes=%lluKB of=%u vram_free=%uKB n=%u\n",
+              moved, retired, (unsigned long long)(bytes >> 10), (unsigned)order.size(),
+              (unsigned)(vramFree >> 10), s_times);
+    return true;
+}
+
+// Test only: pictures go after one second undrawn, as when memory is short.
+static bool dropPicturesTest() {
+    static const bool on = ux0FlagExists("ux0:/data/runtime_drop_pictures_test.flag");
+    return on;
+}
+
 static void evictIdleImagesAtFrameBoundaryImpl() {
     pendingTiles.expire(vglGetFrameNumber());
     collectRetired();
+    if (g_mapLeftNow.exchange(false)) g_leftMap.changed(vglGetFrameNumber());
     if (!frameEvictEnabled()) return;
     const uint32_t now = vglGetFrameNumber();
+    if (dropPicturesTest() && now % 60u == 0) {
+        uint64_t bytes = 0;
+        const unsigned count = retireIdlePictures(now, 60, ~0ull, false, bytes);
+        if (count) cbLog("[gpu-room] test: pictures=%u bytes=%lluKB dropped\n", count,
+                         (unsigned long long)(bytes >> 10));
+    }
+    serveRoomRequest(now);
     // Avoid walking vitaGL mspace heaps (vglMemFree x4) on every 60 Hz frame:
     // check every 30 frames (~0.5 s) normally, or every 5 frames when textures
     // have already spilled into the 256 MB game heap so burst loads (e.g.
@@ -2405,6 +3105,8 @@ static void evictIdleImagesAtFrameBoundaryImpl() {
     const bool overCap = imageBytes > kImageSoftCap;
     const bool severeOverCap = imageBytes > kImageHardCap;
     const bool heapSpill = g_texturesInGameHeap > 0 && pFree < kPoolLowCap;
+    if (relieveGameHeap(now)) return;
+    if (dropLeftMap(now, vramFree)) return;
     if (!vramTight && !overCap && !heapSpill) return;
 
     // When only VRAM is tight (plenty of RAM free), demoting idle VRAM images
@@ -2421,7 +3123,11 @@ static void evictIdleImagesAtFrameBoundaryImpl() {
     std::vector<std::pair<uint32_t, dom::Canvas *>> order;
     for (auto &entry : g_canvases) {
         if (canDropImageTexture(entry.first, entry.second, now, idleMin) ||
-            canEvictTiledImage(entry.first, entry.second, now, idleMin))
+            // One without its blank borders frees little and is likely to be
+            // back soon (a figure's layers): it waits longest.
+            canEvictTiledImage(entry.first, entry.second, now,
+                               !severeOverCap && gpuBytes(entry.second) < kSmallPicture
+                                   ? std::max(idleMin, 5400u) : idleMin))
             order.emplace_back(entry.second.lastSampleFrame, entry.first);
     }
     if (order.empty()) return;
@@ -2535,7 +3241,7 @@ struct TiledBuild {
     // Fast path: when original encoded image bytes are retained, skip raw-RGBA
     // zlib deflate/inflate completely and buffer only the active 512-row band.
     bool useEncoded = false;
-    std::vector<uint8_t> encodedCopy;
+    SharedBytes encodedCopy;
     std::vector<dom::RGBA> bandRows;
     // 16-bit tiles: rows are only compressed while a band of tiles decodes;
     // at the band's end its rows come back from the compressed copy and go
@@ -2544,6 +3250,7 @@ struct TiledBuild {
     std::vector<uint8_t> fmt;        // per tile column, this band's format so far
     size_t bandStart = 0;            // offset in `out` where this band begins
     int bandY = 0;
+    bool madeRoom = false;           // idle pictures were already dropped for this one
     uint64_t us = 0;
     unsigned byFmt[4] = {0, 0, 0, 0};
 };
@@ -2553,17 +3260,26 @@ static bool deflateMore(TiledBuild &b, const uint8_t *in, size_t n, int flush);
 
 // Fills one finished band of 16-bit tiles (rows bandY..yEnd) directly from
 // b.bandRows (fast encoded path) or from the zlib band stream.
-static bool fillTileBand16(GpuCanvas &g, TiledBuild &b, int yEnd) {
+static bool fillTileBand16(const dom::Canvas *c, GpuCanvas &g, TiledBuild &b, int yEnd) {
     const int w = g.width, ty = b.bandY / kTile, th = yEnd - b.bandY;
     const bool preferRam = picturesPreferRamWithHeadroom((size_t)w * th * 2u);
     if (preferRam) vglHrpgTexturesPreferRam(GL_TRUE);
     for (int tx = 0; tx < g.tileCols; ++tx) {
         const int tw = std::min(kTile, w - tx * kTile);
         const uint8_t f = b.fmt[tx];
-        glBindTexture(GL_TEXTURE_2D, g.tiles[(size_t)ty * g.tileCols + tx]);
-        glTexImage2D(GL_TEXTURE_2D, 0, tex16GlFormat(f), tw, th, 0, tex16GlFormat(f),
-                     tex16GlType(f), nullptr);
-        if (glGetError() != GL_NO_ERROR || !vglGetTexDataPointer(GL_TEXTURE_2D)) {
+        const auto store = [&] {
+            glBindTexture(GL_TEXTURE_2D, g.tiles[(size_t)ty * g.tileCols + tx]);
+            glTexImage2D(GL_TEXTURE_2D, 0, tex16GlFormat(f), tw, th, 0, tex16GlFormat(f),
+                         tex16GlType(f), nullptr);
+            return glGetError() == GL_NO_ERROR && vglGetTexDataPointer(GL_TEXTURE_2D);
+        };
+        bool stored = store();
+        if (!stored && !b.madeRoom) {   // once per picture
+            b.madeRoom = true;
+            const uint64_t left = (uint64_t)w * (uint64_t)(g.height - b.bandY) * 2u;
+            stored = makeRoomForTiles(left, c) > 0 && store();
+        }
+        if (!stored) {
             if (preferRam) vglHrpgTexturesPreferRam(GL_FALSE);
             cbLog("[gpu-canvas-tile] 16-bit tile storage failed %dx%d (image %dx%d)\n",
                   tw, th, w, g.height);
@@ -2642,7 +3358,9 @@ static bool deflateMore(TiledBuild &b, const uint8_t *in, size_t n, int flush) {
         b.zs.avail_out = sizeof(chunk);
         rc = deflate(&b.zs, flush);
         if (rc == Z_STREAM_ERROR) return false;
-        b.out.insert(b.out.end(), chunk, chunk + (sizeof(chunk) - b.zs.avail_out));
+        const size_t produced = sizeof(chunk) - b.zs.avail_out;
+        if (!canvas_backing::growFor(b.out, produced, 0, canAllocBytes)) return false;
+        b.out.insert(b.out.end(), chunk, chunk + produced);
     } while (b.zs.avail_out == 0 || (flush == Z_FINISH && rc != Z_STREAM_END));
     return true;
 }
@@ -2654,7 +3372,7 @@ static bool deflateMore(TiledBuild &b, const uint8_t *in, size_t n, int flush) {
 // from different bands of the same sheet in one frame.
 struct RowCache {
     const dom::Canvas *c = nullptr;
-    const uint8_t *zip = nullptr;
+    const void *zip = nullptr;
     size_t zipSize = 0;
     int y0 = 0, n = 0;
     uint64_t lastUse = 0;
@@ -2686,6 +3404,7 @@ static size_t rowCacheBytes() {
 static SceUID g_rowCacheMu = -1;
 static SceUID g_pixLookupMu = -1;
 static std::atomic<int> g_rowCacheActive{0};
+static std::atomic<uint32_t> g_rowsHandedFrame{0};   // frame in which the main thread last got rows
 static std::atomic<int> g_pixLookupActive{0};
 
 struct SceMutexGuard {
@@ -2738,7 +3457,7 @@ static const dom::RGBA *sourceRowsImpl(const dom::Canvas *c, int y0, int n) {
     SceMutexGuard lk(g_rowCacheMu);
     for (size_t i = 0; i < kRowCacheSlots; ++i) {
         RowCache &rc = g_rowCache[i];
-        if (rc.c == c && rc.zip == g.deflated.data() && rc.zipSize == g.deflated.size() &&
+        if (rc.c == c && rc.zip == g.deflated.id() && rc.zipSize == g.deflated.size() &&
             y0 >= rc.y0 && y0 + n <= rc.y0 + rc.n) {
             rc.lastUse = ++g_rowCacheTick;
             return rc.rows.data() + (size_t)(y0 - rc.y0) * w;
@@ -2856,7 +3575,7 @@ static const dom::RGBA *sourceRowsImpl(const dom::Canvas *c, int y0, int n) {
                 for (int b = 0; b < numBands; ++b) {
                     RowCache &brc = g_rowCache[bandSlots[b]];
                     brc.c = c;
-                    brc.zip = g.deflated.data();
+                    brc.zip = g.deflated.id();
                     brc.zipSize = g.deflated.size();
                     brc.y0 = b * kBandRows;
                     brc.n = std::min(kBandRows, c->height - brc.y0);
@@ -2868,7 +3587,7 @@ static const dom::RGBA *sourceRowsImpl(const dom::Canvas *c, int y0, int n) {
                       (unsigned long long)g_rowCacheFills);
                 for (size_t i = 0; i < kRowCacheSlots; ++i) {
                     RowCache &brc = g_rowCache[i];
-                    if (brc.c == c && brc.zip == g.deflated.data() && brc.zipSize == g.deflated.size() &&
+                    if (brc.c == c && brc.zip == g.deflated.id() && brc.zipSize == g.deflated.size() &&
                         y0 >= brc.y0 && y0 + n <= brc.y0 + brc.n) {
                         brc.lastUse = ++g_rowCacheTick;
                         return brc.rows.data() + (size_t)(y0 - brc.y0) * w;
@@ -2987,7 +3706,7 @@ static const dom::RGBA *sourceRowsImpl(const dom::Canvas *c, int y0, int n) {
     }
     if (!ok) { clearRowCacheSlot(rc); return nullptr; }
     rc.c = c;
-    rc.zip = g.deflated.data();
+    rc.zip = g.deflated.id();
     rc.zipSize = g.deflated.size();
     rc.y0 = reqY0;
     rc.n = reqN;
@@ -3009,7 +3728,7 @@ static const dom::RGBA *sourceRowsImpl(const dom::Canvas *c, int y0, int n) {
 // keeps its own path.
 struct PixelLookup {
     const dom::Canvas *c = nullptr;
-    const uint8_t *zip = nullptr;
+    const void *zip = nullptr;
     size_t zipSize = 0;
     bool failed = false;
     int w = 0, h = 0;
@@ -3213,7 +3932,7 @@ static bool exactPixelImpl(dom::Canvas *c, int x, int y, uint32_t *rgba) {
     PixelLookup *hit = nullptr;
     for (size_t i = 0; i < kPixelLookupSlots; ++i) {
         PixelLookup &p = g_pixLookup[i];
-        if (p.c == c && p.zip == g.deflated.data() && p.zipSize == g.deflated.size() &&
+        if (p.c == c && p.zip == g.deflated.id() && p.zipSize == g.deflated.size() &&
             p.w == c->width && p.h == c->height) { hit = &p; break; }
     }
     if (!hit) {
@@ -3239,7 +3958,7 @@ static bool exactPixelImpl(dom::Canvas *c, int x, int y, uint32_t *rgba) {
         const uint64_t t0 = tex16NowUs();
         const bool ok = buildPixelLookup(*victim, c, g);
         victim->c = c;
-        victim->zip = g.deflated.data();
+        victim->zip = g.deflated.id();
         victim->zipSize = g.deflated.size();
         victim->w = c->width;
         victim->h = c->height;
@@ -3332,8 +4051,10 @@ static bool moveByGpuCopy(GpuCanvas &g) {
         glUseProgram(g_textureProgram.handle);
         glUniformMatrix4fv(g_textureProgram.wvp, 1, GL_FALSE, proj);
         glUniform1f(g_textureProgram.alpha, 1.0f);
+        // The shader hands out straight colours; unblended, they must be
+        // multiplied again or faint edges turn white.
         if (g_textureProgram.rgbPremultiply >= 0)
-            glUniform1f(g_textureProgram.rgbPremultiply, 0.0f);
+            glUniform1f(g_textureProgram.rgbPremultiply, 1.0f);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, g.texture);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -3443,27 +4164,42 @@ public:
     // free, largest block 15 MB). Rebuild the 16-bit tiles strip by strip
     // instead, the way the image was first loaded.
     static bool wantsRetile(const dom::Canvas *src) {
+        return droppedBigPicture(src) &&
+               vglGetFrameNumber() >= g_canvases[const_cast<dom::Canvas *>(src)].retileRetryFrame;
+    }
+    // A big picture whose tiles did not fit moments ago. It is left out of the
+    // draw: the other route needs even more memory (a full-size block).
+    static bool pictureDoesNotFit(const dom::Canvas *src) {
+        return droppedBigPicture(src) &&
+               vglGetFrameNumber() < g_canvases[const_cast<dom::Canvas *>(src)].retileRetryFrame;
+    }
+    static bool droppedBigPicture(const dom::Canvas *src) {
         if (!src || !tex16Enabled()) return false;
-        if ((uint64_t)src->width * (uint64_t)src->height * 4u < kRetileMinBytes) return false;
+        const uint64_t bytes = (uint64_t)src->width * (uint64_t)src->height * 4u;
+        if (bytes < gpu_blocks::kMinPixels * 4u) return false;
         auto it = g_canvases.find(const_cast<dom::Canvas *>(src));
         if (it == g_canvases.end()) return false;
         const GpuCanvas &g = it->second;
-        return g.tiles.empty() && !g.texture && !g.framebuffer && g.imageCopy &&
+        return (bytes >= kRetileMinBytes || !g.plainPicture) && g.tiles.empty() && !g.texture && !g.framebuffer && g.imageCopy &&
                g.deflatedIsEncoded && g.cpuValid && !g.deflated.empty() &&
-               src->pixels.empty() && !g_tiledBuilds.count(const_cast<dom::Canvas *>(src));
+               src->pixels.empty() && !g_tiledBuilds.count(const_cast<dom::Canvas *>(src)) &&
+               (bytes >= kRetileMinBytes || blockPicture(g.deflated));
     }
 
     bool retileFromEncoded(dom::Canvas *c) {
         if (!wantsRetile(c)) return false;
         static constexpr uint32_t kMagicPng = 0x474e5089u;   // "\x89PNG"
         GpuCanvas &g0 = g_canvases[c];
-        if (g0.deflated.size() < 8 || std::memcmp(g0.deflated.data(), &kMagicPng, 4) != 0)
+        if (g0.deflated.size() < 8 || (std::memcmp(g0.deflated.data(), &kMagicPng, 4) != 0 &&
+                                       std::memcmp(g0.deflated.data(), "HPIC", 4) != 0))
             return false;
         {
             auto packed = pendingTiles.take(c->width, c->height, g0.deflated, vglGetFrameNumber());
             if (!packed.empty()) {
-                const int cols = (c->width + kTile - 1) / kTile;
-                const int rows = (c->height + kTile - 1) / kTile;
+                int tw, th;
+                tiledSize(g0.deflated, c->width, c->height, tw, th);
+                const int cols = (tw + kTile - 1) / kTile;
+                const int rows = (th + kTile - 1) / kTile;
                 if (packed.size() == size_t(cols) * rows &&
                     uploadTiles(c, g0, c->width, c->height, cols, rows, packed.data())) {
                     cbLog("[gpu-canvas-tile] reused worker tiles %dx%d\n", c->width, c->height);
@@ -3472,7 +4208,18 @@ public:
                 // Failed GPU allocations leave the encoded fallback intact.
             }
         }
-        std::vector<uint8_t> enc;
+        bool noRoom = false;
+        if (retileTrimmed(c, g0, noRoom)) return true;
+        if ((uint64_t)c->width * c->height * 4u < kRetileMinBytes) {   // only blocks get here
+            if (noRoom) {
+                g0.retileRetryFrame = vglGetFrameNumber() + 300u;
+                g_roomRequest.ask((uint64_t)c->width * c->height * 2u);
+            } else {
+                notePlain(c, g0);
+            }
+            return false;
+        }
+        SharedBytes enc;
         enc.swap(g0.deflated);
         const int w = c->width, h = c->height;
         struct Ctx { VitaBackend *self; dom::Canvas *c; int w, h; bool begun; };
@@ -3493,7 +4240,7 @@ public:
             return x->self->tiledImageRows(x->c, y, n, px) ? 1 : 0;
         };
         const uint64_t t0 = tex16NowUs();
-        bool ok = beginTiledImage(c, w, h, enc.data(), enc.size());
+        bool ok = !noRoom && beginTiledImage(c, w, h, enc);
         if (ok) {
             x.begun = true;
             ok = host::decodePngStrips(enc.data(), enc.size(), 64, onBegin, onRows, &x) == 1;
@@ -3511,8 +4258,13 @@ public:
             g.imageCopy = true;
             g.cpuValid = true;
             g.gpuValid = false;
-            cbLog("[gpu-canvas-tile] retile failed c=%p %dx%d begun=%d n=%llu\n", (void *)c,
-                  w, h, (int)x.begun, (unsigned long long)g_retiled);
+            const bool wholeFits = vita_mem::canAlloc((size_t)w * h * 8u + (8u << 20));
+            if (!wholeFits) {
+                g.retileRetryFrame = vglGetFrameNumber() + 300u;
+                g_roomRequest.ask((uint64_t)w * h * 2u);
+            }
+            cbLog("[gpu-canvas-tile] retile failed c=%p %dx%d begun=%d whole=%d n=%llu\n", (void *)c,
+                  w, h, (int)x.begun, (int)wholeFits, (unsigned long long)g_retiled);
             return false;
         }
         if (g_retiled <= 16 || (g_retiled % 16) == 0)
@@ -3521,16 +4273,122 @@ public:
         return true;
     }
 
+    // The tiles again, without their blank parts: from the small compressed
+    // copy, else from the PNG, one row of tiles at a time. False leaves the
+    // canvas as it was, for the way that needs less heap; `noRoom`: the
+    // textures did not fit, and whole tiles would not either.
+    bool retileTrimmed(dom::Canvas *c, GpuCanvas &g, bool &noRoom) {
+        if (tiles32Enabled()) return false;
+        const int w = c->width, h = c->height;
+        const uint64_t t0 = tex16NowUs();
+        std::vector<canvas2d::PrepackedTile> tiles;
+        const char *from = "copy";
+        if (!g.tileBackup.empty() && g.tileBackupOf == g.deflated.data() &&
+            tile_backup::unpack(g.tileBackup, tiles, canAllocBytes)) {
+            const int cols = (w + kTile - 1) / kTile, rows = (h + kTile - 1) / kTile;
+            if (tiles.size() != (size_t)cols * rows) return false;
+            if (!uploadTiles(c, g, w, h, cols, rows, tiles.data())) {
+                noRoom = true;
+                return false;
+            }
+        } else if (HpicInfo info; blockPicture(g.deflated, &info)) {
+            from = "blocks";
+            const int tw = info.storedWidth, th = info.storedHeight;
+            TileUpload up;
+            up.start((tw + kTile - 1) / kTile, (th + kTile - 1) / kTile);
+            gpu_blocks::Tiler tiler;
+            bool failed = false;
+            if (!tiler.run(g.deflated.data(), g.deflated.size(), kTile, tileTrimEnabled(), canAllocBytes,
+                    [&](int ty, std::vector<canvas2d::PrepackedTile> &band) {
+                        for (size_t tx = 0; tx < band.size(); ++tx)
+                            if (!uploadTile(up, (size_t)ty * band.size() + tx, band[tx],
+                                            (uint64_t)tw * (th - ty * kTile), c)) {
+                                failed = true;
+                                return false;
+                            }
+                        return true;
+                    })) {
+                up.drop();
+                noRoom = failed;
+                return false;
+            }
+            adoptTiles(g, w, h, tw, th, tiler.cols, up);
+        } else {
+            from = "PNG";
+            struct Ctx {
+                VitaBackend *self;
+                dom::Canvas *c;
+                int w, h;
+                canvas2d::TileBander bander;
+                TileUpload up;
+                bool failed = false;
+            } x{this, c, w, h, {}, {}};
+            if ((uint64_t)w * std::min(kTile, h) * 4u > (16u << 20) ||
+                !x.bander.start(w, h, kTile, canAllocBytes, tileTrimEnabled())) return false;
+            x.up.start(x.bander.cols, x.bander.rows);
+            const int rc = host::decodePngStrips(
+                g.deflated.data(), g.deflated.size(), 64,
+                [](void *p, int bw, int bh) -> int {
+                    const Ctx *x = (const Ctx *)p;
+                    return bw == x->w && bh == x->h;
+                },
+                [](void *p, int y, int n, uint8_t *rows) -> int {
+                    Ctx *x = (Ctx *)p;
+                    tex16::premultiplyAndClassify(rows, (size_t)x->w * n);
+                    return x->bander.add(y, n, reinterpret_cast<const dom::RGBA *>(rows),
+                        [x](int ty, std::vector<canvas2d::PrepackedTile> &band) {
+                            for (size_t tx = 0; tx < band.size(); ++tx)
+                                if (!x->self->uploadTile(x->up, (size_t)ty * band.size() + tx, band[tx],
+                                                         (uint64_t)x->w * (x->h - ty * kTile) * 2u, x->c)) {
+                                    x->failed = true;
+                                    return false;
+                                }
+                            return true;
+                        });
+                }, &x);
+            if (rc != 1 || !x.bander.complete()) {
+                x.up.drop();
+                noRoom = x.failed;
+                return false;
+            }
+            adoptTiles(g, w, h, w, h, x.bander.cols, x.up);
+        }
+        ++g_retiled;
+        if (g_retiled <= 16 || (g_retiled % 16) == 0)
+            cbLog("[gpu-canvas-tile] retiled c=%p %dx%d from %s ms=%.1f kb=%u n=%llu\n", (void *)c,
+                  w, h, from, (tex16NowUs() - t0) / 1000.0, (unsigned)(gpuBytes(g) >> 10),
+                  (unsigned long long)g_retiled);
+        return true;
+    }
+
+    bool deferEncodedImage(dom::Canvas *c, int w, int h, const SharedBytes &encoded) override {
+        if (!c || encoded.empty() || !tex16Enabled()) return false;
+        GpuCanvas &g = g_canvases[c];
+        if (g.texture || g.framebuffer || !g.tiles.empty()) return false;
+        if ((uint64_t)w * (uint64_t)h * 4u < kRetileMinBytes && !blockPicture(encoded)) {   // one texture, made when it is drawn
+            storeEncodedFallback(c, encoded, false);
+            return true;
+        }
+        g_empty.erase(c);
+        g.deflated = encoded;
+        g.deflatedIsEncoded = true;
+        g.imageCopy = true;
+        g.cpuValid = true;
+        g.gpuValid = false;
+        g.width = g.height = 0;
+        cbLog("[gpu-canvas-tile] kept as PNG c=%p %dx%d: no room now\n", (void *)c, w, h);
+        return true;
+    }
+
     bool beginTiledImage(dom::Canvas *c, int w, int h,
-                         const uint8_t *encodedData = nullptr,
-                         size_t encodedSize = 0) override {
+                         const SharedBytes &encoded = SharedBytes()) override {
         g_empty.erase(c);
         GpuCanvas &g = g_canvases[c];
         if (g.texture || g.framebuffer || !g.tiles.empty() || w <= 0 || h <= 0)
             return false;
         const int cols = (w + kTile - 1) / kTile, rows = (h + kTile - 1) / kTile;
         bool t16 = tex16Enabled() && !tiles32Enabled();
-        const bool hasEncoded = encodedData && encodedSize > 0;
+        const bool hasEncoded = !encoded.empty();
         const size_t bandPx = (size_t)w * std::min(h, kTile);
         const size_t bandBytes = bandPx * sizeof(dom::RGBA);
         bool useBandBuf = false;
@@ -3538,7 +4396,7 @@ public:
             // 16 MB covers a 512-row band up to 8192 px wide (backed by the
             // kernel MMU large allocator so wide panoramas stay 16-bit tiled).
             if (bandBytes <= (16u << 20)) {
-                if (vita_mem::canAlloc(bandBytes)) useBandBuf = true;
+                if (vita_mem::canAllocLast(bandBytes)) useBandBuf = true;
             }
             if (!useBandBuf) t16 = false; // wide band: upload 32-bit directly without zlib
         }
@@ -3576,7 +4434,7 @@ public:
         TiledBuild &b = g_tiledBuilds[c];
         b.useEncoded = hasEncoded;
         if (hasEncoded) {
-            b.encodedCopy.assign(encodedData, encodedData + encodedSize);
+            b.encodedCopy = encoded;
             if (t16) b.bandRows.resize(bandPx);
             b.zOk = true;
         } else {
@@ -3626,7 +4484,7 @@ public:
                 if (!b.zOk) return false;
             }
             if (bandEnd) {
-                if (!fillTileBand16(g, b, y + n)) return false;
+                if (!fillTileBand16(c, g, b, y + n)) return false;
                 b.bandStart = b.out.size();
                 b.bandY = y + n;
                 b.fmt.assign((size_t)g.tileCols, tex16::k565);
@@ -3674,8 +4532,8 @@ public:
                 // without it the image cannot stay tiled.
                 if (done && b.zOk) b.zOk = deflateMore(b, nullptr, 0, Z_FINISH);
                 if (done && b.zOk && it != g_canvases.end()) {
-                    it->second.deflated.swap(b.out);
-                    it->second.deflated.shrink_to_fit();
+                    b.out.shrink_to_fit();
+                    it->second.deflated = SharedBytes(std::move(b.out));
                     it->second.deflatedIsEncoded = false;
                 } else {
                     done = false;
@@ -3709,9 +4567,8 @@ public:
     bool uploadPrepackedTiledImage(dom::Canvas *c, int w, int h,
                                    int tileSize, int cols, int rows,
                                    std::vector<canvas2d::PrepackedTile> &packed,
-                                   std::vector<uint8_t> &encoded) override {
-        const uint8_t *encodedData = encoded.data();
-        const size_t encodedSize = encoded.size();
+                                   const SharedBytes &encoded,
+                                   const SharedBytes &backup) override {
         if (!c || packed.size() != size_t(cols) * rows || encoded.empty() ||
             tileSize != kTile || w <= 0 || h <= 0 || cols <= 0 || rows <= 0 ||
             !tex16Enabled()) {
@@ -3722,8 +4579,11 @@ public:
         if (g.texture || g.framebuffer || !g.tiles.empty()) return false;
         // Pools already low (a plugin preloading dozens of big pictures):
         // keep the encoded copy and defer GPU allocation until first draw.
-        static constexpr uint64_t kDeferMargin = 12u << 20;
-        const uint64_t need = (uint64_t)w * (uint64_t)h * 2u;
+        // A picture that needs little may use more of what is left.
+        const uint64_t need = canvas2d::tileBytes(packed);
+        const uint64_t margin = std::min<uint64_t>(12u << 20, std::max<uint64_t>(2u << 20, need * 8u));
+        g.tileBackup = backup;
+        g.tileBackupOf = encoded.data();
         // ux0:/data/runtime_defer_tiled.flag (device test): always defer, so the
         // retile-on-draw path runs without first filling the pools.
         const bool forceDefer = deferTiledEnabled();
@@ -3734,29 +4594,33 @@ public:
         if (!forceDefer) {
             for (const auto &entry : g_canvases) {
                 const GpuCanvas &src = entry.second;
-                if (src.width != w || src.height != h || !src.gpuValid ||
+                if (src.width != w || src.height != h || !src.gpuValid || src.tiles.empty() ||
                     !src.tiles16 || src.tileCols != cols ||
                     src.tiles.size() != (size_t)cols * rows || !src.deflatedIsEncoded ||
                     g_tiledBuilds.count(entry.first) ||
-                    !canvas2d::sameEncodedTiles(src.deflated, encodedData, encodedSize))
+                    !canvas2d::sameEncodedTiles(src.deflated, encoded))
                     continue;
                 g.tiles = src.tiles;
                 g.tileCols = cols;
                 g.tiles16 = true;
                 g.width = w;
                 g.height = h;
+                g.texW = src.texW;
+                g.texH = src.texH;
                 g.gpuValid = true;
                 g.cpuValid = false;
                 g.deflated = src.deflated;
                 g.deflatedIsEncoded = true;
+                g.tileBackup = src.tileBackup;
+                g.tileBackupOf = src.tileBackupOf;
                 g.lastSampleFrame = vglGetFrameNumber();
                 cbLog("[gpu-canvas-tile] shared c=%p from=%p %dx%d saved=%lluKB\n",
                       (void *)c, (void *)entry.first, w, h, (unsigned long long)(need >> 10));
                 return true;
             }
         }
-        if (forceDefer || poolFree() < need + kDeferMargin) {
-            g.deflated.assign(encodedData, encodedData + encodedSize);
+        if (forceDefer || poolFree() < need + margin) {
+            g.deflated = encoded;
             g.deflatedIsEncoded = true;
             g.imageCopy = true;
             g.cpuValid = true;
@@ -3778,64 +4642,138 @@ public:
                       (unsigned long long)g_tiledDeferred);
             return true;
         }
-        g.deflated.swap(encoded);
+        g.deflated = encoded;
         g.deflatedIsEncoded = true;
         if (uploadTiles(c, g, w, h, cols, rows, packed.data())) return true;
-        g.deflated.swap(encoded);
         g_canvases.erase(c);
         return false;
     }
 
-    bool uploadTiles(dom::Canvas *c, GpuCanvas &g, int w, int h, int cols, int rows,
-                     const canvas2d::PrepackedTile *ptiles) {
-        const size_t totalTiles = (size_t)cols * (size_t)rows;
-        std::vector<GLuint> tiles(totalTiles, 0);
-        glGenTextures((GLsizei)totalTiles, tiles.data());
-        const bool preferRam = picturesPreferRamWithHeadroom((size_t)w * (size_t)h * 2u);
+    // Textures of a picture that is not complete yet.
+    struct TileUpload {
+        std::vector<GLuint> names;
+        std::vector<canvas2d::TileBox> boxes;
+        uint64_t bytes = 0;
+        unsigned byFmt[6] = {0, 0, 0, 0, 0, 0};
+        bool madeRoom = false;
+        void start(int cols, int rows) {
+            names.assign((size_t)cols * rows, 0);
+            boxes.assign(names.size(), canvas2d::TileBox());
+        }
+        // Only for textures no draw has used.
+        void drop() {
+            glDeleteTextures((GLsizei)names.size(), names.data());
+            names.clear();
+        }
+    };
+
+    // `left`: what the rest of the picture may need at most.
+    bool uploadTile(TileUpload &up, size_t i, const canvas2d::PrepackedTile &pt, uint64_t left,
+                    const dom::Canvas *c) {
+        up.boxes[i] = pt.box;
+        const size_t bytes = gpu_blocks::bytesOf(pt.texFmt, pt.box.w, pt.box.h);
+        if (!bytes) return true;   // blank
+        if (pt.packed16.size() < bytes) return false;
+        glGenTextures(1, &up.names[i]);
+        if (!up.names[i]) return false;
+        const auto store = [&] {
+            glBindTexture(GL_TEXTURE_2D, up.names[i]);
+            if (gpu_blocks::isBlocks(pt.texFmt)) {
+                // Copied here, in the chip's order already: vitaGL's own copy of DXT5 goes through a
+                // GPU transfer (RAW128) that came out wrong in Vita3K, and
+                // needs the picture a second time in graphics memory.
+                glCompressedTexImage2D(GL_TEXTURE_2D, 0,
+                    pt.texFmt == gpu_blocks::kBC1 ? GL_COMPRESSED_RGB_S3TC_DXT1_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
+                    pt.box.w, pt.box.h, 0, (GLsizei)bytes, nullptr);
+                void *at = glGetError() == GL_NO_ERROR ? vglGetTexDataPointer(GL_TEXTURE_2D) : nullptr;
+                if (!at) return false;
+                std::memcpy(at, pt.packed16.data(), bytes);
+                return true;
+            }
+            glTexImage2D(GL_TEXTURE_2D, 0, tex16GlFormat(pt.texFmt), pt.box.w, pt.box.h, 0,
+                         tex16GlFormat(pt.texFmt), tex16GlType(pt.texFmt), pt.packed16.data());
+            return glGetError() == GL_NO_ERROR && vglGetTexDataPointer(GL_TEXTURE_2D);
+        };
+        const bool preferRam = picturesPreferRamWithHeadroom(bytes);
         if (preferRam) vglHrpgTexturesPreferRam(GL_TRUE);
-        const uint64_t t0 = tex16NowUs();
-        unsigned byFmt[4] = {0, 0, 0, 0};
-        for (size_t i = 0; i < totalTiles; ++i) {
-            const canvas2d::PrepackedTile &pt = ptiles[i];
-            const GLuint t = tiles[i];
-            bool ok = (t != 0 && pt.tw > 0 && pt.th > 0 &&
-                       pt.packed16.size() >= (size_t)pt.tw * (size_t)pt.th * 2u);
-            if (ok) {
-                glBindTexture(GL_TEXTURE_2D, t);
-                glTexImage2D(GL_TEXTURE_2D, 0, tex16GlFormat(pt.texFmt), pt.tw, pt.th, 0,
-                             tex16GlFormat(pt.texFmt), tex16GlType(pt.texFmt),
-                             pt.packed16.data());
-                ok = (glGetError() == GL_NO_ERROR && vglGetTexDataPointer(GL_TEXTURE_2D));
-            }
-            if (!ok) {
-                if (preferRam) vglHrpgTexturesPreferRam(GL_FALSE);
-                cbLog("[gpu-canvas-tile] prepacked tile upload failed %dx%d (image %dx%d)\n",
-                      pt.tw, pt.th, w, h);
-                glDeleteTextures((GLsizei)totalTiles, tiles.data());
-                return false;
-            }
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            byFmt[pt.texFmt & 3u]++;
+        bool ok = store();
+        if (!ok && !up.madeRoom) {   // once per picture
+            up.madeRoom = true;
+            ok = makeRoomForTiles(left, c) > 0 && store();
         }
         if (preferRam) vglHrpgTexturesPreferRam(GL_FALSE);
-        const uint64_t upUs = tex16NowUs() - t0;
-        g.tiles.take(std::move(tiles));
+        if (!ok) {
+            cbLog("[gpu-canvas-tile] tile upload failed %dx%d (image %dx%d)\n",
+                  pt.box.w, pt.box.h, c->width, c->height);
+            return false;
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        up.bytes += bytes;
+        up.byFmt[std::min<unsigned>(pt.texFmt, 5u)]++;
+        return true;
+    }
+
+    // `tw` x `th`: the size of the tiles together.
+    void adoptTiles(GpuCanvas &g, int w, int h, int tw, int th, int cols, TileUpload &up) {
+        g_tex16Saved += (uint64_t)w * (uint64_t)h * 4u - up.bytes;
+        g.tiles.take(std::move(up.names), std::move(up.boxes), up.bytes);
         g.tileCols = cols;
         g.tiles16 = true;
         g.width = w;
         g.height = h;
+        g.texW = tw != w || th != h ? tw : 0;
+        g.texH = g.texW ? th : 0;
         g.gpuValid = true;
         g.cpuValid = false;
         g.lastSampleFrame = vglGetFrameNumber();
-        g_tex16Saved += (uint64_t)w * (uint64_t)h * 2u;
-        cbLog("[gpu-canvas-tile] prepacked c=%p %dx%d tiles=%dx%d 565=%u 5551=%u 4444=%u up_us=%llu zip=%uKB\n",
-              (void *)c, w, h, cols, rows, byFmt[1], byFmt[2], byFmt[3],
-              (unsigned long long)upUs, (unsigned)(g.deflated.size() >> 10));
         maybeLogMemoryState("tiled-image-prepacked");
+    }
+
+    bool uploadTiles(dom::Canvas *c, GpuCanvas &g, int w, int h, int cols, int rows,
+                     const canvas2d::PrepackedTile *ptiles) {
+        const uint64_t t0 = tex16NowUs();
+        const size_t total = (size_t)cols * (size_t)rows;
+        TileUpload up;
+        up.start(cols, rows);
+        uint64_t left = 0;
+        for (size_t i = 0; i < total; ++i) left += ptiles[i].packed16.size();
+        for (size_t i = 0; i < total; ++i) {
+            if (!uploadTile(up, i, ptiles[i], left, c)) {
+                up.drop();
+                return false;
+            }
+            left -= ptiles[i].packed16.size();
+        }
+        const unsigned kb = (unsigned)(up.bytes >> 10);
+        int tw = 0, th = 0;
+        for (int x = 0; x < cols; ++x) tw += ptiles[x].tw;
+        for (int y = 0; y < rows; ++y) th += ptiles[(size_t)y * cols].th;
+        adoptTiles(g, w, h, tw, th, cols, up);
+        cbLog("[gpu-canvas-tile] prepacked c=%p %dx%d tiles=%dx%d 565=%u 5551=%u 4444=%u dxt1=%u dxt5=%u up_us=%llu "
+              "zip=%uKB kb=%u of %u copy=%uKB copies=%uKB\n",
+              (void *)c, w, h, cols, rows, up.byFmt[1], up.byFmt[2], up.byFmt[3], up.byFmt[4], up.byFmt[5],
+              (unsigned long long)(tex16NowUs() - t0), (unsigned)(g.deflated.size() >> 10), kb,
+              (unsigned)((uint64_t)w * h * 2u >> 10), (unsigned)(g.tileBackup.size() >> 10),
+              (unsigned)(tile_backup::g_total.load() >> 10));
         return true;
+    }
+
+    // Stands in for the blank parts of trimmed pictures.
+    static GLuint blankTexture() {
+        static GLuint tex = 0;
+        if (!tex) {
+            static const uint16_t none[64] = {};
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, tex16GlFormat(tex16::k4444), 8, 8, 0,
+                         tex16GlFormat(tex16::k4444), tex16GlType(tex16::k4444), none);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+        return tex;
     }
 
     bool drawTiled(dom::Canvas *dst, const dom::Canvas *src, GpuCanvas &source,
@@ -3853,44 +4791,37 @@ public:
         glUniform1f(g_textureProgram.alpha, s.globalAlpha);
         if (g_textureProgram.rgbPremultiply >= 0)
             glUniform1f(g_textureProgram.rgbPremultiply, premultiplyRgb ? 1.0f : 0.0f);
-        const float kx = (float)dw / sw, ky = (float)dh / sh;
-        const int tx0 = sx / kTile, tx1 = (sx + sw - 1) / kTile;
-        const int ty0 = sy / kTile, ty1 = (sy + sh - 1) / kTile;
-        for (int ty = ty0; ty <= ty1; ++ty) {
-            for (int tx = tx0; tx <= tx1; ++tx) {
-                const int ox = tx * kTile, oy = ty * kTile;
-                const int tw = std::min(kTile, src->width - ox);
-                const int th = std::min(kTile, src->height - oy);
-                const int ix0 = std::max(sx, ox), ix1 = std::min(sx + sw, ox + tw);
-                const int iy0 = std::max(sy, oy), iy1 = std::min(sy + sh, oy + th);
-                if (ix0 >= ix1 || iy0 >= iy1) continue;
-                // Same expression for a shared edge on both sides: no seams.
-                const float fx0 = dx + (ix0 - sx) * kx, fx1 = dx + (ix1 - sx) * kx;
-                const float fy0 = dy + (iy0 - sy) * ky, fy1 = dy + (iy1 - sy) * ky;
+        const canvas2d::TileGrid grid = tileGrid(source);
+        const TiledLook look = tiledLook(canvas2d::smoothScaling(s, src, sx, sy, sw, sh, dw, dh), grid,
+                                         sx == 0 && sy == 0 && sw == src->width && sh == src->height);
+        const GLint filter = look.filter;
+        canvas2d::tileQuads(grid, sx, sy, sw, sh, (float)dx, (float)dy, (float)dw, (float)dh,
+            look.inset.first, look.inset.last, !transparentSourceIsNoop(s.gco),
+            [&](size_t i, int tw, int th) { return source.tiles.box(i, tw, th); },
+            [&](size_t i, bool blank, float x0, float y0, float x1, float y1,
+                float u0, float v0, float u1, float v1) {
                 float p[8];
-                transformPoint(s, fx0, fy0, p[0], p[1]);
-                transformPoint(s, fx1, fy0, p[2], p[3]);
-                transformPoint(s, fx0, fy1, p[4], p[5]);
-                transformPoint(s, fx1, fy1, p[6], p[7]);
-                const float u0 = (float)(ix0 - ox) / tw, u1 = (float)(ix1 - ox) / tw;
-                const float v0 = (float)(iy0 - oy) / th, v1 = (float)(iy1 - oy) / th;
+                transformPoint(s, x0, y0, p[0], p[1]);
+                transformPoint(s, x1, y0, p[2], p[3]);
+                transformPoint(s, x0, y1, p[4], p[5]);
+                transformPoint(s, x1, y1, p[6], p[7]);
                 const float verts[16] = {
                     p[0], p[1], u0, v0,
                     p[2], p[3], u1, v0,
                     p[4], p[5], u0, v1,
                     p[6], p[7], u1, v1,
                 };
-                glBindTexture(GL_TEXTURE_2D, source.tiles[(size_t)ty * source.tileCols + tx]);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glBindTexture(GL_TEXTURE_2D, blank ? blankTexture() : source.tiles[i]);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
                 drawVertices(g_textureProgram, verts, 4);
-            }
-        }
+            });
         endTarget(dst, *target);
         return true;
     }
 
-    void canvasCreated(dom::Canvas *c) override {
+    void canvasCreatedWithEmpty(dom::Canvas *c, bool pixelsEmpty) {
+        lateReplaced(c);
         if (layer.source == c) layer = {};
         g_lastOp = "canvasCreated"; g_lastOpCanvas = c;
         // Canvas width and height are separate JS properties. Allocating here
@@ -3903,37 +4834,164 @@ public:
         g.cpuValid = true;
         g.gpuValid = false;
         g.isSolid = false;
-        if (c->pixels.empty()) g_blank.insert(c);
+        if (pixelsEmpty) g_blank.insert(c);
         else g_blank.erase(c);
-        if (c->pixels.empty()) g_empty.insert(c);
+        if (pixelsEmpty) g_empty.insert(c);
         else g_empty.erase(c);
+    }
+
+    static void lateDrop(const dom::Canvas *c) {
+        const auto it = g_late.find(c);
+        if (it == g_late.end()) return;
+        const dom::Canvas *src = it->second.item.src;
+        g_late.erase(it);
+        const auto from = g_lateSources.find(src);
+        if (from == g_lateSources.end() || --from->second) return;
+        g_lateSources.erase(from);
+        const auto ghost = g_lateGhosts.find(src);
+        if (ghost == g_lateGhosts.end()) return;
+        dom::Canvas *gone = const_cast<dom::Canvas *>(*ghost);
+        g_lateGhosts.erase(ghost);
+        g_decoded.erase(gone);
+        g_imageFmt.erase(gone);
+        const auto g = g_canvases.find(gone);
+        if (g != g_canvases.end()) { retireGpuCanvas(g->second); g_canvases.erase(g); }
+        delete gone;
+    }
+    // Makes the copy that is due for `c`. `write`: the caller draws into it next.
+    void lateMake(dom::Canvas *c, bool write) {
+        const auto it = g_late.find(c);
+        if (it == g_late.end() || g_lateBusy) return;
+        const canvas2d::DrawItem item = it->second.item;
+        g_lateBusy = true;
+        g_empty.insert(c);   // that is all it holds until now
+        static const dom::CanvasStyle plain;
+        bool ok;
+        {
+            ScopedStyleOverride style(&plain);
+            ok = drawRun(c, &item, 1) == 1;
+        }
+        g_lateBusy = false;
+        if (ok || write) {
+            lateDrop(c);
+            ++g_lateMade;
+        } else {
+            g_empty.erase(c);   // no memory now: due for the next use
+        }
+        if (!ok) {
+            static unsigned n = 0;
+            if (++n <= 16) cbLog("[late-copy] c=%p %dx%d could not be made n=%u\n", (void *)c, c->width, c->height, n);
+        }
+    }
+    // Before anything draws into or changes `c`.
+    void lateTouch(dom::Canvas *c) {
+        if (g_late.empty() || g_lateBusy || !c) return;
+        lateMake(c, true);
+        while (g_lateSources.count(c)) {   // copies of what it holds now
+            dom::Canvas *copy = nullptr;
+            for (auto &entry : g_late)
+                if (entry.second.item.src == c) { copy = const_cast<dom::Canvas *>(entry.first); break; }
+            if (!copy) break;
+            lateMake(copy, true);
+        }
+    }
+    void lateRead(const dom::Canvas *c) {
+        if (!g_late.empty() && !g_lateBusy && c) lateMake(const_cast<dom::Canvas *>(c), false);
+    }
+    // `c` goes away or becomes another canvas. A picture that copies still need
+    // lives on under a stand-in, with its texture and its file.
+    void lateReplaced(dom::Canvas *c) {
+        if (g_late.empty() || !c) return;
+        lateDrop(c);
+        const auto from = g_lateSources.find(c);
+        if (from == g_lateSources.end()) return;
+        const auto g = g_canvases.find(c);
+        if (g == g_canvases.end() || g->second.keepCpuCopy || g->second.deflated.empty()) {
+            lateTouch(c);
+            return;
+        }
+        auto *ghost = new dom::Canvas();
+        ghost->width = c->width;
+        ghost->height = c->height;
+        ghost->isTiledGpu = c->isTiledGpu;
+        ghost->hasGpuEntry = 1;
+        GpuCanvas moved = std::move(g->second);
+        g_canvases.erase(g);
+        g_canvases[ghost] = std::move(moved);
+        g_decoded.insert(ghost);
+        const auto fmt = g_imageFmt.find(c);
+        if (fmt != g_imageFmt.end()) { const ImageFmt f = fmt->second; g_imageFmt[ghost] = f; }
+        const unsigned count = from->second;
+        g_lateSources.erase(from);
+        g_lateSources[ghost] = count;
+        g_lateGhosts.insert(ghost);
+        for (auto &entry : g_late)
+            if (entry.second.item.src == c) entry.second.item.src = ghost;
+    }
+    bool lateNote(dom::Canvas *dst, const canvas2d::DrawItem &it) {
+        if (g_lateBusy || dst->attachedToDOM || (int64_t)dst->width * dst->height < kLateMinPixels ||
+            !lateEnabled() || !g_empty.count(dst) || !dst->pixels.empty()) return false;
+        const dom::Canvas *src = it.src;
+        if (!src || src == dst || it.gco != dom::Gco::SOURCE_OVER || it.tint != 0xFFFFFFu ||
+            it.m[1] != 0.f || it.m[2] != 0.f || styleOf(dst).clipping || !g_decoded.count(src) ||
+            it.sw <= 0 || it.sh <= 0 || it.dw <= 0 || it.dh <= 0 ||
+            it.sx < 0 || it.sy < 0 || it.sx + it.sw > src->width || it.sy + it.sh > src->height) return false;
+        const auto to = g_canvases.find(dst);
+        if (to != g_canvases.end() && (to->second.texture || to->second.framebuffer || !to->second.tiles.empty() ||
+                                       !to->second.parked.empty() || !to->second.deflated.empty())) return false;
+        const auto from = g_canvases.find(const_cast<dom::Canvas *>(src));
+        if (from == g_canvases.end() || !from->second.imageCopy || from->second.keepCpuCopy ||
+            from->second.deflated.empty()) return false;
+        if (vglMemFree(VGL_MEM_VRAM) >= kLateRoom) return false;
+        g_late[dst] = LateCopy{it};
+        ++g_lateSources[src];
+        g_empty.erase(dst);
+        if (++g_lateNoted <= 8 || (g_lateNoted % 64) == 0)
+            cbLog("[late-copy] c=%p %dx%d waits for its first use noted=%llu made=%llu due=%u unseen=%llu\n",
+                  (void *)dst, dst->width, dst->height, (unsigned long long)g_lateNoted,
+                  (unsigned long long)g_lateMade, (unsigned)g_late.size(), (unsigned long long)g_lateUnseen);
+        return true;
+    }
+    void lateRun(dom::Canvas *dst, const canvas2d::DrawItem *items, size_t n) {
+        if (g_late.empty() || g_lateBusy) return;
+        lateTouch(dst);
+        for (size_t i = 0; i < n && !g_late.empty(); ++i)
+            if (items[i].src && !lateUnseen(dst, items[i])) lateRead(items[i].src);
+    }
+
+    void canvasCreated(dom::Canvas *c) override {
+        canvasCreatedWithEmpty(c, c->pixels.empty());
     }
 
     bool lazyBlankCanvases() override { return lazyBlankEnabled(); }
 
-    void imageLoading(dom::Canvas *c) override {
+    void imageLoadingWithMeta(dom::Canvas *c, bool hasPixels, int w, int h) {
+        lateReplaced(c);
         if (layer.source == c) layer = {};
         g_blank.erase(c);
         g_empty.erase(c);
         auto it = g_canvases.find(c);
         if (it != g_canvases.end()) it->second.isSolid = false;
         g_decoded.insert(c);
-        if (tex16Enabled() && !c->pixels.empty())
-            g_imageFmt[c] = ImageFmt{kFmtUnknown, c->width, c->height};
+        if (tex16Enabled() && hasPixels)
+            g_imageFmt[c] = ImageFmt{kFmtUnknown, w, h};
     }
 
-    void imageDecoded(dom::Canvas *c, const uint8_t *encodedData = nullptr,
-                      size_t encodedSize = 0) override {
+    void imageLoading(dom::Canvas *c) override {
+        imageLoadingWithMeta(c, !c->pixels.empty(), c->width, c->height);
+    }
+
+    void imageDecoded(dom::Canvas *c, const SharedBytes &encoded = SharedBytes()) override {
         if (layer.source == c) layer = {};
         auto it = g_canvases.find(c);
         if (it != g_canvases.end()) {
             GpuCanvas &g = it->second;
             const size_t bytes = c->pixels.size() * sizeof(dom::RGBA);
-            if (encodedData && encodedSize > 0 && g.gpuValid && g.cpuValid &&
+            if (!encoded.empty() && g.gpuValid && g.cpuValid &&
                 bytes >= kCpuBackingEvictBytes) {
                 // Keep the original compressed image bytes instead of
                 // running zlib deflate on raw RGBA: ~0.1 ms memcpy and 3-5x smaller.
-                g.deflated.assign(encodedData, encodedData + encodedSize);
+                g.deflated = encoded;
                 g.deflatedIsEncoded = true;
                 std::vector<dom::RGBA>().swap(c->pixels);
                 g_cpuBytesEvicted += bytes;
@@ -3947,7 +5005,7 @@ public:
 
     bool uploadPrepackedImage(dom::Canvas *c, uint8_t texFmt,
                               const uint8_t *packed16, size_t packedBytes,
-                              const uint8_t *encodedData, size_t encodedSize,
+                              const SharedBytes &encoded,
                               int reqTexW = 0, int reqTexH = 0) override {
         if (!c || c->width <= 0 || c->height <= 0 || !packed16 || !tex16Enabled())
             return false;
@@ -3984,8 +5042,8 @@ public:
         g.gpuValid = true;
         g.lastUseOp = ++g_opCounter;
         g.lastSampleFrame = vglGetFrameNumber();
-        if (encodedData && encodedSize > 0) {
-            g.deflated.assign(encodedData, encodedData + encodedSize);
+        if (!encoded.empty()) {
+            g.deflated = encoded;
             g.deflatedIsEncoded = true;
             g.imageCopy = true;
             std::vector<dom::RGBA>().swap(c->pixels);
@@ -3996,12 +5054,37 @@ public:
         return true;
     }
 
+    // Fallback when an asynchronously queued prepacked upload fails texture
+    // allocation on the render thread: keep the encoded PNG bytes so the next
+    // ensureTexture / ensureTiled / syncToCpu can recover after eviction.
+    void storeEncodedFallback(dom::Canvas *c, const SharedBytes &encoded, bool tiled,
+                              uint8_t texFmt = tex16::kRgba8) {
+        if (!c || encoded.empty()) return;
+        g_blank.erase(c);
+        g_empty.erase(c);
+        GpuCanvas &g = g_canvases[c];
+        g.deflated = encoded;
+        g.deflatedIsEncoded = true;
+        g.imageCopy = true;
+        g.gpuValid = false;
+        g.isSolid = false;
+        g.cpuValid = true;   // the compressed copy is the master, as for any dropped picture
+        if (tiled) {
+            g.width = g.height = 0;
+        } else {
+            g_decoded.insert(c);
+            // Rebuild it 16-bit too: memory is already short here.
+            if (texFmt != tex16::kRgba8) g_imageFmt[c] = ImageFmt{texFmt, c->width, c->height};
+        }
+    }
+
     // APNG/GIF frame players (Saihate's PixiApngAndGif) build every frame as
     // its own full-size canvas with putImageData. Kept as CPU pixels until
     // first drawn, dozens of 816x624 frames (2 MB each) ran the heap out.
     // Such a canvas is an image from here on: 16-bit texture now, compressed
     // master copy, and frame-boundary eviction may drop the texture later.
     void fullPutDone(dom::Canvas *c) override {
+        lateTouch(c);
         if (!c || (size_t)c->width * (size_t)c->height * 4u < (1u << 20)) return;
         auto it = g_canvases.find(c);
         if (it != g_canvases.end() && (it->second.framebuffer || !it->second.tiles.empty()))
@@ -4029,6 +5112,7 @@ public:
     }
 
     void canvasFreed(dom::Canvas *c) override {
+        lateReplaced(c);
         if (layer.source == c) dropLayer();
         dropRowCache(c);
         dropPixelLookup(c);
@@ -4052,6 +5136,7 @@ public:
     }
 
     bool syncToCpu(dom::Canvas *c) override {
+        lateRead(c);
         g_lastOp = "syncToCpu"; g_lastOpCanvas = c;
         const size_t count = (size_t)c->width * c->height;
         auto it = g_canvases.find(c);
@@ -4065,7 +5150,7 @@ public:
         if (!g->deflated.empty()) {
             if (restorePixelsFromDeflated(c, *g)) {
                 g->cpuValid = true;
-                std::vector<uint8_t>().swap(g->deflated);
+                g->deflated.clear();
                 g->deflatedIsEncoded = false;
                 const size_t outLen = count * sizeof(dom::RGBA);
                 pinCpuCopyIfImage(c, *g, outLen);
@@ -4075,10 +5160,15 @@ public:
                             (unsigned long long)(g_cpuBytesRestored / 1024u));
                 return true;
             }
-            g->deflated.clear();
-            g->deflatedIsEncoded = false;
+            // Out of memory for now: a loaded picture keeps its PNG for later.
+            if (!g->deflatedIsEncoded || !g->imageCopy) {
+                g->deflated.clear();
+                g->deflatedIsEncoded = false;
+            }
             std::vector<dom::RGBA>().swap(c->pixels);
         }
+        if (!g->parked.empty() && !g->cpuValid && unparkToCpu(c, *g)) return true;
+        if (!g->parked.empty()) (void)ensureTexture(c);
         if (!g->gpuValid) return false;
         g = ensureTarget(c);
         if (!g) return false;
@@ -4088,8 +5178,11 @@ public:
             // Read into the end of the pixel buffer and stretch in place: no
             // second big block (heap fragmentation).
             const int tw = texWidth(*g), th = texHeight(*g);
-            if (!vita_mem::canAlloc(count * sizeof(dom::RGBA))) return false;
-            c->pixels.resize(count);
+            if (!vita_mem::canAllocLast(count * sizeof(dom::RGBA))) return false;
+            try { c->pixels.resize(count); } catch (const std::bad_alloc &) {
+                std::vector<dom::RGBA>().swap(c->pixels);
+                return false;
+            }
             uint8_t *buf = reinterpret_cast<uint8_t *>(c->pixels.data());
             unbindTarget();
             glBindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
@@ -4100,7 +5193,11 @@ public:
             if (glGetError() != GL_NO_ERROR) return false;
             upscaleInPlace(buf, tw, th, c->width, c->height);
         } else {
-        c->pixels.resize(count);
+        if (!vita_mem::canAllocLast(count * sizeof(dom::RGBA))) return false;
+        try { c->pixels.resize(count); } catch (const std::bad_alloc &) {
+            std::vector<dom::RGBA>().swap(c->pixels);
+            return false;
+        }
         unbindTarget();
         glBindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
         glReadPixels(0, 0, c->width, c->height,
@@ -4122,6 +5219,7 @@ public:
 
     bool readPixels(dom::Canvas *c, int x, int y, int w, int h,
                     uint8_t *out) override {
+        lateRead(c);
         if (!out || w <= 0 || h <= 0) return false;
         GpuCanvas *g = ensureTarget(c);
         if (!g || !uploadCpu(c, *g)) return false;
@@ -4189,14 +5287,17 @@ public:
     }
 
     const dom::RGBA *sourceRows(const dom::Canvas *c, int y0, int n) override {
+        lateRead(c);
         return sourceRowsImpl(c, y0, n);
     }
 
     bool exactPixel(dom::Canvas *c, int x, int y, uint32_t *rgba) override {
+        lateRead(c);
         return exactPixelImpl(c, x, y, rgba);
     }
 
     void cpuModified(dom::Canvas *c) override {
+        lateTouch(c);
         if (layer.source == c) layer = {};
         dropRowCache(c);
         dropPixelLookup(c);
@@ -4211,7 +5312,7 @@ public:
         g_imageFmt.erase(c);   // edited on the CPU: no longer a plain decoded image
         g_blank.erase(c);
         g_empty.erase(c);
-        std::vector<uint8_t>().swap(g_canvases[c].deflated);
+        g_canvases[c].deflated.clear();
         g_canvases[c].deflatedIsEncoded = false;
         // A CPU fallback must invalidate an existing GPU copy, but it should
         // not allocate a texture/FBO merely because CPU pixels changed. Keep
@@ -4227,14 +5328,16 @@ public:
     }
 
     bool fillRect(dom::Canvas *c, int x, int y, int w, int h) override {
+        lateTouch(c);
+        if (!g_late.empty() && styleOf(c).hasPatternFill) lateRead(styleOf(c).patternCanvas);
         // [vita] tiny surfaces are cheaper on the CPU than one GXM render
         // target from the shared finite pool (canvas-mode MV allocates RTs
         // for every canvas, including 1x1 scraps).
-        if ((int64_t)c->width * c->height < 262144) return false;
+        if (!dom::gpuSized(c)) return false;
         logSmallOp("fillRect", c, w * 1000 + h);
         // [vita] tiny surfaces and write-once window canvases stay CPU-drawn
         // so they never trigger a 40-58 ms sceGxmCreateRenderTarget stall.
-        if (c->preferCpu || (int64_t)c->width * c->height < 262144) return false;
+        if (c->preferCpu || !dom::gpuSized(c)) return false;
         const dom::CanvasStyle &s = styleOf(c);
         if (w == 0 || h == 0) return true;
         if (w < 0 || h < 0) return false;
@@ -4388,12 +5491,10 @@ public:
                 // dark wrap seams. Tile explicitly with GL_CLAMP_TO_EDGE quads instead.
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                const int tx0 = (int)std::floor((float)x / pw);
-                const int tx1 = (int)std::ceil((float)(x + w) / pw) - 1;
-                const int ty0 = (int)std::floor((float)y / ph);
-                const int ty1 = (int)std::ceil((float)(y + h) / ph) - 1;
-                const int64_t tileCount = (int64_t)(tx1 - tx0 + 1) * (int64_t)(ty1 - ty0 + 1);
-                if (tileCount <= 0 || tileCount > 256) {
+                const pattern_tiles::Range copies = pattern_tiles::cover(x, y, w, h, pw, ph);
+                const int tx0 = copies.x0, tx1 = copies.x1, ty0 = copies.y0, ty1 = copies.y1;
+                const int64_t tileCount = copies.count();
+                if (!copies.drawable()) {
                     endTarget(c, *g);
                     return false;
                 }
@@ -4484,9 +5585,145 @@ public:
         return true;
     }
 
+    // One draw per texture of the picture. Client side clipping per triangle,
+    // as Pixi's canvas mesh renderer does it, drew the whole picture for each
+    // one: 680 screens per frame for one Spine character, which hung the GPU.
+    bool matrixBlit(dom::Canvas *dst, const dom::Canvas *src,
+                    const float *from, const int *to, const float *m) override {
+        lateTouch(dst);
+        lateRead(src);
+        if (!g_matrixProgram.handle || src == dst || dst->preferCpu ||
+            !dom::gpuSized(dst)) return false;
+        const dom::CanvasStyle &s = styleOf(dst);
+        // The shader's colours are premultiplied, so only modes that take them so.
+        if (s.gco != dom::Gco::SOURCE_OVER && s.gco != dom::Gco::LIGHTER && s.gco != dom::Gco::COPY) return false;
+        if (skipEmptySource(src, s.gco)) return true;
+        auto tiled = g_canvases.find(const_cast<dom::Canvas *>(src));
+        if (tiled != g_canvases.end() && !tiled->second.tiles.empty() && !makePlain(src, tiled->second)) return false;
+        GpuCanvas *source = ensureTexture(const_cast<dom::Canvas *>(src));
+        if (!source || !uploadCpu(const_cast<dom::Canvas *>(src), *source)) return false;
+        GpuCanvas *target = ensureTarget(dst);
+        if (!target || !beginTarget(dst, *target)) return false;
+        bool premultiplyRgb = false;
+        applyImageBlend(s.gco, premultiplyRgb, true);
+        applyClip(dst);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, source->texture);
+        const GLint filter = from[2] == to[2] && from[3] == to[3] && from[0] == std::floor(from[0]) &&
+                                     from[1] == std::floor(from[1]) && texWidth(*source) == source->width
+                                 ? GL_NEAREST : GL_LINEAR;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        float proj[16];
+        buildCanvasProjection(dst->width, dst->height, proj);
+        glUseProgram(g_matrixProgram.handle);
+        glUniformMatrix4fv(g_matrixProgram.wvp, 1, GL_FALSE, proj);
+        for (int k = 0; k < 3; ++k) glUniform4f(g_matrixRows[k], m[k * 4], m[k * 4 + 1], m[k * 4 + 2], m[k * 4 + 3]);
+        glUniform1f(g_matrixProgram.alpha, std::max(0.f, std::min(1.f, m[12] * s.globalAlpha)));
+        const float x0 = (float)to[0], y0 = (float)to[1], x1 = x0 + to[2], y1 = y0 + to[3];
+        const float u0 = from[0] / src->width, v0 = from[1] / src->height;
+        const float u1 = (from[0] + from[2]) / src->width, v1 = (from[1] + from[3]) / src->height;
+        const float verts[16] = {x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1};
+        drawVertices(g_matrixProgram, verts, 4);
+        g_empty.erase(dst);
+        endTarget(dst, *target);
+        return true;
+    }
+
+    bool drawTriangles(dom::Canvas *dst, const dom::Canvas *src, const float *xyuv, size_t verts) override {
+        lateTouch(dst);
+        lateRead(src);
+        if (dst->preferCpu || !dom::gpuSized(dst) || src == dst) return false;
+        const dom::CanvasStyle &s = styleOf(dst);
+        bool premultiplyRgb = false;
+        if (!applyImageBlend(s.gco, premultiplyRgb)) return false;
+        if ((g_gpuSkipMask & 4u) || skipEmptySource(src, s.gco)) return true;
+        if (wantsRetile(src)) retileFromEncoded(const_cast<dom::Canvas *>(src));
+        if (pictureDoesNotFit(src)) return true;
+        auto it = g_canvases.find(const_cast<dom::Canvas *>(src));
+        const bool tiled = it != g_canvases.end() && !it->second.tiles.empty() && it->second.gpuValid;
+        GpuCanvas *source = tiled ? &it->second : ensureTexture(const_cast<dom::Canvas *>(src));
+        if (!source || (!tiled && !uploadCpu(const_cast<dom::Canvas *>(src), *source))) return false;
+        GpuCanvas *target = ensureTarget(dst);
+        if (!target || !beginTarget(dst, *target)) return false;
+        if (tiled) {
+            source->lastUseOp = ++g_opCounter;
+            source->lastSampleFrame = vglGetFrameNumber();
+        }
+        // Allocating a target or uploading may have changed the blend state.
+        applyImageBlend(s.gco, premultiplyRgb);
+        applyClip(dst);
+        glActiveTexture(GL_TEXTURE0);
+        float proj[16];
+        buildCanvasProjection(dst->width, dst->height, proj);
+        glUseProgram(g_textureProgram.handle);
+        glUniformMatrix4fv(g_textureProgram.wvp, 1, GL_FALSE, proj);
+        glUniform1f(g_textureProgram.alpha, s.globalAlpha);
+        if (g_textureProgram.rgbPremultiply >= 0)
+            glUniform1f(g_textureProgram.rgbPremultiply, premultiplyRgb ? 1.0f : 0.0f);
+        const canvas2d::TileGrid grid = tiled ? tileGrid(*source)
+            : canvas2d::TileGrid{src->width, src->height, src->width, src->height, 1, 1, kTile};
+        const int cols = grid.cols, rows = grid.rows;
+        const float px = (float)grid.width / grid.stored_w, py = (float)grid.height / grid.stored_h;
+        static std::vector<float> part;
+        for (int ty = 0; ty < rows; ++ty) {
+            for (int tx = 0; tx < cols; ++tx) {
+                const int ox = tx * kTile, oy = ty * kTile;
+                const int tw = tiled ? grid.tileW(tx) : src->width;
+                const int th = tiled ? grid.tileH(ty) : src->height;
+                if (tw <= 0 || th <= 0) continue;
+                // The stored part, then the blank parts where they matter.
+                canvas2d::TileBox boxes[5] = {{0, 0, tw, th}};
+                int nBoxes = 1;
+                if (tiled) {
+                    boxes[0] = source->tiles.box((size_t)ty * cols + tx, tw, th);
+                    if ((boxes[0].w != tw || boxes[0].h != th) && !transparentSourceIsNoop(s.gco))
+                        nBoxes += canvas2d::blankRects(boxes[0], tw, th, boxes + 1);
+                }
+                for (int bi = 0; bi < nBoxes; ++bi) {
+                const canvas2d::TileBox &box = boxes[bi];
+                if (box.w <= 0 || box.h <= 0) continue;
+                part.clear();
+                const float u0 = (ox + box.x) * px, v0 = (oy + box.y) * py;
+                const float u1 = (ox + box.x + box.w) * px, v1 = (oy + box.y + box.h) * py;
+                for (size_t i = 0; i + 3 <= verts; i += 3) {
+                    const float *t = xyuv + i * 4;
+                    if (std::max({t[2], t[6], t[10]}) <= u0 || std::min({t[2], t[6], t[10]}) >= u1 ||
+                        std::max({t[3], t[7], t[11]}) <= v0 || std::min({t[3], t[7], t[11]}) >= v1) continue;
+                    triangle_clip::append(t, u0, v0, u1, v1, part);
+                }
+                if (part.empty()) continue;
+                for (size_t i = 0; i < part.size(); i += 4) {
+                    part[i + 2] = (part[i + 2] - u0) / (u1 - u0);
+                    part[i + 3] = (part[i + 3] - v0) / (v1 - v0);
+                }
+                glBindTexture(GL_TEXTURE_2D, bi ? blankTexture() :
+                              tiled ? source->tiles[(size_t)ty * cols + tx] : source->texture);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glEnableVertexAttribArray(g_textureProgram.pos);
+                if (g_textureProgram.uv >= 0) glEnableVertexAttribArray(g_textureProgram.uv);
+                for (size_t done = 0, total = part.size() / 4; done < total;) {
+                    const GLsizei b = batchOf((GLsizei)(total - done));
+                    if (b <= 0) break;
+                    const float *at = part.data() + done * 4;
+                    glVertexAttribPointer(g_textureProgram.pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), at);
+                    if (g_textureProgram.uv >= 0)
+                        glVertexAttribPointer(g_textureProgram.uv, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), at + 2);
+                    glDrawArrays(GL_TRIANGLES, 0, b);
+                    done += (size_t)b;
+                }
+                }
+            }
+        }
+        endTarget(dst, *target);
+        return true;
+    }
+
     bool drawRadialLightBatch(dom::Canvas *c, float bgR, float bgG, float bgB,
                               const canvas2d::RadialLightItem *items, size_t n) override {
-        if ((int64_t)c->width * c->height < kMinGpuTargetPixels) return false;
+        lateTouch(c);
+        if (!dom::gpuSized(c)) return false;
         if (g_gpuSkipMask & 1u) return true;
         GpuCanvas *g = ensureTarget(c);
         // The plugin already calculated every light, including flicker
@@ -4638,13 +5875,14 @@ public:
     }
 
     bool clearRect(dom::Canvas *c, int x, int y, int w, int h) override {
+        lateTouch(c);
         // [vita] tiny surfaces are cheaper on the CPU than one GXM render
         // target from the shared finite pool (canvas-mode MV allocates RTs
         // for every canvas, including 1x1 scraps).
-        if ((int64_t)c->width * c->height < 262144) return false;
+        if (!dom::gpuSized(c)) return false;
         logSmallOp("clearRect", c, w * 1000 + h);
         // [vita] tiny surfaces and write-once window canvases stay CPU-drawn.
-        if (c->preferCpu || (int64_t)c->width * c->height < 262144) return false;
+        if (c->preferCpu || !dom::gpuSized(c)) return false;
         if (w == 0 || h == 0) return true;
 
         const dom::CanvasStyle &s = styleOf(c);
@@ -4687,6 +5925,13 @@ public:
         const bool fullClear = x0 == 0 && y0 == 0 &&
                                x1 == c->width && y1 == c->height;
         if (g_gpuSkipMask & 8u) return true;
+        if (fullClear) {
+            const auto packed = g_canvases.find(c);
+            if (packed != g_canvases.end() && packedOnly(c, packed->second)) {
+                forgetParked(c, packed->second);
+                return true;
+            }
+        }
         GpuCanvas *g = ensureTarget(c);
         g_inClear = true;
         const bool begun = g && beginTarget(c, *g, fullClear);
@@ -4735,8 +5980,10 @@ public:
     bool drawImage(dom::Canvas *dst, const dom::Canvas *src,
                    int sx, int sy, int sw, int sh,
                    int dx, int dy, int dw, int dh) override {
+        lateTouch(dst);
+        lateRead(src);
         // [vita] see fillRect: keep tiny canvases off the GXM RT pool.
-        if ((int64_t)dst->width * dst->height < 262144) return false;
+        if (!dom::gpuSized(dst)) return false;
         const uint64_t t0 = tex16NowUs();
         const bool ok = drawImageGpu(dst, src, sx, sy, sw, sh, dx, dy, dw, dh);
         const uint64_t us = tex16NowUs() - t0;
@@ -4748,7 +5995,7 @@ public:
                       sw, sh, (int)styleOf(dst).gco, ok ? "ok" : g_refuseWhy, slowN);
         }
         // Big canvases on the CPU path need full-size pixel blocks: say why.
-        if (!ok && (int64_t)dst->width * dst->height >= 1000000) {
+        if (!ok && dom::gpuSized(dst)) {
             static unsigned n = 0;
             if (++n <= 40 || (n % 100) == 0)
                 cbLog("[gpu-refuse] drawImage dst=%dx%d src=%dx%d gco=%d why=%s n=%u\n",
@@ -4763,7 +6010,7 @@ public:
                       int dx, int dy, int dw, int dh) {
         g_refuseWhy = "?";
         // [vita] see fillRect: keep tiny and write-once window canvases off the GXM RT pool.
-        if (dst->preferCpu || (int64_t)dst->width * dst->height < 262144) return false;
+        if (dst->preferCpu || !dom::gpuSized(dst)) return false;
         const dom::CanvasStyle &s = styleOf(dst);
         if (sw == 0 || sh == 0 || dw == 0 || dh == 0) return true;
         if (src == dst || sw < 0 || sh < 0 || dw < 0 || dh < 0) {
@@ -4774,10 +6021,7 @@ public:
         float fdx = (float)dx, fdy = (float)dy, fdw = (float)dw, fdh = (float)dh;
         const bool outOfBounds = (sx < 0 || sy < 0 || sx + sw > src->width || sy + sh > src->height);
         if (outOfBounds) {
-            if (s.gco != dom::Gco::SOURCE_OVER && s.gco != dom::Gco::LIGHTER) {
-                g_refuseWhy = "source-rect";
-                return false;
-            }
+            // Only the drawn area changes, whatever the blend mode.
             if (fsx < 0.0f) {
                 const float cut = -fsx;
                 if (cut >= fsw) return true;
@@ -4818,6 +6062,7 @@ public:
         }
 
         if (wantsRetile(src)) retileFromEncoded(const_cast<dom::Canvas *>(src));
+        if (pictureDoesNotFit(src)) return true;
         auto tiled = g_canvases.find(const_cast<dom::Canvas *>(src));
         if (tiled != g_canvases.end() && !tiled->second.tiles.empty() &&
             tiled->second.gpuValid) {
@@ -4846,7 +6091,9 @@ public:
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, source->texture);
         // A scaled source is sampled between its texels.
-        const GLint filter = source->texW ? GL_LINEAR : GL_NEAREST;
+        const bool smooth = canvas2d::smoothScaling(s, src, sx, sy, sw, sh, dw, dh) ||
+                            (!source->texW && softTarget());
+        const GLint filter = source->texW || smooth ? GL_LINEAR : GL_NEAREST;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 
@@ -4856,10 +6103,11 @@ public:
         transformPoint(s, fdx,       fdy + fdh, p[4], p[5]);
         transformPoint(s, fdx + fdw, fdy + fdh, p[6], p[7]);
 
-        const float u0 = fsx / src->width;
-        const float v0 = fsy / src->height;
-        const float u1 = (fsx + fsw) / src->width;
-        const float v1 = (fsy + fsh) / src->height;
+        const SourceInset inset = sourceInset(smooth, source->texW != 0);
+        const float u0 = (fsx + inset.first) / src->width;
+        const float v0 = (fsy + inset.first) / src->height;
+        const float u1 = (fsx + fsw - inset.last) / src->width;
+        const float v1 = (fsy + fsh - inset.last) / src->height;
         const float verts[16] = {
             p[0], p[1], u0, v0,
             p[2], p[3], u1, v0,
@@ -4936,7 +6184,9 @@ public:
     }
 
     size_t drawImageRun(dom::Canvas *dst, const canvas2d::DrawItem *items, size_t n) override {
-        if (dst->preferCpu || (int64_t)dst->width * dst->height < 262144) return 0;
+        lateRun(dst, items, n);
+        if (n == 1 && dom::gpuSized(dst) && !dst->preferCpu && lateNote(dst, items[0])) return 1;
+        if (dst->preferCpu || !dom::gpuSized(dst)) return 0;
         size_t first = 0, count = 0;
         if (!prepareLayer(dst, items, n, first, count)) return drawRun(dst, items, n);
         if (first) {
@@ -4954,14 +6204,27 @@ public:
 
     // A run of queued sprite draws into one target: the target is bound once
     // and consecutive quads with the same texture, filter, alpha and blend go
-    // out as one triangle list. Each item covers the same pixels as
-    // drawImageGpu would (same corners, uvs, blend and clip); the run stops at
-    // the first item drawImageGpu would refuse or send down the tiled path,
-    // which then takes the ordinary per-item route.
+    // out as one triangle list. Both single-texture and tiled (kTile x kTile)
+    // sources are batched inside the same pass; the run stops only at an item
+    // drawImageGpu would refuse (out-of-bounds rect, self-draw, unsupported
+    // blend, or failed upload), which then takes the ordinary per-item route.
+    // Whether a run needs colour and alpha per picture: tints, or alphas that
+    // change so often (particles) that each would start a draw of its own.
+    static bool wantsColour(const canvas2d::DrawItem *items, size_t n) {
+        if (!g_colorProgram.handle) return false;
+        size_t changes = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (items[i].tint != 0xFFFFFFu) return true;
+            if (i && items[i].alpha != items[i - 1].alpha && items[i].src == items[i - 1].src) ++changes;
+        }
+        return changes >= 16;
+    }
+
     size_t drawRun(dom::Canvas *dst, const canvas2d::DrawItem *items, size_t n) {
-        if (dst->preferCpu || (int64_t)dst->width * dst->height < 262144) return 0;
+        if (dst->preferCpu || !dom::gpuSized(dst)) return 0;
         const bool premultiplied = g_spriteProgram.handle != 0;
-        const Program &program = premultiplied ? g_spriteProgram : g_textureProgram;
+        const bool coloured = wantsColour(items, n);
+        const Program &program = coloured ? g_colorProgram : premultiplied ? g_spriteProgram : g_textureProgram;
         const uint64_t tRun0 = tex16NowUs();
         uint64_t ensureUs = 0;
         uint64_t uploadUs = 0;
@@ -4975,7 +6238,7 @@ public:
         bool begun = false;
         static std::vector<float> verts;
         verts.clear();
-        const size_t wantCap = std::min<size_t>(n, 4096u) * 24u;
+        const size_t wantCap = std::min<size_t>(n, 4096u) * (coloured ? 54u : 24u);
         if (verts.capacity() < wantCap) verts.reserve(wantCap);
         GLuint curTex = 0; GLint curFilter = -1; float curAlpha = -1.f;
         dom::Gco curGco = dom::Gco::OTHER; bool curPremul = false; bool stateSet = false;
@@ -4983,12 +6246,32 @@ public:
         GpuCanvas *lastSource = nullptr;
         dom::Gco lastEmptyGco = dom::Gco::OTHER;
         bool lastEmpty = false;
+        bool lastTiled = false;
         float lastInvW = 0.f, lastInvH = 0.f;
         const double maxDstArea = (double)dst->width * (double)dst->height;
         float proj[16];
         auto flush = [&]() {
             if (verts.empty()) return;
             const uint64_t tFl0 = tex16NowUs();
+            if (coloured) {
+                constexpr size_t kFloats = 9, kMost = 1536;   // vertices per draw, whole quads
+                glEnableVertexAttribArray(program.pos);
+                glEnableVertexAttribArray(program.uv);
+                glEnableVertexAttribArray(g_colorProgramColor);
+                const size_t total = verts.size() / kFloats;
+                for (size_t at = 0; at < total; at += kMost) {
+                    const float *v = verts.data() + at * kFloats;
+                    glVertexAttribPointer(program.pos, 3, GL_FLOAT, GL_FALSE, kFloats * sizeof(float), v);
+                    glVertexAttribPointer(g_colorProgramColor, 4, GL_FLOAT, GL_FALSE, kFloats * sizeof(float), v + 3);
+                    glVertexAttribPointer(program.uv, 2, GL_FLOAT, GL_FALSE, kFloats * sizeof(float), v + 7);
+                    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)std::min(kMost, total - at));
+                    canvas2d::noteBatchGlDraw();
+                }
+                glDisableVertexAttribArray(g_colorProgramColor);
+                verts.clear();
+                flushUs += tex16NowUs() - tFl0;
+                return;
+            }
             const int count = (int)(verts.size() / 4);
             glEnableVertexAttribArray(program.pos);
             glVertexAttribPointer(program.pos, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), verts.data());
@@ -5001,126 +6284,14 @@ public:
             verts.clear();
             flushUs += tex16NowUs() - tFl0;
         };
-        for (; done < n; ++done) {
-            const canvas2d::DrawItem &it = items[done];
-            const dom::Canvas *src = it.src;
-            // Empty rects, self draws and missing sources take the ordinary path.
-            if (!src || src == dst || it.sw <= 0 || it.sh <= 0 || it.dw <= 0 || it.dh <= 0) break;
-            if (it.sx < 0 || it.sy < 0 || it.sx + it.sw > src->width || it.sy + it.sh > src->height) break;
-
-            GpuCanvas *source = nullptr;
-            if (src == lastSrc && (!lastEmpty || it.gco == lastEmptyGco)) {
-                if (lastEmpty) {
-                    ++g_emptySkips;
-                    g_areaEmptySkip += (double)it.dw * it.dh * std::fabs(it.m[0] * it.m[3] - it.m[1] * it.m[2]);
-                    continue;
-                }
-                source = lastSource;
-            } else {
-                if (skipEmptySource(src, it.gco)) {
-                    lastSrc = src;
-                    lastSource = nullptr;
-                    lastEmpty = true;
-                    lastEmptyGco = it.gco;
-                    ++g_emptySkips;
-                    g_areaEmptySkip += (double)it.dw * it.dh * std::fabs(it.m[0] * it.m[3] - it.m[1] * it.m[2]);
-                    continue;
-                }
-                if (wantsRetile(src)) {
-                    flush();   // GL binds below would clobber queued quads
-                    const uint64_t tRt0 = tex16NowUs();
-                    retileFromEncoded(const_cast<dom::Canvas *>(src));
-                    retileUs += tex16NowUs() - tRt0;
-                }
-                auto tiled = g_canvases.find(const_cast<dom::Canvas *>(src));
-                if (tiled != g_canvases.end() && !tiled->second.tiles.empty() && tiled->second.gpuValid) break;
-                const bool needEnsure = (tiled == g_canvases.end() || !tiled->second.texture ||
-                                         tiled->second.width != src->width || tiled->second.height != src->height);
-                // ensureTexture() calls glGenTextures/glBindTexture (and may demote VRAM
-                // textures), which would clobber the active texture binding for already-queued quads.
-                if (needEnsure) flush();
-                const uint64_t tEn0 = needEnsure ? tex16NowUs() : 0;
-                source = ensureTexture(const_cast<dom::Canvas *>(src));
-                if (needEnsure) {
-                    ensureUs += tex16NowUs() - tEn0;
-                    ++allocCount;
-                    curTex = 0;
-                    curFilter = -1;
-                }
-                if (!source) break;
-                const bool needUpload = !source->gpuValid;
-                if (needUpload) flush();   // an upload must not change quads already queued
-                const uint64_t tUp0 = needUpload ? tex16NowUs() : 0;
-                if (!uploadCpu(const_cast<dom::Canvas *>(src), *source)) break;
-                if (needUpload) {
-                    uploadUs += tex16NowUs() - tUp0;
-                    ++uploadCount;
-                    curTex = 0;
-                    curFilter = -1;
-                }
-                lastSrc = src;
-                lastSource = source;
-                lastEmpty = false;
-                lastInvW = 1.0f / (float)src->width;
-                lastInvH = 1.0f / (float)src->height;
-            }
-            if (!begun) {
-                const uint64_t tTg0 = tex16NowUs();
-                target = ensureTarget(dst);
-                if (!target || !beginTarget(dst, *target)) break;
-                targetUs += tex16NowUs() - tTg0;
-                begun = true;
-                applyClip(dst);
-                buildCanvasProjection(dst->width, dst->height, proj);
-                glUseProgram(program.handle);
-                glUniformMatrix4fv(program.wvp, 1, GL_FALSE, proj);
-            } else if (g_boundFb != target->framebuffer) {
-                // uploadCpu() may unbind g_boundFb if vitaGL renames a source FBO attachment.
-                const uint64_t tTg0 = tex16NowUs();
-                if (!beginTarget(dst, *target)) break;
-                targetUs += tex16NowUs() - tTg0;
-                applyClip(dst);
-                glUseProgram(program.handle);
-                glUniformMatrix4fv(program.wvp, 1, GL_FALSE, proj);
-                stateSet = false;
-            }
-            const GLint filter = source->texW ? GL_LINEAR : GL_NEAREST;
-            if (!stateSet || it.gco != curGco) {
-                bool premul = false;
-                flush();
-                if (!applyImageBlend(it.gco, premul, premultiplied)) break;
-                curGco = it.gco;
-                if (!stateSet || premul != curPremul) {
-                    curPremul = premul;
-                    if (program.rgbPremultiply >= 0)
-                        glUniform1f(program.rgbPremultiply, premul ? 1.0f : 0.0f);
-                }
-            }
-            if (!stateSet || source->texture != curTex || filter != curFilter) {
-                flush();
-                glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, source->texture);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-                curTex = source->texture; curFilter = filter;
-            }
-            if (!stateSet || it.alpha != curAlpha) {
-                flush();
-                glUniform1f(program.alpha, it.alpha);
-                curAlpha = it.alpha;
-            }
-            stateSet = true;
-            if (g_gpuSkipMask & 4u) continue;
-            const float u0 = (float)it.sx * lastInvW;
-            const float v0 = (float)it.sy * lastInvH;
-            const float u1 = (float)(it.sx + it.sw) * lastInvW;
-            const float v1 = (float)(it.sy + it.sh) * lastInvH;
-            const float m0 = it.m[0], m1 = it.m[1], m2 = it.m[2], m3 = it.m[3], m4 = it.m[4], m5 = it.m[5];
-            const float dx0 = (float)it.dx, dy0 = (float)it.dy;
-            const float dx1 = dx0 + (float)it.dw, dy1 = dy0 + (float)it.dh;
+        float colour[4] = {1.f, 1.f, 1.f, 1.f};
+        auto emitQuad = [&](const float m[6], float dx0, float dy0, float dx1, float dy1,
+                            float u0, float v0, float u1, float v1) {
+            const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5];
+            float quad[24];
             const size_t base = verts.size();
-            verts.resize(base + 24u);
-            float *out = verts.data() + base;
+            verts.resize(base + (coloured ? 54u : 24u));
+            float *out = coloured ? quad : verts.data() + base;
             if (m1 == 0.f && m2 == 0.f) {
                 const float x0 = m0 * dx0 + m4;
                 const float x1 = m0 * dx1 + m4;
@@ -5149,6 +6320,200 @@ public:
                                            (double)(p3 - p1) * (double)(p4 - p0));
                 g_areaDraw += (a < maxDstArea) ? a : maxDstArea;
             }
+            if (!coloured) return;
+            float *to = verts.data() + base;
+            for (int i = 0; i < 6; ++i, to += 9) {
+                to[0] = quad[i * 4]; to[1] = quad[i * 4 + 1]; to[2] = 0.f;
+                std::memcpy(to + 3, colour, sizeof(colour));
+                to[7] = quad[i * 4 + 2]; to[8] = quad[i * 4 + 3];
+            }
+        };
+        for (; done < n; ++done) {
+            const canvas2d::DrawItem &it = items[done];
+            const dom::Canvas *src = it.src;
+            // Empty rects, self draws and missing sources take the ordinary path.
+            if (it.tint != 0xFFFFFFu && !coloured) break;
+            if (!src || src == dst || it.sw <= 0 || it.sh <= 0 || it.dw <= 0 || it.dh <= 0) break;
+            if (it.sx < 0 || it.sy < 0 || it.sx + it.sw > src->width || it.sy + it.sh > src->height) break;
+            if (lateUnseen(dst, it)) { ++g_lateUnseen; continue; }
+
+            GpuCanvas *source = nullptr;
+            if (src == lastSrc && (!lastEmpty || it.gco == lastEmptyGco)) {
+                if (lastEmpty) {
+                    ++g_emptySkips;
+                    g_areaEmptySkip += (double)it.dw * it.dh * std::fabs(it.m[0] * it.m[3] - it.m[1] * it.m[2]);
+                    continue;
+                }
+                source = lastSource;
+            } else {
+                if (skipEmptySource(src, it.gco)) {
+                    lastSrc = src;
+                    lastSource = nullptr;
+                    lastEmpty = true;
+                    lastTiled = false;
+                    lastEmptyGco = it.gco;
+                    ++g_emptySkips;
+                    g_areaEmptySkip += (double)it.dw * it.dh * std::fabs(it.m[0] * it.m[3] - it.m[1] * it.m[2]);
+                    continue;
+                }
+                if (wantsRetile(src)) {
+                    flush();   // GL binds below would clobber queued quads
+                    const uint64_t tRt0 = tex16NowUs();
+                    retileFromEncoded(const_cast<dom::Canvas *>(src));
+                    retileUs += tex16NowUs() - tRt0;
+                    curTex = 0;
+                    curFilter = -1;
+                }
+                if (pictureDoesNotFit(src)) {
+                    lastSrc = nullptr;
+                    lastSource = nullptr;
+                    continue;
+                }
+                auto tiled = g_canvases.find(const_cast<dom::Canvas *>(src));
+                if (tiled != g_canvases.end() && !tiled->second.tiles.empty() && tiled->second.gpuValid) {
+                    source = &tiled->second;
+                    source->lastUseOp = ++g_opCounter;
+                    source->lastSampleFrame = vglGetFrameNumber();
+                    lastSrc = src;
+                    lastSource = source;
+                    lastEmpty = false;
+                    lastTiled = true;
+                } else {
+                    const bool needEnsure = (tiled == g_canvases.end() || !tiled->second.texture ||
+                                             tiled->second.width != src->width || tiled->second.height != src->height);
+                    // ensureTexture() calls glGenTextures/glBindTexture (and may demote VRAM
+                    // textures), which would clobber the active texture binding for already-queued quads.
+                    if (needEnsure) flush();
+                    const uint64_t tEn0 = needEnsure ? tex16NowUs() : 0;
+                    source = ensureTexture(const_cast<dom::Canvas *>(src));
+                    if (needEnsure) {
+                        ensureUs += tex16NowUs() - tEn0;
+                        ++allocCount;
+                        curTex = 0;
+                        curFilter = -1;
+                    }
+                    if (!source) break;
+                    const bool needUpload = !source->gpuValid;
+                    if (needUpload) flush();   // an upload must not change quads already queued
+                    const uint64_t tUp0 = needUpload ? tex16NowUs() : 0;
+                    if (!uploadCpu(const_cast<dom::Canvas *>(src), *source)) break;
+                    if (needUpload) {
+                        uploadUs += tex16NowUs() - tUp0;
+                        ++uploadCount;
+                        curTex = 0;
+                        curFilter = -1;
+                    }
+                    lastSrc = src;
+                    lastSource = source;
+                    lastEmpty = false;
+                    lastTiled = false;
+                    lastInvW = 1.0f / (float)src->width;
+                    lastInvH = 1.0f / (float)src->height;
+                }
+            }
+            if (!begun) {
+                const uint64_t tTg0 = tex16NowUs();
+                if (it.gco == dom::Gco::COPY && src != dst && it.m[1] == 0.f && it.m[2] == 0.f && it.m[0] > 0.f && it.m[3] > 0.f &&
+                    it.m[0] * it.dx + it.m[4] <= 0.f && it.m[0] * (it.dx + it.dw) + it.m[4] >= dst->width &&
+                    it.m[3] * it.dy + it.m[5] <= 0.f && it.m[3] * (it.dy + it.dh) + it.m[5] >= dst->height &&
+                    !styleOf(dst).clipping) {
+                    const auto packed = g_canvases.find(dst);
+                    if (packed != g_canvases.end() && packedOnly(dst, packed->second)) forgetParked(dst, packed->second);
+                }
+                target = ensureTarget(dst);
+                if (!target || !beginTarget(dst, *target)) break;
+                targetUs += tex16NowUs() - tTg0;
+                begun = true;
+                applyClip(dst);
+                buildCanvasProjection(dst->width, dst->height, proj);
+                glUseProgram(program.handle);
+                glUniformMatrix4fv(program.wvp, 1, GL_FALSE, proj);
+            } else if (g_boundFb != target->framebuffer) {
+                // uploadCpu() may unbind g_boundFb if vitaGL renames a source FBO attachment.
+                const uint64_t tTg0 = tex16NowUs();
+                if (!beginTarget(dst, *target)) break;
+                targetUs += tex16NowUs() - tTg0;
+                applyClip(dst);
+                glUseProgram(program.handle);
+                glUniformMatrix4fv(program.wvp, 1, GL_FALSE, proj);
+                stateSet = false;
+            }
+            if (!stateSet || it.gco != curGco) {
+                bool premul = false;
+                flush();
+                if (!applyImageBlend(it.gco, premul, premultiplied)) break;
+                curGco = it.gco;
+                if (!stateSet || premul != curPremul) {
+                    curPremul = premul;
+                    if (program.rgbPremultiply >= 0)
+                        glUniform1f(program.rgbPremultiply, premul ? 1.0f : 0.0f);
+                }
+            }
+            if (coloured) {
+                // Premultiplied, so the alpha scales every channel.
+                colour[0] = (float)(it.tint >> 16 & 255) / 255.f * it.alpha;
+                colour[1] = (float)(it.tint >> 8 & 255) / 255.f * it.alpha;
+                colour[2] = (float)(it.tint & 255) / 255.f * it.alpha;
+                colour[3] = it.alpha;
+            } else if (!stateSet || it.alpha != curAlpha) {
+                flush();
+                glUniform1f(program.alpha, it.alpha);
+                curAlpha = it.alpha;
+            }
+            if (!lastTiled) {
+                const bool smooth = it.smooth || (!source->texW && softTarget());
+                const GLint filter = source->texW || smooth ? GL_LINEAR : GL_NEAREST;
+                if (!stateSet || source->texture != curTex || filter != curFilter) {
+                    flush();
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, source->texture);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                    curTex = source->texture; curFilter = filter;
+                }
+                stateSet = true;
+                if (g_gpuSkipMask & 4u) continue;
+                const SourceInset inset = sourceInset(smooth, source->texW != 0);
+                const float u0 = ((float)it.sx + inset.first) * lastInvW;
+                const float v0 = ((float)it.sy + inset.first) * lastInvH;
+                const float u1 = ((float)(it.sx + it.sw) - inset.last) * lastInvW;
+                const float v1 = ((float)(it.sy + it.sh) - inset.last) * lastInvH;
+                const float dx0 = (float)it.dx, dy0 = (float)it.dy;
+                emitQuad(it.m, dx0, dy0, dx0 + (float)it.dw, dy0 + (float)it.dh, u0, v0, u1, v1);
+            } else {
+                const canvas2d::TileGrid grid = tileGrid(*source);
+                const TiledLook look = tiledLook(it.smooth, grid, it.sx == 0 && it.sy == 0 &&
+                                                 it.sw == src->width && it.sh == src->height);
+                const GLint filter = look.filter;
+                const bool blanks = !transparentSourceIsNoop(it.gco);
+                if (blanks) {   // made once; that must not touch queued quads
+                    static bool made = false;
+                    if (!made) {
+                        flush();
+                        blankTexture();
+                        curTex = 0; curFilter = -1;
+                        made = true;
+                    }
+                }
+                if (!canvas2d::tileQuads(grid, it.sx, it.sy, it.sw, it.sh, (float)it.dx, (float)it.dy,
+                        (float)it.dw, (float)it.dh, look.inset.first, look.inset.last, blanks,
+                        [&](size_t i, int tw, int th) { return source->tiles.box(i, tw, th); },
+                        [&](size_t i, bool blank, float x0, float y0, float x1, float y1,
+                            float u0, float v0, float u1, float v1) {
+                            const GLuint ttex = blank ? blankTexture() : source->tiles[i];
+                            if (!stateSet || ttex != curTex || filter != curFilter) {
+                                flush();
+                                glActiveTexture(GL_TEXTURE0);
+                                glBindTexture(GL_TEXTURE_2D, ttex);
+                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                                curTex = ttex; curFilter = filter;
+                            }
+                            stateSet = true;
+                            if (g_gpuSkipMask & 4u) return;
+                            emitQuad(it.m, x0, y0, x1, y1, u0, v0, u1, v1);
+                        })) break;
+            }
         }
         flush();
         if (begun) endTarget(dst, *target);
@@ -5173,8 +6538,9 @@ public:
                               const canvas2d::ClearRect *clears, size_t clearCount,
                               const canvas2d::DrawItem *items, size_t n,
                               size_t &drawnOut) override {
+        lateRun(dst, items, n);
         drawnOut = 0;
-        if (dst->preferCpu || (int64_t)dst->width * dst->height < 262144) return false;
+        if (dst->preferCpu || !dom::gpuSized(dst)) return false;
         const dom::CanvasStyle &dstState = styleOf(dst);
         if (std::fabs(dstState.m01) > 1e-6f || std::fabs(dstState.m10) > 1e-6f)
             return false;
@@ -5228,15 +6594,31 @@ public:
             for (; runLimit < n; ++runLimit) {
                 const canvas2d::DrawItem &it = items[runLimit];
                 const dom::Canvas *src = it.src;
+                if (it.tint != 0xFFFFFFu) break;
                 if (!src || src == dst || it.sw <= 0 || it.sh <= 0 || it.dw <= 0 || it.dh <= 0) break;
                 if (it.sx < 0 || it.sy < 0 || it.sx + it.sw > src->width || it.sy + it.sh > src->height) break;
+                if (lateUnseen(dst, it)) {
+                    ++g_lateUnseen;
+                    resolvedSources.push_back(nullptr);
+                    continue;
+                }
                 if (skipEmptySource(src, it.gco)) {
                     resolvedSources.push_back(nullptr);
                     continue;
                 }
                 if (wantsRetile(src)) retileFromEncoded(const_cast<dom::Canvas *>(src));
+                if (pictureDoesNotFit(src)) {
+                    resolvedSources.push_back(nullptr);
+                    continue;
+                }
                 auto tiled = g_canvases.find(const_cast<dom::Canvas *>(src));
-                if (tiled != g_canvases.end() && !tiled->second.tiles.empty() && tiled->second.gpuValid) break;
+                if (tiled != g_canvases.end() && !tiled->second.tiles.empty() && tiled->second.gpuValid) {
+                    if (!transparentSourceIsNoop(it.gco)) break;   // needs its blank parts
+                    tiled->second.lastUseOp = ++g_opCounter;
+                    tiled->second.lastSampleFrame = vglGetFrameNumber();
+                    resolvedSources.push_back(&tiled->second);
+                    continue;
+                }
                 GpuCanvas *source = ensureTexture(const_cast<dom::Canvas *>(src));
                 if (!source || !uploadCpu(const_cast<dom::Canvas *>(src), *source)) break;
                 resolvedSources.push_back(source);
@@ -5307,7 +6689,12 @@ public:
                     continue;
                 }
                 const dom::Canvas *src = it.src;
-                const GLint filter = source->texW ? GL_LINEAR : GL_NEAREST;
+                const bool tiled = !source->tiles.empty();
+                const canvas2d::TileGrid grid = tiled ? tileGrid(*source) : canvas2d::TileGrid{};
+                const TiledLook look = tiled ? tiledLook(it.smooth, grid, it.sx == 0 && it.sy == 0 &&
+                                                         it.sw == src->width && it.sh == src->height) : TiledLook{};
+                const bool smooth = it.smooth || (!source->texW && softTarget());
+                const GLint filter = tiled ? look.filter : source->texW || smooth ? GL_LINEAR : GL_NEAREST;
                 if (!stateSet || it.gco != curGco) {
                     bool premul = false;
                     flush();
@@ -5319,14 +6706,16 @@ public:
                             glUniform1f(g_textureProgram.rgbPremultiply, premul ? 1.0f : 0.0f);
                     }
                 }
-                if (!stateSet || source->texture != curTex || filter != curFilter) {
+                const auto use = [&](GLuint tex) {
+                    if (curTex == tex && filter == curFilter) return;
                     flush();
                     glActiveTexture(GL_TEXTURE0);
-                    glBindTexture(GL_TEXTURE_2D, source->texture);
+                    glBindTexture(GL_TEXTURE_2D, tex);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-                    curTex = source->texture; curFilter = filter;
-                }
+                    curTex = tex; curFilter = filter;
+                };
+                if (!tiled) use(source->texture);
                 if (!stateSet || it.alpha != curAlpha) {
                     flush();
                     glUniform1f(g_textureProgram.alpha, it.alpha);
@@ -5340,21 +6729,37 @@ public:
                 st.m02 = it.m[4]; st.m12 = it.m[5];
                 st.hasTransform = (it.m[0] != 1.f || it.m[1] != 0.f || it.m[2] != 0.f ||
                                    it.m[3] != 1.f || it.m[4] != 0.f || it.m[5] != 0.f);
-                float p[8];
-                transformPoint(st, (float)it.dx,         (float)it.dy,         p[0], p[1]);
-                transformPoint(st, (float)it.dx + it.dw, (float)it.dy,         p[2], p[3]);
-                transformPoint(st, (float)it.dx,         (float)it.dy + it.dh, p[4], p[5]);
-                transformPoint(st, (float)it.dx + it.dw, (float)it.dy + it.dh, p[6], p[7]);
-                const float u0 = (float)it.sx / src->width;
-                const float v0 = (float)it.sy / src->height;
-                const float u1 = (float)(it.sx + it.sw) / src->width;
-                const float v1 = (float)(it.sy + it.sh) / src->height;
-                const float q[24] = {
-                    p[0], p[1], u0, v0,  p[2], p[3], u1, v0,  p[4], p[5], u0, v1,
-                    p[4], p[5], u0, v1,  p[2], p[3], u1, v0,  p[6], p[7], u1, v1,
+                const auto add = [&](float x0, float y0, float x1, float y1,
+                                     float u0, float v0, float u1, float v1) {
+                    float p[8];
+                    transformPoint(st, x0, y0, p[0], p[1]);
+                    transformPoint(st, x1, y0, p[2], p[3]);
+                    transformPoint(st, x0, y1, p[4], p[5]);
+                    transformPoint(st, x1, y1, p[6], p[7]);
+                    const float q[24] = {
+                        p[0], p[1], u0, v0,  p[2], p[3], u1, v0,  p[4], p[5], u0, v1,
+                        p[4], p[5], u0, v1,  p[2], p[3], u1, v0,  p[6], p[7], u1, v1,
+                    };
+                    verts.insert(verts.end(), q, q + 24);
+                    g_areaDraw += quadArea(p, dst);
                 };
-                verts.insert(verts.end(), q, q + 24);
-                g_areaDraw += quadArea(p, dst);
+                if (tiled) {
+                    canvas2d::tileQuads(grid, it.sx, it.sy, it.sw, it.sh, (float)it.dx, (float)it.dy,
+                        (float)it.dw, (float)it.dh, look.inset.first, look.inset.last, false,
+                        [&](size_t i, int tw, int th) { return source->tiles.box(i, tw, th); },
+                        [&](size_t i, bool, float x0, float y0, float x1, float y1,
+                            float u0, float v0, float u1, float v1) {
+                            use(source->tiles[i]);
+                            add(x0, y0, x1, y1, u0, v0, u1, v1);
+                        });
+                    continue;
+                }
+                const SourceInset inset = sourceInset(smooth, source->texW != 0);
+                const float u0 = ((float)it.sx + inset.first) / src->width;
+                const float v0 = ((float)it.sy + inset.first) / src->height;
+                const float u1 = ((float)(it.sx + it.sw) - inset.last) / src->width;
+                const float v1 = ((float)(it.sy + it.sh) - inset.last) / src->height;
+                add((float)it.dx, (float)it.dy, (float)it.dx + it.dw, (float)it.dy + it.dh, u0, v0, u1, v1);
             }
             flush();
         }
@@ -5376,9 +6781,12 @@ public:
     }
 
     bool fillPath(dom::Canvas *c) override {
+        lateTouch(c);
+        if (!g_late.empty() && c->state.hasPatternFill) lateRead(c->state.patternCanvas);
         logSmallOp("fillPath", c, (int)c->state.pathX.size());
         const dom::CanvasStyle &s = c->state;
         if (s.pathX.size() < 3 || s.pathY.size() < 3) return true;
+        if (s.hasPatternFill) return false;   // a pattern of one colour comes as that colour
         if (s.hasGradientFill && s.gradientStops.size() > 4) return false;
         bool solidPremultiply = false;
         if (!applySolidBlend(s, solidPremultiply)) return false;
@@ -5398,7 +6806,17 @@ public:
             if (!any) return true;
             return false;
         }
+        return fillVerts(c, verts, solidPremultiply);
+    }
 
+    // The triangles of a path in one colour, worked out before (queued fills).
+    bool fillSolidVerts(dom::Canvas *c, const std::vector<float> &verts) {
+        bool solidPremultiply = false;
+        return applySolidBlend(styleOf(c), solidPremultiply) && fillVerts(c, verts, solidPremultiply);
+    }
+
+    bool fillVerts(dom::Canvas *c, const std::vector<float> &verts, bool solidPremultiply) {
+        const dom::CanvasStyle &s = styleOf(c);
         GpuCanvas *target = ensureTarget(c);
         if (!target || !beginTarget(c, *target)) return false;
         applyClip(c);
@@ -5435,6 +6853,7 @@ public:
     }
 
     bool strokePath(dom::Canvas *c) override {
+        lateTouch(c);
         logSmallOp("strokePath", c, (int)c->state.pathX.size());
         const dom::CanvasStyle &s = c->state;
         const size_t count = std::min(s.pathX.size(), s.pathY.size());
@@ -5478,11 +6897,16 @@ public:
     }
 
     bool drawText(dom::Canvas *c, const canvas2d::TextRun &run) override {
+        return drawTextRows(c, run, nullptr);
+    }
+    bool drawTextRows(dom::Canvas *c, const canvas2d::TextRun &run,
+                      const std::vector<uint8_t> *queuedRows) {
+        lateTouch(c);
         logSmallOp("drawText", c, (int)run.glyphs.size());
         if (run.glyphs.empty()) return true;
-        if (!applyBlend(c->state.gco)) return false;
+        if (!applyBlend(styleOf(c).gco)) return false;
 
-        const GLuint atlas = ensureTextAtlas(run);
+        const GLuint atlas = ensureTextAtlas(run, queuedRows);
         GpuCanvas *target = ensureTarget(c);
         if (!atlas || !target || !beginTarget(c, *target)) return false;
 
@@ -5490,7 +6914,8 @@ public:
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, atlas);
 
-        std::vector<float> verts;
+        static std::vector<float> verts;   // kept: one text after another, on one thread
+        verts.clear();
         verts.reserve(run.glyphs.size() * 6 * 4);
         auto emit = [&verts](float x, float y, float u, float v) {
             verts.push_back(x); verts.push_back(y);
@@ -5534,8 +6959,10 @@ public:
     }
 
     bool adjustTone(dom::Canvas *c, double r, double g, double b) override {
-        if (!c || c->preferCpu || (int64_t)c->width * c->height < kMinGpuTargetPixels) return false;
+        lateTouch(c);
+        if (!c || c->preferCpu || !dom::gpuSized(c)) return false;
         auto it = g_canvases.find(c);
+        if (it != g_canvases.end() && !it->second.parked.empty()) (void)ensureTexture(c);
         // Only accelerate canvases whose authoritative pixels are already on the GPU.
         if (it == g_canvases.end() || !it->second.gpuValid || it->second.cpuValid)
             return false;
@@ -5591,9 +7018,11 @@ public:
                   int sx, int sy, int sw, int sh,
                   int br, int bg, int bb, int ba,
                   int tr, int tg, int tb, int tgray) override {
+        lateTouch(dst);
+        lateRead(src);
         if (!dst || !src || sw <= 0 || sh <= 0) return false;
         if (tgray > 0 && !g_tintProgram.handle) return false;
-        if (dst->preferCpu || (int64_t)dst->width * dst->height < kMinGpuTargetPixels) return false;
+        if (dst->preferCpu || !dom::gpuSized(dst)) return false;
         if (sx < 0 || sy < 0 || sx + sw > src->width || sy + sh > src->height) return false;
         if (sw > dst->width || sh > dst->height) return false;
 
@@ -5636,7 +7065,7 @@ public:
             glUniformMatrix4fv(g_textureProgram.wvp, 1, GL_FALSE, scratchProj);
             glUniform1f(g_textureProgram.alpha, 1.0f);
             if (g_textureProgram.rgbPremultiply >= 0)
-                glUniform1f(g_textureProgram.rgbPremultiply, 0.0f);
+                glUniform1f(g_textureProgram.rgbPremultiply, 1.0f);   // unblended copy
             const float copyVerts[16] = {
                 0.f, 0.f, 0.f, 0.f,
                 (float)tw, 0.f, 1.f, 0.f,
@@ -5679,6 +7108,7 @@ public:
         // Large decoded images stored as 512x512 tiles: draw intersecting tiles
         // directly through tint_f.gxp without untiling or CPU readbacks.
         if (wantsRetile(src)) retileFromEncoded(const_cast<dom::Canvas *>(src));
+        if (pictureDoesNotFit(src)) return true;
         auto tiled = g_canvases.find(const_cast<dom::Canvas *>(src));
         if (tiled != g_canvases.end() && !tiled->second.tiles.empty() && tiled->second.gpuValid) {
             if (!g_tintProgram.handle) return false;
@@ -5704,46 +7134,23 @@ public:
                         clamp01(br), clamp01(bg), clamp01(bb),
                         clamp01(ba));
             glActiveTexture(GL_TEXTURE0);
-            const int cols = srcG.tileCols;
-            const int rows = cols > 0 ? (int)srcG.tiles.size() / cols : 0;
-            const int tx0 = std::max(0, sx / kTile);
-            const int tx1 = std::min(cols - 1, (sx + sw - 1) / kTile);
-            const int ty0 = std::max(0, sy / kTile);
-            const int ty1 = std::min(rows - 1, (sy + sh - 1) / kTile);
-            for (int ty = ty0; ty <= ty1; ++ty) {
-                const int tileY = ty * kTile;
-                const int tileH = std::min(kTile, src->height - tileY);
-                const int cy0 = std::max(sy, tileY);
-                const int cy1 = std::min(sy + sh, tileY + tileH);
-                if (cy1 <= cy0) continue;
-                const float v0 = (float)(cy0 - tileY) / (float)tileH;
-                const float v1 = (float)(cy1 - tileY) / (float)tileH;
-                const float dy0 = (float)(cy0 - sy);
-                const float dy1 = (float)(cy1 - sy);
-                for (int tx = tx0; tx <= tx1; ++tx) {
-                    const GLuint ttex = srcG.tiles[(size_t)ty * cols + tx];
-                    if (!ttex) continue;
-                    const int tileX = tx * kTile;
-                    const int tileW = std::min(kTile, src->width - tileX);
-                    const int cx0 = std::max(sx, tileX);
-                    const int cx1 = std::min(sx + sw, tileX + tileW);
-                    if (cx1 <= cx0) continue;
-                    const float u0 = (float)(cx0 - tileX) / (float)tileW;
-                    const float u1 = (float)(cx1 - tileX) / (float)tileW;
-                    const float dx0 = (float)(cx0 - sx);
-                    const float dx1 = (float)(cx1 - sx);
-                    glBindTexture(GL_TEXTURE_2D, ttex);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            const canvas2d::TileGrid grid = tileGrid(srcG);
+            const GLint filter = grid.scaled() ? GL_LINEAR : GL_NEAREST;
+            canvas2d::tileQuads(grid, sx, sy, sw, sh, 0.f, 0.f, (float)sw, (float)sh, 0.f, 0.f, true,
+                [&](size_t i, int tw, int th) { return srcG.tiles.box(i, tw, th); },
+                [&](size_t i, bool blank, float x0, float y0, float x1, float y1,
+                    float u0, float v0, float u1, float v1) {
+                    glBindTexture(GL_TEXTURE_2D, blank ? blankTexture() : srcG.tiles[i]);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
                     const float tv[16] = {
-                        dx0, dy0, u0, v0,
-                        dx1, dy0, u1, v0,
-                        dx0, dy1, u0, v1,
-                        dx1, dy1, u1, v1,
+                        x0, y0, u0, v0,
+                        x1, y0, u1, v0,
+                        x0, y1, u0, v1,
+                        x1, y1, u1, v1,
                     };
                     drawVertices(g_tintProgram, tv, 4);
-                }
-            }
+                });
             srcG.lastUseOp = ++g_opCounter;
             srcG.lastSampleFrame = vglGetFrameNumber();
             g_empty.erase(dst);
@@ -5770,13 +7177,15 @@ public:
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, source->texture);
-        const GLint filter = source->texW ? GL_LINEAR : GL_NEAREST;
+        const bool soft = !source->texW && softTarget();
+        const GLint filter = source->texW || soft ? GL_LINEAR : GL_NEAREST;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-        const float u0 = (float)sx / (float)src->width;
-        const float v0 = (float)sy / (float)src->height;
-        const float u1 = (float)(sx + sw) / (float)src->width;
-        const float v1 = (float)(sy + sh) / (float)src->height;
+        const float in = soft ? 0.5f : 0.f;
+        const float u0 = ((float)sx + in) / (float)src->width;
+        const float v0 = ((float)sy + in) / (float)src->height;
+        const float u1 = ((float)(sx + sw) - in) / (float)src->width;
+        const float v1 = ((float)(sy + sh) - in) / (float)src->height;
         const float texVerts[16] = {
             0.f, 0.f, u0, v0,
             fw,  0.f, u1, v0,
@@ -5853,6 +7262,7 @@ public:
     }
 
     float textRasterScale(dom::Canvas *c) override {
+        lateTouch(c);
         // Same preconditions as drawText(), so a canvas that will take the
         // CPU path is not given a GPU target here.
         if (!applyBlend(c->state.gco)) return 1.f;
@@ -5862,12 +7272,14 @@ public:
     }
 
     float textureScale(dom::Canvas *c) override {
+        lateRead(c);
         auto it = g_canvases.find(c);
         if (it == g_canvases.end() || !it->second.texW || it->second.width <= 0) return 1.f;
         return (float)it->second.texW / (float)it->second.width;
     }
 
     uint32_t nativeTexture(dom::Canvas *c) override {
+        lateRead(c);
         GpuCanvas *g = ensureTexture(c);
         if (!g) return 0;
         if (g->framebuffer && g->framebuffer == g_boundFb) unbindTarget();
@@ -5893,6 +7305,10 @@ static inline bool isAsyncImageGco(dom::Gco gco) {
     case dom::Gco::DESTINATION_IN:
     case dom::Gco::MULTIPLY:
     case dom::Gco::SCREEN:
+    case dom::Gco::SOURCE_IN:
+    case dom::Gco::DESTINATION_OUT:
+    case dom::Gco::DESTINATION_OVER:
+    case dom::Gco::DESTINATION_ATOP:
         return true;
     default:
         return false;
@@ -5903,7 +7319,9 @@ static inline bool isAsyncSolidGco(const dom::CanvasStyle &s) {
     if (s.gco == dom::Gco::SOURCE_OVER || s.gco == dom::Gco::LIGHTER)
         return true;
     if (s.hasGradientFill) return false;
-    if (s.gco == dom::Gco::COPY || s.gco == dom::Gco::SOURCE_ATOP)
+    if (s.gco == dom::Gco::COPY || s.gco == dom::Gco::SOURCE_ATOP ||
+        s.gco == dom::Gco::SOURCE_IN || s.gco == dom::Gco::DESTINATION_OUT ||
+        s.gco == dom::Gco::DESTINATION_OVER || s.gco == dom::Gco::DESTINATION_ATOP)
         return true;
     if (s.gco == dom::Gco::DARKEN && s.fillA == 255 && s.globalAlpha >= 0.999f)
         return true;
@@ -5956,6 +7374,11 @@ struct AsyncSlot {
     std::vector<canvas2d::DrawItem> items;
     std::vector<canvas2d::ClearRect> clears;
     std::vector<canvas2d::RadialLightItem> lights;
+    const dom::Canvas *src = nullptr;
+    std::vector<float> tris;
+    canvas2d::TextRun text;
+    std::vector<uint8_t> textRows;
+    float textScale = 1.f;
 };
 
 static constexpr int kAsyncSlotCount = 64;
@@ -6045,12 +7468,80 @@ static void execAsyncRadialLightBatch(void *raw) {
     releaseAsyncSlot();
 }
 
+static void execAsyncFillVerts(void *raw) {
+    AsyncSlot *slot = static_cast<AsyncSlot *>(raw);
+    {
+        ScopedAsyncCmd ac;
+        ScopedStyleOverride ov(&slot->style);
+        g_backend.fillSolidVerts(slot->dst, slot->tris);
+    }
+    releaseAsyncSlot();
+}
+
+// A path in one colour is drawn without waiting for the render thread, unless
+// ux0:/data/runtime_path_waits.flag exists.
+static bool pathQueueOn() {
+    static const bool on = !ux0FlagExists("ux0:/data/runtime_path_waits.flag");
+    return on;
+}
+
+static void execAsyncTriangles(void *raw) {
+    AsyncSlot *slot = static_cast<AsyncSlot *>(raw);
+    {
+        ScopedAsyncCmd ac;
+        ScopedStyleOverride ov(&slot->style);
+        g_backend.drawTriangles(slot->dst, slot->src, slot->tris.data(), slot->tris.size() / 4);
+    }
+    releaseAsyncSlot();
+}
+
+// slot->x, y, w, h: the target area; tris: the matrix, then the source area.
+static void execAsyncMatrix(void *raw) {
+    AsyncSlot *slot = static_cast<AsyncSlot *>(raw);
+    {
+        ScopedAsyncCmd ac;
+        ScopedStyleOverride ov(&slot->style);
+        const int to[4] = {slot->x, slot->y, slot->w, slot->h};
+        g_backend.matrixBlit(slot->dst, slot->src, slot->tris.data() + 13, to, slot->tris.data());
+    }
+    releaseAsyncSlot();
+}
+
 static void execAsyncFillRect(void *raw) {
     AsyncSlot *slot = static_cast<AsyncSlot *>(raw);
     {
         ScopedAsyncCmd ac;
         ScopedStyleOverride ov(&slot->style);
         g_backend.fillRect(slot->dst, slot->x, slot->y, slot->w, slot->h);
+    }
+    releaseAsyncSlot();
+}
+
+// Text is drawn without waiting (text_queue.h) unless
+// ux0:/data/runtime_text_waits.flag exists, or a queued one could not be drawn:
+// the waiting way falls back to drawing on the CPU.
+static std::atomic<bool> g_textQueueFailed{false};
+static text_queue::Sheets g_textSheets;   // game thread
+static unsigned g_textQueued = 0, g_textWaited = 0;
+static bool textQueueOn() {
+    static const bool on = !ux0FlagExists("ux0:/data/runtime_text_waits.flag");
+    return on && !g_textQueueFailed.load(std::memory_order_relaxed);
+}
+static void execAsyncText(void *raw) {
+    AsyncSlot *slot = static_cast<AsyncSlot *>(raw);
+    {
+        ScopedAsyncCmd ac;
+        ScopedStyleOverride ov(&slot->style);
+        if (!g_backend.drawTextRows(slot->dst, slot->text, &slot->textRows)) {
+            if (!g_textQueueFailed.exchange(true))
+                cbLog("[text-queue] a queued text was not drawn (%dx%d, %u letters): off from here\n",
+                      slot->dst->width, slot->dst->height, (unsigned)slot->text.glyphs.size());
+        } else if (g_backend.textureScale(slot->dst) != slot->textScale) {
+            static unsigned n = 0;
+            if (++n <= 8) cbLog("[text-queue] canvas %dx%d stored at %.3f, letters made for %.3f n=%u\n",
+                                slot->dst->width, slot->dst->height,
+                                g_backend.textureScale(slot->dst), slot->textScale, n);
+        }
     }
     releaseAsyncSlot();
 }
@@ -6091,14 +7582,14 @@ static MemoryStats computeMemoryStatsOnRenderThread() {
             out.cpuBackingBytes +=
                 (uint64_t)c->pixels.capacity() * sizeof(dom::RGBA);
         out.compressedBackingBytes +=
-            (uint64_t)g.deflated.capacity() * sizeof(uint8_t);
+            (uint64_t)g.deflated.size();
     }
     for (const auto &retired : g_retiredCanvases) {
         const GpuCanvas &g = retired.gpu;
         out.retiredTextureBytes += gpuBytes(g);
         if (g.framebuffer) out.retiredFramebuffers++;
         out.compressedBackingBytes +=
-            (uint64_t)g.deflated.capacity() * sizeof(uint8_t);
+            (uint64_t)g.deflated.size();
     }
     return out;
 }
@@ -6121,59 +7612,234 @@ static void refreshTelemetryCacheOnRenderThread() {
     }
 }
 
+// hasGpuEntry says whether deleting a canvas must also drop its g_canvases
+// entry. A backend call that fails (no room for a texture) can still have made
+// one, so ask the map instead of the result: a missed entry outlives its canvas
+// and later scene clean-ups read freed memory. Runs on the render thread while
+// the game thread waits.
+static void noteEntry(const dom::Canvas *cc) {
+    dom::Canvas *c = const_cast<dom::Canvas *>(cc);
+    if (!c || c->hasGpuEntry || g_canvases.find(c) == g_canvases.end()) return;
+    c->hasGpuEntry = 1;
+}
+static void noteTarget(const dom::Canvas *c) {
+    if (!c) return;
+    noteEntry(c);
+    if (c->state.hasPatternFill) noteEntry(c->state.patternCanvas);
+}
+
+// Decoded pictures handed to the render thread and not uploaded yet.
+static std::atomic<size_t> g_pendingUploadBytes{0};
+
+// Pictures dropped while a map did not draw them come back at their first draw,
+// decoded one after the other while the game waits: 1.2 s for seven of them on
+// the way back to Termina's map 16. The render thread has nothing to do while a
+// scene is built, so it decodes them then. Raised to call off what is queued.
+static std::atomic<uint32_t> g_aheadRun{0};
+static unsigned g_aheadCount = 0, g_aheadRefused = 0;   // render thread only
+static uint64_t g_aheadUs = 0;
+
+static bool restoreAheadEnabled() {
+    static const bool on = !ux0FlagExists("ux0:/data/runtime_no_restore_ahead.flag");
+    return on;
+}
+
+static void restoreAheadNow(dom::Canvas *c) {
+    auto it = g_canvases.find(c);
+    if (it == g_canvases.end()) return;
+    const GpuCanvas &g = it->second;
+    const uint64_t rgba = (uint64_t)std::max(0, c->width) * std::max(0, c->height) * 4u;
+    // Only a dropped picture with its file at hand. The biggest are stored in
+    // tiles or need much memory to decode: they come back when drawn.
+    if (g.gpuValid || !g.imageCopy || !g.cpuValid || g.framebuffer || !g.tiles.empty() ||
+        g.deflated.empty() || !rgba || rgba >= kRetileMinBytes) return;
+    // It may turn out not to be drawn, so never into memory that is short.
+    // (Vita3K has no graphics memory to spare: the test does without.)
+    if (gameHeapFree() < rgba + (32u << 20) ||
+        (poolFree() < rgba / 2u + (12u << 20) && !dropPicturesTest())) {
+        ++g_aheadRefused;
+        return;
+    }
+    const uint64_t t0 = tex16NowUs();
+    GpuCanvas *e = ensureTexture(c);
+    if (e && uploadCpu(c, *e)) ++g_aheadCount;
+    g_aheadUs += tex16NowUs() - t0;
+}
+
 class ThreadedVitaBackend final : public canvas2d::Backend {
 public:
+    bool exactQuadEdges() const override { return true; }
     void canvasCreated(dom::Canvas *c) override {
         if (!c) return;
-        // Small blank canvases don't need an eager GPU entry on creation.
-        if (c->preferCpu || (int64_t)c->width * c->height < 262144) return;
+        c->textScale = 0.f;
+        // Small blank canvases don't need an eager GPU entry on creation,
+        // unless they already have a GPU entry whose stale texture must be invalidated.
+        if (!c->hasGpuEntry && (c->preferCpu || !dom::gpuSized(c))) return;
         c->hasGpuEntry = 1;
-        vita_render_thread::runSync([&] { g_backend.canvasCreated(c); });
+        const bool pixelsEmpty = c->pixels.empty();
+        if (vita_render_thread::active() && !vita_render_thread::isRenderThread()) {
+            struct Job { dom::Canvas *c; bool pixelsEmpty; };
+            vita_render_thread::postAsync([](void *raw) {
+                auto *j = static_cast<Job *>(raw);
+                g_backend.canvasCreatedWithEmpty(j->c, j->pixelsEmpty);
+                delete j;
+            }, new Job{c, pixelsEmpty});
+            return;
+        }
+        vita_render_thread::runSync([&] { g_backend.canvasCreatedWithEmpty(c, pixelsEmpty); });
     }
     void imageLoading(dom::Canvas *c) override {
         if (!c) return;
+        c->textScale = 0.f;
         c->hasGpuEntry = 1;
         vita_render_thread::runSync([&] { g_backend.imageLoading(c); });
     }
+    void restoreAhead(dom::Canvas *c) override {
+        // Without an entry nothing was dropped. With one, canvasFreed() waits
+        // for the render thread, so the job never outlives its canvas.
+        if (!c || !c->hasGpuEntry || !restoreAheadEnabled() ||
+            !vita_render_thread::active() || vita_render_thread::isRenderThread()) return;
+        struct Job { dom::Canvas *c; uint32_t run; };
+        vita_render_thread::postAsync([](void *raw) {
+            ScopedAsyncCmd ac;
+            auto *j = static_cast<Job *>(raw);
+            if (j->run == g_aheadRun) restoreAheadNow(j->c);
+            delete j;
+        }, new Job{c, g_aheadRun});
+    }
+    void restoreAheadEnd() override {
+        if (!restoreAheadEnabled() || !vita_render_thread::active()) return;
+        ++g_aheadRun;
+        vita_render_thread::postAsync([](void *) {
+            if (g_aheadCount || g_aheadRefused)
+                cbLog("[gpu-ahead] pictures brought back while the scene was built: %u in %.1f ms, "
+                      "left for lack of memory: %u\n",
+                      g_aheadCount, g_aheadUs / 1000.0, g_aheadRefused);
+            g_aheadCount = g_aheadRefused = 0;
+            g_aheadUs = 0;
+        }, nullptr);
+    }
     bool lazyBlankCanvases() override { return g_backend.lazyBlankCanvases(); }
-    void imageDecoded(dom::Canvas *c, const uint8_t *encodedData = nullptr,
-                      size_t encodedSize = 0) override {
+    void imageDecoded(dom::Canvas *c, const SharedBytes &encoded = SharedBytes()) override {
         if (!c) return;
         c->hasGpuEntry = 1;
         vita_render_thread::runSync([&] {
-            g_backend.imageDecoded(c, encodedData, encodedSize);
+            g_backend.imageDecoded(c, encoded);
         });
     }
     bool uploadPrepackedImage(dom::Canvas *c, uint8_t texFmt,
                               const uint8_t *packed16, size_t packedBytes,
-                              const uint8_t *encodedData, size_t encodedSize,
+                              const SharedBytes &encoded,
                               int texW = 0, int texH = 0) override {
         bool ok = false;
         vita_render_thread::runSync([&] {
             ok = g_backend.uploadPrepackedImage(c, texFmt, packed16, packedBytes,
-                                                encodedData, encodedSize, texW, texH);
+                                                encoded, texW, texH);
+            noteEntry(c);
         });
         if (ok && c) c->hasGpuEntry = 1;
         return ok;
     }
+    bool uploadPrepackedImageMove(dom::Canvas *c, uint8_t texFmt,
+                                  canvas2d::Bytes &&packed16,
+                                  const SharedBytes &encoded,
+                                  int texW = 0, int texH = 0) override {
+        if (!c || c->width <= 0 || c->height <= 0 || packed16.empty() ||
+            !tex16Enabled() || texFmt == tex16::kRgba8)
+            return false;
+        const int uw = (texW > 0 && texW <= c->width) ? texW : c->width;
+        const int uh = (texH > 0 && texH <= c->height) ? texH : c->height;
+        const size_t expected = (size_t)uw * (size_t)uh * 2u;
+        if (packed16.size() < expected) return false;
+        if (!vita_render_thread::active() || vita_render_thread::isRenderThread() ||
+            encoded.empty()) {
+            return uploadPrepackedImage(c, texFmt, packed16.data(), packed16.size(),
+                                        encoded, texW, texH);
+        }
+        struct AsyncPrepackJob {
+            dom::Canvas *c;
+            uint8_t texFmt;
+            canvas2d::Bytes packed16;
+            SharedBytes encoded;
+            int texW;
+            int texH;
+        };
+        AsyncPrepackJob *job = new AsyncPrepackJob{
+            c, texFmt, std::move(packed16), encoded, texW, texH};
+        c->hasGpuEntry = 1;
+        g_pendingUploadBytes += job->packed16.size();
+        vita_render_thread::postAsync([](void *raw) {
+            ScopedAsyncCmd ac;
+            auto *j = static_cast<AsyncPrepackJob *>(raw);
+            if (!g_backend.uploadPrepackedImage(j->c, j->texFmt,
+                                                j->packed16.data(), j->packed16.size(),
+                                                j->encoded, j->texW, j->texH)) {
+                g_backend.storeEncodedFallback(j->c, j->encoded, false, j->texFmt);
+            }
+            g_pendingUploadBytes -= j->packed16.size();
+            delete j;
+        }, job);
+        return true;
+    }
     bool uploadPrepackedTiledImage(dom::Canvas *c, int w, int h,
                                    int tileSize, int cols, int rows,
                                    std::vector<canvas2d::PrepackedTile> &tiles,
-                                   std::vector<uint8_t> &encoded) override {
+                                   const SharedBytes &encoded,
+                                   const SharedBytes &backup) override {
+        if (!c || tiles.size() != (size_t)cols * (size_t)rows || encoded.empty() ||
+            tileSize != kTile || w <= 0 || h <= 0 || cols <= 0 || rows <= 0 ||
+            !tex16Enabled()) {
+            return false;
+        }
+        if (!vita_render_thread::active() || vita_render_thread::isRenderThread()) {
+            bool ok = false;
+            vita_render_thread::runSync([&] {
+                ok = g_backend.uploadPrepackedTiledImage(c, w, h, tileSize, cols, rows,
+                                                         tiles, encoded, backup);
+                noteEntry(c);
+            });
+            if (ok && c) { c->hasGpuEntry = 1; c->isTiledGpu = 1; }
+            return ok;
+        }
+        struct AsyncTiledPrepackJob {
+            dom::Canvas *c;
+            int w, h, tileSize, cols, rows;
+            std::vector<canvas2d::PrepackedTile> tiles;
+            SharedBytes encoded, backup;
+            size_t bytes;   // without the blank parts
+        };
+        AsyncTiledPrepackJob *job = new AsyncTiledPrepackJob{
+            c, w, h, tileSize, cols, rows, {}, encoded, backup,
+            (size_t)canvas2d::tileBytes(tiles)};
+        job->tiles.swap(tiles);
+        c->hasGpuEntry = 1;
+        c->isTiledGpu = 1;
+        g_pendingUploadBytes += job->bytes;
+        vita_render_thread::postAsync([](void *raw) {
+            ScopedAsyncCmd ac;
+            auto *j = static_cast<AsyncTiledPrepackJob *>(raw);
+            if (!g_backend.uploadPrepackedTiledImage(j->c, j->w, j->h,
+                                                     j->tileSize, j->cols, j->rows,
+                                                     j->tiles, j->encoded, j->backup)) {
+                g_backend.storeEncodedFallback(j->c, j->encoded, true);
+            }
+            g_pendingUploadBytes -= j->bytes;
+            delete j;
+        }, job);
+        return true;
+    }
+    bool deferEncodedImage(dom::Canvas *c, int w, int h, const SharedBytes &encoded) override {
         bool ok = false;
-        vita_render_thread::runSync([&] {
-            ok = g_backend.uploadPrepackedTiledImage(c, w, h, tileSize, cols, rows,
-                                                     tiles, encoded);
-        });
+        vita_render_thread::runSync([&] { ok = g_backend.deferEncodedImage(c, w, h, encoded); noteEntry(c); });
         if (ok && c) { c->hasGpuEntry = 1; c->isTiledGpu = 1; }
         return ok;
     }
     bool beginTiledImage(dom::Canvas *c, int w, int h,
-                         const uint8_t *encodedData = nullptr,
-                         size_t encodedSize = 0) override {
+                         const SharedBytes &encoded = SharedBytes()) override {
         bool ok = false;
         vita_render_thread::runSync([&] {
-            ok = g_backend.beginTiledImage(c, w, h, encodedData, encodedSize);
+            ok = g_backend.beginTiledImage(c, w, h, encoded);
+            noteEntry(c);
         });
         if (ok && c) { c->hasGpuEntry = 1; c->isTiledGpu = 1; }
         return ok;
@@ -6190,9 +7856,9 @@ public:
         return ok;
     }
     bool adjustTone(dom::Canvas *c, double r, double g, double b) override {
-        if (!c || c->preferCpu || (int64_t)c->width * c->height < 262144) return false;
+        if (!c || c->preferCpu || !dom::gpuSized(c)) return false;
         bool ok = false;
-        vita_render_thread::runSync([&] { ok = g_backend.adjustTone(c, r, g, b); });
+        vita_render_thread::runSync([&] { ok = g_backend.adjustTone(c, r, g, b); noteTarget(c); });
         if (ok) { c->hasGpuEntry = 1; c->gpuTargetDirty = 1; }
         return ok;
     }
@@ -6203,6 +7869,7 @@ public:
         bool ok = false;
         vita_render_thread::runSync([&] {
             ok = g_backend.tintBlit(dst, src, sx, sy, sw, sh, br, bg, bb, ba, tr, tg, tb, tgray);
+            noteTarget(dst); noteEntry(src);
         });
         if (ok && dst) { dst->hasGpuEntry = 1; dst->gpuTargetDirty = 1; }
         if (ok && src) const_cast<dom::Canvas *>(src)->hasGpuEntry = 1;
@@ -6210,6 +7877,7 @@ public:
     }
     void fullPutDone(dom::Canvas *c) override {
         if (!c) return;
+        c->textScale = 0.f;
         dropRowCache(c);
         dropPixelLookup(c);
         c->hasGpuEntry = 1;
@@ -6218,6 +7886,7 @@ public:
     }
     void canvasFreed(dom::Canvas *c) override {
         if (!c) return;
+        c->textScale = 0.f;
         dropRowCache(c);
         dropPixelLookup(c);
         if (!c->hasGpuEntry && c->queuedFrame <= vita_render_thread::completedFrame())
@@ -6228,14 +7897,18 @@ public:
         c->gpuTargetDirty = 0;
     }
     bool syncToCpu(dom::Canvas *c) override {
-        if (!c || !c->hasGpuEntry) return false;
+        if (!c) return false;
+        c->cpuUseFrame = vita_render_thread::currentSubmitFrame();
+        if (!c->hasGpuEntry) return false;
         const size_t count = (size_t)std::max(0, c->width) * (size_t)std::max(0, c->height);
         if (!c->isTiledGpu && !c->gpuTargetDirty && c->pixels.size() >= count)
             return false;
         bool rb = false;
         vita_render_thread::runSync([&] { rb = g_backend.syncToCpu(c); });
+        c->textScale = 0.f;
         c->gpuTargetDirty = 0;
         c->isTiledGpu = 0;
+        c->storedPixels = 0;
         return rb;
     }
     bool readPixels(dom::Canvas *c, int x, int y, int w, int h, uint8_t *out) override {
@@ -6246,14 +7919,17 @@ public:
     }
     void cpuModified(dom::Canvas *c) override {
         if (!c) return;
+        c->textScale = 0.f;
         dropRowCache(c);
         dropPixelLookup(c);
         c->gpuTargetDirty = 0;
+        c->storedPixels = 0;
         if (!c->hasGpuEntry) return;
         vita_render_thread::postAsync(execAsyncCpuModified, c);
     }
     const dom::RGBA *sourceRows(const dom::Canvas *c, int y0, int n) override {
         if (!c || !c->hasGpuEntry) return nullptr;
+        g_rowsHandedFrame.store(vita_render_thread::currentSubmitFrame());   // before the lookup's lock
         if (const dom::RGBA *hit = sourceRowsCacheHit(c, y0, n)) return hit;
         const dom::RGBA *ptr = nullptr;
         vita_render_thread::runSync([&] { ptr = g_backend.sourceRows(c, y0, n); });
@@ -6269,7 +7945,7 @@ public:
     }
 
     bool fillRect(dom::Canvas *c, int x, int y, int w, int h) override {
-        if (!c || c->preferCpu || (int64_t)c->width * c->height < 262144) return false;
+        if (!c || c->preferCpu || !dom::gpuSized(c)) return false;
         if (w == 0 || h == 0) return true;
         if (w < 0 || h < 0) return false;
         const dom::CanvasStyle &s = c->state;
@@ -6284,18 +7960,13 @@ public:
             const int ph = s.patternCanvas->height;
             bool tileOk = isPow2(pw) && isPow2(ph);
             if (!tileOk) {
-                const int tx0 = (int)std::floor((float)x / pw);
-                const int tx1 = (int)std::ceil((float)(x + w) / pw) - 1;
-                const int ty0 = (int)std::floor((float)y / ph);
-                const int ty1 = (int)std::ceil((float)(y + h) / ph) - 1;
-                const int64_t tc = (int64_t)(tx1 - tx0 + 1) * (int64_t)(ty1 - ty0 + 1);
-                tileOk = (tc > 0 && tc <= 256);
+                tileOk = pattern_tiles::cover(x, y, w, h, pw, ph).drawable();
             }
             if (!s.patternCanvas->isTiledGpu && tileOk) {
                 asyncPat = true;
             } else {
                 bool ok = false;
-                vita_render_thread::runSync([&] { ok = g_backend.fillRect(c, x, y, w, h); });
+                vita_render_thread::runSync([&] { ok = g_backend.fillRect(c, x, y, w, h); noteTarget(c); });
             if (ok) {
                 c->hasGpuEntry = 1;
                 c->gpuTargetDirty = 1;
@@ -6322,7 +7993,7 @@ public:
             }
             if (!asyncSat) {
                 bool ok = false;
-                vita_render_thread::runSync([&] { ok = g_backend.fillRect(c, x, y, w, h); });
+                vita_render_thread::runSync([&] { ok = g_backend.fillRect(c, x, y, w, h); noteTarget(c); });
                 if (ok) { c->hasGpuEntry = 1; c->gpuTargetDirty = 1; }
                 return ok;
             }
@@ -6363,7 +8034,7 @@ public:
     }
 
     bool clearRect(dom::Canvas *c, int x, int y, int w, int h) override {
-        if (!c || c->preferCpu || (int64_t)c->width * c->height < 262144) return false;
+        if (!c || c->preferCpu || !dom::gpuSized(c)) return false;
         if (w == 0 || h == 0) return true;
         const dom::CanvasStyle &s = c->state;
         if (std::fabs(s.m01) > 1e-6f || std::fabs(s.m10) > 1e-6f) return false;
@@ -6387,7 +8058,7 @@ public:
     bool drawImage(dom::Canvas *dst, const dom::Canvas *src,
                    int sx, int sy, int sw, int sh,
                    int dx, int dy, int dw, int dh) override {
-        if (!dst || dst->preferCpu || (int64_t)dst->width * dst->height < 262144) return false;
+        if (!dst || dst->preferCpu || !dom::gpuSized(dst)) return false;
         if (sw == 0 || sh == 0 || dw == 0 || dh == 0) return true;
         if (!src || src == dst || sw < 0 || sh < 0 || dw < 0 || dh < 0) return false;
         const dom::CanvasStyle &s = dst->state;
@@ -6406,6 +8077,7 @@ public:
             it.m[3] = s.m11; it.m[4] = s.m02; it.m[5] = s.m12;
             it.alpha = s.globalAlpha;
             it.gco = s.gco;
+            it.smooth = canvas2d::smoothScaling(s, src, sx, sy, sw, sh, dw, dh);
             const uint32_t sf = vita_render_thread::currentSubmitFrame();
             dst->queuedFrame = sf; dst->hasGpuEntry = 1; dst->gpuTargetDirty = 1;
             const_cast<dom::Canvas *>(src)->queuedFrame = sf;
@@ -6416,6 +8088,7 @@ public:
         bool ok = false;
         vita_render_thread::runSync([&] {
             ok = g_backend.drawImage(dst, src, sx, sy, sw, sh, dx, dy, dw, dh);
+            noteTarget(dst); noteEntry(src);
         });
         if (ok) {
             dst->hasGpuEntry = 1;
@@ -6429,46 +8102,105 @@ public:
         return false;
     }
 
+    // Set by a finished draw; the canvas functions below that give a canvas new
+    // pixels or a new size clear it.
+    static bool knownTextScale(const dom::Canvas *c) {
+        return c->textScale > 0.f && c->hasGpuEntry && c->textScaleGen == g_textScaleGen.load();
+    }
+
     bool drawText(dom::Canvas *c, const canvas2d::TextRun &run) override {
         if (!c || run.glyphs.empty()) return true;
-        if (c->preferCpu || (int64_t)c->width * c->height < 262144) return false;
+        if (c->preferCpu || !dom::gpuSized(c)) return false;
         if (c->state.gco != dom::Gco::SOURCE_OVER && c->state.gco != dom::Gco::LIGHTER)
             return false;
+        const bool queues = textQueueOn() && vita_render_thread::active() &&
+                            !vita_render_thread::isRenderThread();
+        if (queues && knownTextScale(c)) {
+            const text_queue::How how = g_textSheets.plan(run);
+            if (how != text_queue::How::Wait) {
+                AsyncSlot *slot = acquireAsyncSlot();
+                slot->dst = c;
+                snapshotGpuStyle(slot->style, c->state, false);
+                slot->text = run;
+                slot->textScale = c->textScale;
+                slot->textRows.clear();
+                if (how == text_queue::How::QueueWithRows)
+                    text_queue::Sheets::copyRows(run, slot->textRows);
+                g_textSheets.drawn(run);
+                c->queuedFrame = vita_render_thread::currentSubmitFrame();
+                c->hasGpuEntry = 1;
+                c->gpuTargetDirty = 1;
+                ++g_textQueued;
+                vita_render_thread::postAsync(execAsyncText, slot);
+                return true;
+            }
+        }
+        ++g_textWaited;
         bool ok = false;
-        vita_render_thread::runSync([&] { ok = g_backend.drawText(c, run); });
-        if (ok) { c->hasGpuEntry = 1; c->gpuTargetDirty = 1; }
+        float scale = 0.f;
+        uint32_t gen = 0;
+        vita_render_thread::runSync([&] {
+            ok = g_backend.drawText(c, run);
+            noteTarget(c);
+            gen = g_textScaleGen.load();
+            scale = g_backend.textureScale(c);
+        });
+        if (ok) {
+            c->hasGpuEntry = 1;
+            c->gpuTargetDirty = 1;
+            g_textSheets.drawn(run);
+            c->textScale = scale;
+            c->textScaleGen = gen;
+        }
         return ok;
     }
 
     bool fillPath(dom::Canvas *c) override {
-        if (!c || c->preferCpu || (int64_t)c->width * c->height < 262144) return false;
+        if (!c || c->preferCpu || !dom::gpuSized(c)) return false;
+        const dom::CanvasStyle &s = c->state;
+        if (pathQueueOn() && !s.hasPatternFill && !s.hasGradientFill && s.gco == dom::Gco::SOURCE_OVER &&
+            vita_render_thread::active() && !vita_render_thread::isRenderThread()) {
+            static std::vector<float> verts;   // game thread
+            if (triangulatePath(s, verts)) {
+                AsyncSlot *slot = acquireAsyncSlot();
+                slot->dst = c;
+                snapshotGpuStyle(slot->style, s, false);
+                slot->tris = verts;
+                c->queuedFrame = vita_render_thread::currentSubmitFrame();
+                c->hasGpuEntry = 1;
+                c->gpuTargetDirty = 1;
+                vita_render_thread::postAsync(execAsyncFillVerts, slot);
+                return true;
+            }
+        }
         bool ok = false;
-        vita_render_thread::runSync([&] { ok = g_backend.fillPath(c); });
+        vita_render_thread::runSync([&] { ok = g_backend.fillPath(c); noteTarget(c); });
         if (ok) { c->hasGpuEntry = 1; c->gpuTargetDirty = 1; }
         return ok;
     }
 
     bool strokePath(dom::Canvas *c) override {
-        if (!c || c->preferCpu || (int64_t)c->width * c->height < 262144) return false;
+        if (!c || c->preferCpu || !dom::gpuSized(c)) return false;
         bool ok = false;
-        vita_render_thread::runSync([&] { ok = g_backend.strokePath(c); });
+        vita_render_thread::runSync([&] { ok = g_backend.strokePath(c); noteTarget(c); });
         if (ok) { c->hasGpuEntry = 1; c->gpuTargetDirty = 1; }
         return ok;
     }
 
     uint32_t nativeTexture(dom::Canvas *c) override {
         uint32_t tex = 0;
-        vita_render_thread::runSync([&] { tex = g_backend.nativeTexture(c); });
+        vita_render_thread::runSync([&] { tex = g_backend.nativeTexture(c); noteTarget(c); });
         if (tex && c) c->hasGpuEntry = 1;
         return tex;
     }
 
     float textRasterScale(dom::Canvas *c) override {
-        if (!c || c->preferCpu || (int64_t)c->width * c->height < 262144) return 1.f;
+        if (!c || c->preferCpu || !dom::gpuSized(c)) return 1.f;
         if (c->state.gco != dom::Gco::SOURCE_OVER && c->state.gco != dom::Gco::LIGHTER)
             return 1.f;
+        if (textQueueOn() && knownTextScale(c)) return c->textScale;
         float sc = 1.f;
-        vita_render_thread::runSync([&] { sc = g_backend.textRasterScale(c); });
+        vita_render_thread::runSync([&] { sc = g_backend.textRasterScale(c); noteTarget(c); });
         return sc;
     }
 
@@ -6481,7 +8213,7 @@ public:
 
     size_t drawImageRun(dom::Canvas *dst, const canvas2d::DrawItem *items, size_t n) override {
         if (!dst || !items || n == 0 || dst->preferCpu ||
-            (int64_t)dst->width * dst->height < 262144)
+            !dom::gpuSized(dst))
             return 0;
         if (!vita_render_thread::active() || vita_render_thread::isRenderThread()) {
             const size_t k = g_backend.drawImageRun(dst, items, n);
@@ -6502,7 +8234,11 @@ public:
         }
         if (take == 0) {
             size_t k = 0;
-            vita_render_thread::runSync([&] { k = g_backend.drawImageRun(dst, items, n); });
+            vita_render_thread::runSync([&] {
+                k = g_backend.drawImageRun(dst, items, n);
+                noteTarget(dst);
+                for (size_t i = 0; i < n; ++i) noteEntry(items[i].src);
+            });
             if (k > 0) { dst->hasGpuEntry = 1; dst->gpuTargetDirty = 1; }
             return k;
         }
@@ -6528,7 +8264,7 @@ public:
                               const canvas2d::DrawItem *items, size_t n,
                               size_t &drawnOut) override {
         drawnOut = 0;
-        if (!dst || dst->preferCpu || (int64_t)dst->width * dst->height < 262144)
+        if (!dst || dst->preferCpu || !dom::gpuSized(dst))
             return false;
         const dom::CanvasStyle &s = dst->state;
         if (std::fabs(s.m01) > 1e-6f || std::fabs(s.m10) > 1e-6f) return false;
@@ -6571,9 +8307,72 @@ public:
         return true;
     }
 
+    bool matrixBlit(dom::Canvas *dst, const dom::Canvas *src,
+                    const float *from, const int *to, const float *m) override {
+        if (!g_matrixProgram.handle || !dst || !src || src == dst || dst->preferCpu ||
+            !dom::gpuSized(dst)) return false;
+        const dom::CanvasStyle &s = dst->state;
+        // A small source lives on the CPU and could change before a queued draw.
+        const bool queue = vita_render_thread::active() && !vita_render_thread::isRenderThread() &&
+                           dom::gpuSized(src) && src->hasGpuEntry &&
+                           (s.gco == dom::Gco::SOURCE_OVER || s.gco == dom::Gco::LIGHTER || s.gco == dom::Gco::COPY);
+        if (!queue) {
+            bool ok = false;
+            vita_render_thread::runSync([&] {
+                ok = g_backend.matrixBlit(dst, src, from, to, m);
+                noteTarget(dst); noteEntry(src);
+            });
+            if (ok) {
+                dst->hasGpuEntry = 1; dst->gpuTargetDirty = 1;
+                const_cast<dom::Canvas *>(src)->hasGpuEntry = 1;
+            }
+            return ok;
+        }
+        AsyncSlot *slot = acquireAsyncSlot();
+        slot->dst = dst;
+        slot->src = src;
+        snapshotGpuStyle(slot->style, s, false);
+        slot->x = to[0]; slot->y = to[1]; slot->w = to[2]; slot->h = to[3];
+        slot->tris.assign(m, m + 13);
+        slot->tris.insert(slot->tris.end(), from, from + 4);
+        const uint32_t sf = vita_render_thread::currentSubmitFrame();
+        dst->queuedFrame = sf; dst->hasGpuEntry = 1; dst->gpuTargetDirty = 1;
+        const_cast<dom::Canvas *>(src)->queuedFrame = sf;
+        vita_render_thread::postAsync(execAsyncMatrix, slot);
+        return true;
+    }
+    bool drawTriangles(dom::Canvas *dst, const dom::Canvas *src, const float *xyuv, size_t verts) override {
+        if (!dst || !src || src == dst || dst->preferCpu ||
+            !dom::gpuSized(dst)) return false;
+        const dom::CanvasStyle &s = dst->state;
+        if (!vita_render_thread::active() || vita_render_thread::isRenderThread() || !isAsyncImageGco(s.gco)) {
+            bool ok = false;
+            vita_render_thread::runSync([&] {
+                ok = g_backend.drawTriangles(dst, src, xyuv, verts);
+                noteTarget(dst); noteEntry(src);
+            });
+            if (ok) {
+                dst->hasGpuEntry = 1; dst->gpuTargetDirty = 1;
+                const_cast<dom::Canvas *>(src)->hasGpuEntry = 1;
+            }
+            return ok;
+        }
+        AsyncSlot *slot = acquireAsyncSlot();
+        slot->dst = dst;
+        slot->src = src;
+        snapshotGpuStyle(slot->style, s, false);
+        slot->tris.assign(xyuv, xyuv + verts * 4);
+        const uint32_t sf = vita_render_thread::currentSubmitFrame();
+        dst->queuedFrame = sf; dst->hasGpuEntry = 1; dst->gpuTargetDirty = 1;
+        const_cast<dom::Canvas *>(src)->queuedFrame = sf;
+        const_cast<dom::Canvas *>(src)->hasGpuEntry = 1;
+        vita_render_thread::postAsync(execAsyncTriangles, slot);
+        return true;
+    }
+
     bool drawRadialLightBatch(dom::Canvas *dst, float bgR, float bgG, float bgB,
                               const canvas2d::RadialLightItem *items, size_t n) override {
-        if (!dst || dst->preferCpu || (int64_t)dst->width * dst->height < 262144)
+        if (!dst || dst->preferCpu || !dom::gpuSized(dst))
             return false;
         if (!vita_render_thread::active() || vita_render_thread::isRenderThread()) {
             const bool ok = g_backend.drawRadialLightBatch(dst, bgR, bgG, bgB, items, n);
@@ -6628,10 +8427,12 @@ void moveTexturesToVram() {
         g_psEvictUs = g_psEvictMemUs = g_psMoveUs = g_psTelMemUs = g_psTelStatsUs = 0;
     });
 }
+void noteMapLeft() { g_mapLeftNow.store(true); }
 void evictIdleImagesAtFrameBoundary() {
     vita_render_thread::runSync([] {
         const uint64_t t0 = tex16NowUs();
         evictIdleImagesAtFrameBoundaryImpl();
+        parkUnusedCanvasesStep();
         g_psEvictUs += tex16NowUs() - t0;
     });
 }
@@ -6647,6 +8448,9 @@ void setRenderScale(float scale) {
         }
     });
 }
+bool trimPictureTiles() { return tileTrimEnabled(); }
+bool keepTileBackups() { return tileBackupEnabled(); }
+bool drawsBlocks(const uint8_t *data, size_t size) { return blockPicture(data, size); }
 float renderScale() {
     return renderScaleAllowed() ? g_renderScaleAtomic.load(std::memory_order_relaxed) : 1.0f;
 }
@@ -6659,7 +8463,7 @@ void logBiggestCpuCopies(const char *why) {
         const dom::Canvas *c = entry.first;
         const GpuCanvas &g = entry.second;
         const uint64_t px = c ? (uint64_t)c->pixels.capacity() * sizeof(dom::RGBA) : 0;
-        const uint64_t zip = g.deflated.capacity();
+        const uint64_t zip = g.deflated.inMemory() ? g.deflated.size() : 0;
         if (!px && !zip) continue;
         ++holders;
         pixelsTotal += px;
@@ -6677,10 +8481,111 @@ void logBiggestCpuCopies(const char *why) {
               "cpuValid=%d gpuValid=%d image=%d idle_frames=%u\n",
               (void *)top[i].c, top[i].c->width, top[i].c->height,
               (unsigned long long)(((uint64_t)top[i].c->pixels.capacity() * sizeof(dom::RGBA)) >> 10),
-              (unsigned long long)(g.deflated.capacity() >> 10), (unsigned)g.texture,
+              (unsigned long long)(g.deflated.size() >> 10), (unsigned)g.texture,
               (unsigned)g.framebuffer, tex16Name(g.texFmt), (int)g.cpuValid, (int)g.gpuValid,
               (int)g.imageCopy, (unsigned)(vglGetFrameNumber() - g.lastSampleFrame));
     }
+}
+static bool g_spillPictures = true;   // ux0:/data/runtime_no_picture_spill.flag
+// Compressed copies of pictures the game has not drawn for ten seconds move to
+// the memory card, biggest first. Fear & Hunger 2 ran out of memory with about
+// 50 MB of them, and there was nothing else left to free. Another allocation
+// could be refused in here, so nothing is allocated.
+static size_t spillIdleCopies(size_t want) {
+    constexpr size_t kMin = 128u << 10, kAtLeast = 8u << 20, kAtMost = 12u << 20;
+    if (!g_spillPictures || !vita_render_thread::active()) return 0;
+    // Another thread may be decoding one of these.
+    if (sceKernelTryLockMutex(g_rowCacheMu, 1) < 0) return 0;
+    if (sceKernelTryLockMutex(g_pixLookupMu, 1) < 0) {
+        sceKernelUnlockMutex(g_rowCacheMu, 1);
+        return 0;
+    }
+    want = std::min(std::max(want, kAtLeast), kAtMost);
+    const uint32_t now = vglGetFrameNumber();
+    const uint64_t t0 = sceKernelGetProcessTimeWide();
+    size_t freed = 0, below = SIZE_MAX;
+    unsigned files = 0;
+    while (freed < want) {
+        size_t best = 0;
+        for (const auto &entry : g_canvases) {
+            const SharedBytes &b = entry.second.deflated;
+            if (b.inMemory() && b.size() < below && b.size() >= kMin && b.size() > best) best = b.size();
+        }
+        if (!best) break;
+        for (auto &entry : g_canvases) {
+            SharedBytes &b = entry.second.deflated;
+            if (freed >= want) break;
+            if (b.size() != best || !b.inMemory()) continue;
+            // Every holder is a canvas, and all of them are idle.
+            long holders = 0;
+            bool idle = true;
+            for (const auto &other : g_canvases) {
+                if (other.second.deflated.id() != b.id()) continue;
+                ++holders;
+                if (now - other.second.lastSampleFrame < 600u) idle = false;
+            }
+            if (!idle || holders != b.holders()) continue;
+            const size_t n = b.spill();
+            if (!n) { below = 0; break; }   // the card refused
+            freed += n;
+            ++files;
+        }
+        if (!below) break;
+        below = best;
+    }
+    sceKernelUnlockMutex(g_pixLookupMu, 1);
+    sceKernelUnlockMutex(g_rowCacheMu, 1);
+    const picture_spill::Totals t = picture_spill::totals();
+    cbLog("[picture-spill] %u pictures, %uKB to the card in %u ms (on card %uKB, read back %u, failed %u)\n",
+          files, (unsigned)(freed >> 10), (unsigned)((sceKernelGetProcessTimeWide() - t0) / 1000u),
+          (unsigned)(t.onCard >> 10), t.loaded, t.failed);
+    return freed;
+}
+static size_t dropSpareCopiesImpl(size_t want, bool pixels) {
+    size_t freed = 0;
+    for (auto &entry : g_canvases) {
+        GpuCanvas &g = entry.second;
+        freed += g.packedBackup.size();
+        clearPackedBackup(g);
+    }
+    const uint32_t frame = vita_render_thread::currentSubmitFrame();
+    // Canvases left alone for a while first.
+    for (int pass = 0; pixels && pass < 2 && freed < want; ++pass) {
+        for (auto &entry : g_canvases) {
+            dom::Canvas *c = entry.first;
+            GpuCanvas &g = entry.second;
+            if (freed >= want) break;
+            // (Fewer pixels than the canvas has: they are being replaced right now.)
+            if (!c || c->pixels.empty() || c->pixels.size() < (size_t)c->width * c->height ||
+                c->cpuUseFrame == frame || g.keepCpuCopy || !g.gpuValid || !g.texture) continue;
+            if (pass == 0 && g_opCounter - g.lastUseOp < kEvictIdleOps) continue;
+            const bool fileHasIt = g.imageCopy && g.cpuValid && !g.deflated.empty();
+            if (!fileHasIt && !g.framebuffer) continue;
+            const size_t bytes = c->pixels.capacity() * sizeof(dom::RGBA);
+            std::vector<dom::RGBA>().swap(c->pixels);
+            g_cpuBytesLive -= std::min<uint64_t>(g_cpuBytesLive, bytes);
+            if (!fileHasIt) {   // the target alone is right now
+                freed += g.deflated.size();
+                g.deflated.clear();
+                g.deflatedIsEncoded = false;
+                g.cpuValid = false;
+            }
+            freed += bytes;
+        }
+    }
+    if (pixels && freed < want) freed += spillIdleCopies(want - freed);
+    return freed;
+}
+size_t dropSpareCopies(size_t want) {
+    // In the middle of an operation the render thread only gives up what no
+    // other thread reads.
+    if (vita_render_thread::isRenderThread()) return dropSpareCopiesImpl(want, false);
+    // The render thread first runs what is queued and may need one of these.
+    if (vita_render_thread::holdsQueue() || vita_mem::holdsMutex(g_rowCacheMu) ||
+        vita_mem::holdsMutex(g_pixLookupMu)) return 0;
+    size_t freed = 0;
+    vita_render_thread::runSync([&] { freed = dropSpareCopiesImpl(want, true); });
+    return freed;
 }
 uint64_t releaseImagesForMemory(uint64_t wanted) {
     uint64_t res = 0;
@@ -6700,7 +8605,8 @@ uint64_t releaseImagesForMemory(uint64_t wanted) {
                       (unsigned long long)(packedFreed / 1024u));
             }
         }
-        res = packedFreed + dropIdleImageTextures(wanted, 2, nullptr, "heap-emergency");
+        const uint64_t copies = dropSpareCopiesImpl((size_t)wanted, true);
+        res = packedFreed + copies + dropIdleImageTextures(wanted, 2, nullptr, "heap-emergency");
         refreshTelemetryCacheOnRenderThread();
     });
     return res;
@@ -6722,6 +8628,7 @@ bool beginExternalDraw(dom::Canvas *c, int vx, int vy, int vw, int vh) {
     vita_render_thread::runSync([&] {
         (void)vx; (void)vy;
         if (!c || vw <= 0 || vh <= 0) return;
+        g_backend.lateTouch(c);
         GpuCanvas *g = ensureTarget(c);
         if (!g || !beginTarget(c, *g)) return;
         const int tw = texWidth(*g), th = texHeight(*g);
@@ -6774,12 +8681,21 @@ void logGpuPlacement() {
               "vram holds targets=%.1fMB pictures=%.1fMB\n",
               targets[0], targetMb[0], targets[1], targetMb[1], targets[2], targetMb[2],
               targets[3], targetMb[3], vramTargetsMb, vramPicturesMb);
+        if (vgl_temp_pool_over)
+            cbLog("[gpu-temp] vertex memory: peak=%uKB in a frame, %u draws over the frame pool, "
+                  "%u from the reserve\n", (unsigned)(vgl_temp_pool_peak >> 10),
+                  (unsigned)vgl_temp_pool_over, (unsigned)vgl_temp_pool_reserve);
         cbLog("[gpu-tex16] textures: targets=%.1fMB images16=%.1fMB images32=%.1fMB; "
               "16-bit uploads=%llu (565=%llu 5551=%llu 4444=%llu) saved=%lluKB promoted=%llu convert_ms=%.1f\n",
               allTargetsMb, images16Mb, images32Mb, (unsigned long long)g_tex16Images,
               (unsigned long long)g_tex16ByFmt[1], (unsigned long long)g_tex16ByFmt[2],
               (unsigned long long)g_tex16ByFmt[3], (unsigned long long)(g_tex16Saved >> 10),
               (unsigned long long)g_tex16Promoted, (double)g_tex16Us / 1000.0);
+        if (g_parks || vglHrpgTargetsReused)
+            cbLog("[gpu-park] waiting=%u raw=%.1fMB packed=%.1fMB parks=%u back=%u overwritten=%u kept=%u targets made=%u reused=%u\n",
+                  g_parkedLive, g_parkedRaw / 1048576.0, g_parkedPacked / 1048576.0,
+                  g_parks, g_unparks, g_parkForgotten, g_parkRefused,
+                  vglHrpgTargetsMade, vglHrpgTargetsReused);
     });
 }
 void takeGpuArea(double &draw, double &fill, double &grad, double &clear) {
@@ -6787,6 +8703,34 @@ void takeGpuArea(double &draw, double &fill, double &grad, double &clear) {
         draw = g_areaDraw; fill = g_areaFill; grad = g_areaGrad; clear = g_areaClear;
         g_areaDraw = g_areaFill = g_areaGrad = g_areaClear = 0;
     });
+}
+
+void publishBenchGpuStatsOnRenderThread() {
+    g_benchTargetSwitches.fetch_add(g_targetSwitches, std::memory_order_relaxed);
+    g_benchAreaDrawPx.fetch_add((uint64_t)g_areaDraw, std::memory_order_relaxed);
+    g_benchAreaFillPx.fetch_add((uint64_t)g_areaFill, std::memory_order_relaxed);
+    g_benchAreaGradPx.fetch_add((uint64_t)g_areaGrad, std::memory_order_relaxed);
+    g_benchAreaClearPx.fetch_add((uint64_t)g_areaClear, std::memory_order_relaxed);
+    g_targetSwitches = 0;
+    g_areaDraw = g_areaFill = g_areaGrad = g_areaClear = 0;
+}
+
+size_t pendingUploadBytes() { return g_pendingUploadBytes.load(); }
+
+void takeTextQueueStats(unsigned &queued, unsigned &waited) {
+    queued = g_textQueued;
+    waited = g_textWaited;
+    g_textQueued = g_textWaited = 0;
+}
+
+BenchGpuStats takeBenchGpuStats() {
+    BenchGpuStats out;
+    out.targetSwitches = g_benchTargetSwitches.exchange(0, std::memory_order_relaxed);
+    out.areaDrawPx = g_benchAreaDrawPx.exchange(0, std::memory_order_relaxed);
+    out.areaFillPx = g_benchAreaFillPx.exchange(0, std::memory_order_relaxed);
+    out.areaGradPx = g_benchAreaGradPx.exchange(0, std::memory_order_relaxed);
+    out.areaClearPx = g_benchAreaClearPx.exchange(0, std::memory_order_relaxed);
+    return out;
 }
 
 uint64_t trimCpuBackingForMovie() {
@@ -7048,6 +8992,13 @@ uint64_t flushRetiredForSceneTransition() {
     return res;
 }
 
+bool queueFlushRetiredForSceneTransition() {
+    static const bool on = !ux0FlagExists("ux0:/data/runtime_scene_flush_waits.flag");
+    if (!on || !vita_render_thread::active() || vita_render_thread::isRenderThread()) return false;
+    vita_render_thread::postAsync([](void *) { flushRetiredForSceneTransitionImpl(); }, nullptr);
+    return true;
+}
+
 uint64_t flushRetiredForPressure() {
     uint64_t res = 0;
     vita_render_thread::runSync([&] {
@@ -7079,7 +9030,7 @@ static uint64_t trimRedundantMirrorsForSceneTransitionImpl() {
         const uint64_t cpuBefore =
             (uint64_t)c->pixels.capacity() * sizeof(dom::RGBA);
         const uint64_t zipBefore =
-            (uint64_t)g.deflated.capacity() * sizeof(uint8_t);
+            (uint64_t)g.deflated.size();
         if (cpuBefore == 0 && zipBefore == 0) continue;
 
         if (cpuBefore > 0) {
@@ -7091,7 +9042,7 @@ static uint64_t trimRedundantMirrorsForSceneTransitionImpl() {
             cpuReleased += cpuBefore;
         }
         if (zipBefore > 0) {
-            std::vector<uint8_t>().swap(g.deflated);
+            g.deflated.clear();
             g.deflatedIsEncoded = false;
             zipReleased += zipBefore;
         }
@@ -7133,9 +9084,9 @@ static uint64_t trimRedundantMirrorsForSceneTransitionImpl() {
             const size_t bytes = count * sizeof(dom::RGBA);
             std::vector<uint8_t> compressed;
             if (canvas_backing::compress(reinterpret_cast<const uint8_t *>(c->pixels.data()),
-                                         bytes, bytes / 2, compressed)) {
+                                         bytes, bytes / 2, compressed, canAllocBytes)) {
                 const size_t outLen = compressed.size();
-                g.deflated.swap(compressed);
+                g.deflated = SharedBytes(std::move(compressed));
                 g.deflatedIsEncoded = false;
                 std::vector<dom::RGBA>().swap(c->pixels);
                 if (g_cpuBytesLive >= bytes) g_cpuBytesLive -= bytes;
@@ -7195,13 +9146,16 @@ size_t trimTransientCaches(size_t wantBytes) {
     if (freed < wantBytes && g_rowCacheMu >= 0 &&
         g_rowCacheActive.load(std::memory_order_relaxed) != 0 &&
         sceKernelTryLockMutex(g_rowCacheMu, 1) >= 0) {
-        for (size_t i = 0; i < kRowCacheSlots; ++i) {
+        // The main thread reads the rows after the lock is gone, and an
+        // allocation of its own or of a worker can end up here meanwhile.
+        const bool inUse = g_rowsHandedFrame.load() == vita_render_thread::currentSubmitFrame();
+        for (size_t i = 0; i < kRowCacheSlots && !inUse; ++i) {
             if (g_rowCache[i].c) {
                 freed += g_rowCache[i].rows.size() * sizeof(dom::RGBA);
                 clearRowCacheSlot(g_rowCache[i]);
             }
         }
-        g_rowCacheActive.store(0, std::memory_order_relaxed);
+        if (!inUse) g_rowCacheActive.store(0, std::memory_order_relaxed);
         sceKernelUnlockMutex(g_rowCacheMu, 1);
     }
     return freed;
@@ -7224,6 +9178,8 @@ void install() {
         g_asyncSlotSema = sceKernelCreateSema("rth_slot", 0, kAsyncSlotCount, kAsyncSlotCount, nullptr);
     if (g_statsMu < 0)
         g_statsMu = sceKernelCreateMutex("rth_stat", 0, 0, nullptr);
+    g_spillPictures = !ux0FlagExists("ux0:/data/runtime_no_picture_spill.flag");
+    picture_spill::start("ux0:/data/hardrpg/pictures-out");
     if (g_rowCacheMu < 0)
         g_rowCacheMu = sceKernelCreateMutex("rth_rowc", 0, 0, nullptr);
     if (g_pixLookupMu < 0)
@@ -7231,6 +9187,8 @@ void install() {
     bool ok = false;
     vita_render_thread::runSync([&] {
         g_traceCanvas = ux0FlagExists("ux0:/data/gpu_canvas_trace.flag");
+        if (ux0FlagExists("ux0:/data/runtime_no_keep_targets.flag")) vglHrpgKeepTargets = 0;
+        cbLog("[gpu-canvas] drawing targets kept for the next canvas: %d\n", vglHrpgKeepTargets);
         if (!buildProgram(g_solidProgram, "app0:/shaders/solid_f.gxp", false) ||
             !buildProgram(g_textureProgram, "app0:/shaders/texture_f.gxp", true) ||
             !buildProgram(g_gradientProgram, "app0:/shaders/gradient_f.gxp", false, true) ||
@@ -7250,10 +9208,26 @@ void install() {
             destroyProgram(g_spriteProgram);
             cbLog("[gpu-canvas] sprite_f.gxp unavailable; using texture shader\n");
         }
+        if (g_spriteProgram.handle &&
+            buildProgram(g_colorProgram, "app0:/shaders/efk_f.gxp", true, false, false, "app0:/shaders/efk_v.gxp") &&
+            (g_colorProgramColor = glGetAttribLocation(g_colorProgram.handle, "aColor")) >= 0 &&
+            g_colorProgram.wvp >= 0 && g_colorProgram.pos >= 0 && g_colorProgram.uv >= 0) {
+            glUniform1f(glGetUniformLocation(g_colorProgram.handle, "uEmissiveScale"), 1.0f);
+            cbLog("[gpu-canvas] coloured sprite batches ready\n");
+        } else {
+            destroyProgram(g_colorProgram);
+        }
         if (buildProgram(g_tintProgram, "app0:/shaders/tint_f.gxp", false, false, true)) {
             cbLog("[gpu-canvas] single-pass GPU tint shader ready\n");
         } else {
             cbLog("[gpu-canvas] tint_f.gxp unavailable; using multi-pass tint fallback\n");
+        }
+        if (buildProgram(g_matrixProgram, "app0:/shaders/matrix_f.gxp", true)) {
+            const char *rows[3] = {"uR", "uG", "uB"};
+            for (int k = 0; k < 3; ++k) g_matrixRows[k] = glGetUniformLocation(g_matrixProgram.handle, rows[k]);
+            cbLog("[gpu-canvas] colour matrix shader ready\n");
+        } else {
+            cbLog("[gpu-canvas] matrix_f.gxp unavailable; colour filters use the CPU\n");
         }
         refreshTelemetryCacheOnRenderThread();
         ok = true;
@@ -7281,6 +9255,7 @@ void shutdown() {
         destroyProgram(g_gradientProgram);
         destroyProgram(g_textProgram);
         destroyProgram(g_tintProgram);
+        destroyProgram(g_matrixProgram);
         destroyProgram(g_spriteProgram);
         if (g_radialFalloffTex) {
             glDeleteTextures(1, &g_radialFalloffTex);

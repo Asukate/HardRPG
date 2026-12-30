@@ -35,9 +35,16 @@ void moveTexturesToVram();
 // Once per frame after the swap (no FBO bound): safely quarantines idle decoded-image
 // textures when VRAM or pools run tight so battles/maps keep VRAM headroom.
 void evictIdleImagesAtFrameBoundary();
+// The player went to another map: pictures only the old one showed may go early.
+void noteMapLeft();
 // Scale for new blank canvases that are drawn into (1 = full size).
 void setRenderScale(float scale);
 float renderScale();
+// Blank borders of big pictures stay out of graphics memory (tile_boxes.h), and
+// a compressed copy of their tiles is kept (tile_backup.h). Any thread.
+bool trimPictureTiles();
+bool keepTileBackups();
+bool drawsBlocks(const uint8_t *data, size_t size);   // gpu_blocks.h
 // Out of heap: drop decoded-image textures not drawn in the last 2 frames
 // (game-heap ones first), keeping their compressed copy to rebuild from.
 // Returns texture bytes released. Opt-in like the idle drop.
@@ -55,6 +62,22 @@ void setGpuSkipMask(unsigned mask);
 // Logs where the canvases drawn into each frame live (VRAM/RAM/heap).
 void logGpuPlacement();
 void takeGpuArea(double &draw, double &fill, double &grad, double &clear);
+// Bytes of decoded pictures waiting for their upload on the render thread.
+size_t pendingUploadBytes();
+struct BenchGpuStats {
+    uint32_t targetSwitches = 0;
+    uint64_t areaDrawPx = 0;
+    uint64_t areaFillPx = 0;
+    uint64_t areaGradPx = 0;
+    uint64_t areaClearPx = 0;
+};
+// Called on the render thread at frame end to publish counters without runSync.
+void publishBenchGpuStatsOnRenderThread();
+// Lock-free read-and-reset of published bench counters from the main thread.
+BenchGpuStats takeBenchGpuStats();
+// Texts handed to the render thread, and texts the game thread waited for,
+// since the last call.
+void takeTextQueueStats(unsigned &queued, unsigned &waited);
 
 // At a scene-GC barrier, discard redundant CPU/compressed mirrors only for
 // canvases whose GPU copy is authoritative and already has a readable FBO.
@@ -67,6 +90,9 @@ uint64_t trimRedundantMirrorsForSceneTransition();
 // (12 frames is a minute at MV's current Vita frame rate, so the old scene's
 // textures overlapped the new scene's). Returns texture bytes released.
 uint64_t flushRetiredForSceneTransition();
+// The same, done by the render thread while the game goes on: whatever the next
+// scene uploads or draws comes after it. False: not possible, or switched off.
+bool queueFlushRetiredForSceneTransition();
 
 // Lightweight mid-frame VRAM pressure flush: deletes already-retired canvases
 // first without stalling on uncached VRAM readbacks, and only evicts a small
@@ -82,6 +108,11 @@ void endExternalDraw(dom::Canvas *c);
 // Non-blocking (try_lock) trim of transient CPU decode/lookup caches
 // (PixelLookup + RowCache) under memory pressure. Safe from any thread.
 size_t trimTransientCaches(size_t wantBytes);
+// For an allocation that is about to end the game: frees copies of pictures that
+// can be had again (kept for a quick return, or pixels the GPU or the picture's
+// file also has) until `want` bytes are free. No allocation, no log. Main or
+// render thread. The main thread's own pixels of this frame stay.
+size_t dropSpareCopies(size_t want);
 
 // Installs the Vita GPU canvas resource backend into canvas2d.
 // Drawing remains CPU-backed until individual Canvas2D operations opt into

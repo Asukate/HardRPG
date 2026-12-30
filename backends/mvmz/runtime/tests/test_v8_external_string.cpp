@@ -33,6 +33,27 @@ static bool same(JSContext *ctx, const std::string &label, const std::string &by
     return ok;
 }
 
+static bool tryCase(JSContext *ctx, const std::string &label, const std::string &bytes,
+                    bool expectDefined) {
+    JSValue a = JS_V8_NewExternalStringUtf8Try(ctx, bytes.data(), bytes.size());
+    bool ok = expectDefined ? !JS_IsUndefined(a) : JS_IsUndefined(a);
+    if (ok && expectDefined) {
+        JSValue b = JS_NewStringLen(ctx, bytes.data(), bytes.size());
+        const char *src = "(function (a, b) { return a === b && a.length === b.length; })";
+        JSValue fn = JS_Eval(ctx, src, std::strlen(src), "<test>", JS_EVAL_TYPE_GLOBAL);
+        JSValue args[2] = {a, b};
+        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
+        ok = JS_ToBool(ctx, r) == 1;
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, b);
+    }
+    JS_FreeValue(ctx, a);
+    std::printf("%-40s %-10s %s\n", label.c_str(), expectDefined ? "external" : "refused",
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char **argv) {
     JSRuntime *rt = JS_NewRuntime();
     JSContext *ctx = JS_NewContext(rt);
@@ -49,6 +70,14 @@ int main(int argc, char **argv) {
         {"truncated at end", "\"ab\xf0\x9f\x98"},
     };
     for (const auto &c : cases) ok = same(ctx, c.first, c.second) && ok;
+    // The Try form must produce the same string when it can live in C memory
+    // and JS_UNDEFINED (not a heap copy) when the bytes cannot be externalized.
+    ok = tryCase(ctx, "try: ascii json", "{\"a\":[1,2,3],\"b\":\"text\"}", true) && ok;
+    ok = tryCase(ctx, "try: cjk", "[\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\"]", true) && ok;
+    ok = tryCase(ctx, "try: emoji", "[\"a\xf0\x9f\x98\x80z\"]", true) && ok;
+    ok = tryCase(ctx, "try: truncated sequence", "[\"a\xe2\x82\"]", false) && ok;
+    ok = tryCase(ctx, "try: lone continuation", "[\"a\x80z\"]", false) && ok;
+    ok = tryCase(ctx, "try: overlong", "[\"\xc0\xaf\"]", false) && ok;
     for (int i = 1; i < argc; ++i) {
         std::ifstream f(argv[i], std::ios::binary);
         std::stringstream ss;

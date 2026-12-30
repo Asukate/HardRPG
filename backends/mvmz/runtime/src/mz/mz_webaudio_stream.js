@@ -111,6 +111,7 @@
             audio.onended = () => this.stop();
             audio.__nativeGain = this._gainNode.gain;
             audio.__nativeMasterGain = WebAudio._masterGainNode.gain;
+            audio.__nativePannerGain = this._pannerNode && this._pannerNode.gain;
             audio.loop = !!this._loop;
             audio.currentTime = offset || 0;
             audio.play();

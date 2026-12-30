@@ -14,7 +14,12 @@
 #include "v8_fast_runtime.h"
 #include "v8shim/v8_fast_bridge.h"
 #include "canvas2d.h"
+#include "canvas_args.h"
 #include "dom_shim.h"
+#include "mv_bitmap_text.h"
+extern "C" void vita_log(const char *msg);
+
+#include <v8-fast-api-calls.h>
 
 #include <algorithm>
 #include <cmath>
@@ -65,7 +70,7 @@ struct Keys {
     Global<String> s_a, s_b, s_c, s_d, s_tx, s_ty;
     Global<String> s_sortableChildren, s_sortDirty, s_sortChildren;
     Global<String> s_bitmap, s_uBitmap, s_texture, s_uTexture, s_frame, s_uFrame;
-    Global<String> s_orig, s_trim, s_baseTexture, s_source, s_resource, s_valid;
+    Global<String> s_orig, s_trim, s_baseTexture, s_source, s_resource, s_valid, s_scaleMode;
     Global<String> s_rotate, s_resolution, s_tint, s_blendMode, s_blendModes;
     Global<String> s_activeBlendMode, s_projTransform, s_roundPixels, s_outerBlend;
     Global<String> s_uAnchor, s_anchor, s_x, s_y, s_width, s_height;
@@ -144,6 +149,7 @@ void initKeys(Isolate *iso) {
     set(K.s_source, "source");
     set(K.s_resource, "resource");
     set(K.s_valid, "valid");
+    set(K.s_scaleMode, "scaleMode");
     set(K.s_rotate, "rotate");
     set(K.s_resolution, "resolution");
     set(K.s_tint, "tint");
@@ -222,6 +228,7 @@ inline dom::Canvas *resolveSourceV8(Isolate *iso, Local<Context> ctx, Local<Valu
 }
 
 inline int32_t ecmaToInt32(double d) {
+    if (d >= -2147483648.0 && d <= 2147483647.0) return (int32_t)d;
     if (!std::isfinite(d)) return 0;
     d = std::trunc(d);
     double m = std::fmod(d, 4294967296.0);
@@ -323,6 +330,11 @@ void v8_ctx_fillRect(const FunctionCallbackInfo<Value> &info) {
     canvas2d::fillRect(c, x, y, w, h);
 }
 
+void fast_ctx_fillRect(Local<Object> recv, double x, double y, double w, double h) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::fillRect(c, ecmaToInt32(x), ecmaToInt32(y), ecmaToInt32(w), ecmaToInt32(h));
+}
+
 void v8_ctx_clearRect(const FunctionCallbackInfo<Value> &info) {
     dom::Canvas *c = unwrapCanvasOrCtx(info.This());
     if (!c || info.Length() < 4) return;
@@ -331,6 +343,26 @@ void v8_ctx_clearRect(const FunctionCallbackInfo<Value> &info) {
     if (!toInt32Fast(ctx, info[0], x) || !toInt32Fast(ctx, info[1], y) ||
         !toInt32Fast(ctx, info[2], w) || !toInt32Fast(ctx, info[3], h)) return;
     canvas2d::clearRect(c, x, y, w, h);
+}
+
+void fast_ctx_clearRect(Local<Object> recv, double x, double y, double w, double h) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::clearRect(c, ecmaToInt32(x), ecmaToInt32(y), ecmaToInt32(w), ecmaToInt32(h));
+}
+
+void v8_ctx_strokeRect(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 4) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double x, y, w, h;
+    if (!toDoubleFast(ctx, info[0], x) || !toDoubleFast(ctx, info[1], y) ||
+        !toDoubleFast(ctx, info[2], w) || !toDoubleFast(ctx, info[3], h)) return;
+    canvas2d::strokeRect(c, (float)x, (float)y, (float)w, (float)h);
+}
+
+void fast_ctx_strokeRect(Local<Object> recv, double x, double y, double w, double h) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::strokeRect(c, (float)x, (float)y, (float)w, (float)h);
 }
 
 void v8_ctx_setTransform(const FunctionCallbackInfo<Value> &info) {
@@ -342,6 +374,192 @@ void v8_ctx_setTransform(const FunctionCallbackInfo<Value> &info) {
         !toDoubleFast(ctx, info[2], cc) || !toDoubleFast(ctx, info[3], d) ||
         !toDoubleFast(ctx, info[4], e) || !toDoubleFast(ctx, info[5], f)) return;
     canvas2d::setTransform(c, (float)a, (float)b, (float)cc, (float)d, (float)e, (float)f);
+}
+
+void fast_ctx_setTransform(Local<Object> recv, double a, double b, double cc, double d, double e, double f) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::setTransform(c, (float)a, (float)b, (float)cc, (float)d, (float)e, (float)f);
+}
+
+void v8_ctx_transform(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 6) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double a, b, cc, d, e, f;
+    if (!toDoubleFast(ctx, info[0], a) || !toDoubleFast(ctx, info[1], b) ||
+        !toDoubleFast(ctx, info[2], cc) || !toDoubleFast(ctx, info[3], d) ||
+        !toDoubleFast(ctx, info[4], e) || !toDoubleFast(ctx, info[5], f)) return;
+    canvas2d::multiplyTransform(c, (float)a, (float)b, (float)cc, (float)d, (float)e, (float)f);
+}
+
+void fast_ctx_transform(Local<Object> recv, double a, double b, double cc, double d, double e, double f) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::multiplyTransform(c, (float)a, (float)b, (float)cc, (float)d, (float)e, (float)f);
+}
+
+void v8_ctx_scale(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 2) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double x, y;
+    if (!toDoubleFast(ctx, info[0], x) || !toDoubleFast(ctx, info[1], y)) return;
+    canvas2d::scaleTransform(c, (float)x, (float)y);
+}
+
+void fast_ctx_scale(Local<Object> recv, double x, double y) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::scaleTransform(c, (float)x, (float)y);
+}
+
+void v8_ctx_translate(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 2) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double x, y;
+    if (!toDoubleFast(ctx, info[0], x) || !toDoubleFast(ctx, info[1], y)) return;
+    canvas2d::translateTransform(c, (float)x, (float)y);
+}
+
+void fast_ctx_translate(Local<Object> recv, double x, double y) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::translateTransform(c, (float)x, (float)y);
+}
+
+void v8_ctx_rotate(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double a;
+    if (!toDoubleFast(ctx, info[0], a)) return;
+    canvas2d::rotateTransform(c, (float)a);
+}
+
+void fast_ctx_rotate(Local<Object> recv, double a) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::rotateTransform(c, (float)a);
+}
+
+void v8_ctx_resetTransform(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) canvas2d::setTransform(c, 1.f, 0.f, 0.f, 1.f, 0.f, 0.f);
+}
+
+void fast_ctx_resetTransform(Local<Object> recv) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::setTransform(c, 1.f, 0.f, 0.f, 1.f, 0.f, 0.f);
+}
+
+void v8_ctx_beginPath(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) canvas2d::beginPath(c);
+}
+
+void fast_ctx_beginPath(Local<Object> recv) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::beginPath(c);
+}
+
+void v8_ctx_closePath(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) canvas2d::closePath(c);
+}
+
+void fast_ctx_closePath(Local<Object> recv) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::closePath(c);
+}
+
+void v8_ctx_rect(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 4) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double x, y, w, h;
+    if (!toDoubleFast(ctx, info[0], x) || !toDoubleFast(ctx, info[1], y) ||
+        !toDoubleFast(ctx, info[2], w) || !toDoubleFast(ctx, info[3], h)) return;
+    canvas2d::rectPath(c, (float)x, (float)y, (float)w, (float)h);
+}
+
+void fast_ctx_rect(Local<Object> recv, double x, double y, double w, double h) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::rectPath(c, (float)x, (float)y, (float)w, (float)h);
+}
+
+void v8_ctx_moveTo(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 2) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double x, y;
+    if (!toDoubleFast(ctx, info[0], x) || !toDoubleFast(ctx, info[1], y)) return;
+    canvas2d::moveToPath(c, (float)x, (float)y);
+}
+
+void fast_ctx_moveTo(Local<Object> recv, double x, double y) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::moveToPath(c, (float)x, (float)y);
+}
+
+void v8_ctx_lineTo(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 2) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double x, y;
+    if (!toDoubleFast(ctx, info[0], x) || !toDoubleFast(ctx, info[1], y)) return;
+    canvas2d::lineToPath(c, (float)x, (float)y);
+}
+
+void fast_ctx_lineTo(Local<Object> recv, double x, double y) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::lineToPath(c, (float)x, (float)y);
+}
+
+void v8_ctx_arc(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 5) return;
+    Local<Context> ctx = info.GetIsolate()->GetCurrentContext();
+    double x, y, r, sa, ea;
+    if (!toDoubleFast(ctx, info[0], x) || !toDoubleFast(ctx, info[1], y) ||
+        !toDoubleFast(ctx, info[2], r) || !toDoubleFast(ctx, info[3], sa) ||
+        !toDoubleFast(ctx, info[4], ea)) return;
+    bool ccw = info.Length() >= 6 && info[5]->BooleanValue(info.GetIsolate());
+    canvas2d::arcPath(c, (float)x, (float)y, (float)r, (float)sa, (float)ea, ccw);
+}
+
+void fast_ctx_arc(Local<Object> recv, double x, double y, double r, double sa, double ea, bool ccw) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::arcPath(c, (float)x, (float)y, (float)r, (float)sa, (float)ea, ccw);
+}
+
+static bool isEvenOddRule(Isolate *iso, Local<Value> v) {
+    if (!v->IsString()) return false;
+    char buf[16];
+    int len = v.As<String>()->WriteUtf8(
+        iso, buf, (int)sizeof(buf) - 1, nullptr,
+        v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    return len == 7 && std::memcmp(buf, "evenodd", 7) == 0;
+}
+
+void v8_ctx_fill(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    bool eo = info.Length() >= 1 && isEvenOddRule(info.GetIsolate(), info[0]);
+    canvas2d::fillPath(c, eo);
+}
+
+void v8_ctx_stroke(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) canvas2d::strokePath(c);
+}
+
+void fast_ctx_stroke(Local<Object> recv) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (c) canvas2d::strokePath(c);
+}
+
+void v8_ctx_clip(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    bool eo = info.Length() >= 1 && isEvenOddRule(info.GetIsolate(), info[0]);
+    canvas2d::clipPath(c, eo);
 }
 
 void v8_ctx_drawImage(const FunctionCallbackInfo<Value> &info) {
@@ -421,6 +639,29 @@ void v8_ctx_restore(const FunctionCallbackInfo<Value> &info) {
     }
 }
 
+void fast_ctx_save(Local<Object> recv, v8::FastApiCallbackOptions &options) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (!c) return;
+    if (stackHasPattern(c)) {
+        options.fallback = true;
+        return;
+    }
+    c->stack.push_back(c->state);
+}
+
+void fast_ctx_restore(Local<Object> recv, v8::FastApiCallbackOptions &options) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (!c) return;
+    if (stackHasPattern(c)) {
+        options.fallback = true;
+        return;
+    }
+    if (!c->stack.empty()) {
+        c->state = c->stack.back();
+        c->stack.pop_back();
+    }
+}
+
 void v8_ctx_get_globalAlpha(const FunctionCallbackInfo<Value> &info) {
     dom::Canvas *c = unwrapCanvasOrCtx(info.This());
     if (c) info.GetReturnValue().Set((double)c->state.globalAlpha);
@@ -464,19 +705,7 @@ void v8_ctx_set_gco(const FunctionCallbackInfo<Value> &info) {
         v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
     if (len < 0) len = 0;
     buf[len] = 0;
-    dom::Gco gco = dom::Gco::OTHER;
-    if (len == 11 && std::memcmp(buf, "source-over", 11) == 0) gco = dom::Gco::SOURCE_OVER;
-    else if (len == 7 && std::memcmp(buf, "lighter", 7) == 0) gco = dom::Gco::LIGHTER;
-    else if (len == 8 && std::memcmp(buf, "multiply", 8) == 0) gco = dom::Gco::MULTIPLY;
-    else if (len == 6 && std::memcmp(buf, "screen", 6) == 0) gco = dom::Gco::SCREEN;
-    else if (len == 10 && std::memcmp(buf, "difference", 10) == 0) gco = dom::Gco::DIFFERENCE;
-    else if (len == 6 && (std::memcmp(buf, "darken", 6) == 0 || std::memcmp(buf, "darker", 6) == 0)) gco = dom::Gco::DARKEN;
-    else if (len == 4 && std::memcmp(buf, "copy", 4) == 0) gco = dom::Gco::COPY;
-    else if (len == 11 && std::memcmp(buf, "source-atop", 11) == 0) gco = dom::Gco::SOURCE_ATOP;
-    else if (len == 14 && std::memcmp(buf, "destination-in", 14) == 0) gco = dom::Gco::DESTINATION_IN;
-    else if (len == 15 && std::memcmp(buf, "__hrpg-subtract", 15) == 0) gco = dom::Gco::SUBTRACT;
-    else if (len == 10 && std::memcmp(buf, "saturation", 10) == 0) gco = dom::Gco::SATURATION;
-    c->state.gco = gco;
+    c->state.gco = canvas_args::gcoByName(std::string_view(buf, (size_t)len));
     if (c->state.globalCompositeOperation.size() != (size_t)len ||
         std::memcmp(c->state.globalCompositeOperation.data(), buf, (size_t)len) != 0) {
         c->state.globalCompositeOperation.assign(buf, (size_t)len);
@@ -557,6 +786,369 @@ void v8_ctx_set_fillStyle(const FunctionCallbackInfo<Value> &info) {
     }
 }
 
+static inline bool readV8Str(Isolate *iso, Local<Context> ctx, Local<Value> v, std::string &out) {
+    Local<String> s;
+    if (v->IsString()) s = v.As<String>();
+    else if (!v->ToString(ctx).ToLocal(&s)) return false;
+    int len = s->Utf8Length(iso);
+    out.resize((size_t)len);
+    if (len > 0) {
+        s->WriteUtf8(iso, out.data(), len, nullptr,
+                     v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    }
+    return true;
+}
+
+void v8_ctx_get_strokeStyle(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    info.GetReturnValue().Set(
+        String::NewFromUtf8(info.GetIsolate(), c->state.strokeStyle.c_str(),
+                            v8::NewStringType::kNormal,
+                            (int)c->state.strokeStyle.size()).ToLocalChecked());
+}
+
+void v8_ctx_set_strokeStyle(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    Local<String> s;
+    if (info[0]->IsString()) s = info[0].As<String>();
+    else if (!info[0]->ToString(ctx).ToLocal(&s)) return;
+    char buf[96];
+    int len = s->WriteUtf8(iso, buf, (int)sizeof(buf) - 1, nullptr,
+                           v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    if (len < 0) len = 0;
+    if (c->state.strokeStyle.size() == (size_t)len &&
+        std::memcmp(c->state.strokeStyle.data(), buf, (size_t)len) == 0) {
+        return;
+    }
+    c->state.strokeStyle.assign(buf, (size_t)len);
+    canvas2d::parseColor(c->state.strokeStyle, c->state.strokeR,
+                         c->state.strokeG, c->state.strokeB, c->state.strokeA);
+}
+
+void v8_ctx_get_font(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    info.GetReturnValue().Set(
+        String::NewFromUtf8(info.GetIsolate(), c->state.font.c_str(),
+                            v8::NewStringType::kNormal,
+                            (int)c->state.font.size()).ToLocalChecked());
+}
+
+void v8_ctx_set_font(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    Local<String> s;
+    if (info[0]->IsString()) s = info[0].As<String>();
+    else if (!info[0]->ToString(ctx).ToLocal(&s)) return;
+    char buf[160];
+    int len = s->WriteUtf8(iso, buf, (int)sizeof(buf) - 1, nullptr,
+                           v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    if (len < 0) len = 0;
+    if (len < (int)sizeof(buf) - 1) {
+        if (c->state.font.size() == (size_t)len &&
+            std::memcmp(c->state.font.data(), buf, (size_t)len) == 0) return;
+        c->state.font.assign(buf, (size_t)len);
+    } else {
+        readV8Str(iso, ctx, s, c->state.font);
+    }
+}
+
+void v8_ctx_get_textAlign(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    info.GetReturnValue().Set(
+        String::NewFromUtf8(info.GetIsolate(), c->state.textAlign.c_str(),
+                            v8::NewStringType::kNormal,
+                            (int)c->state.textAlign.size()).ToLocalChecked());
+}
+
+void v8_ctx_set_textAlign(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Isolate *iso = info.GetIsolate();
+    Local<String> s;
+    if (info[0]->IsString()) s = info[0].As<String>();
+    else if (!info[0]->ToString(iso->GetCurrentContext()).ToLocal(&s)) return;
+    char buf[32];
+    int len = s->WriteUtf8(iso, buf, (int)sizeof(buf) - 1, nullptr,
+                           v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    if (len < 0) len = 0;
+    if (c->state.textAlign.size() == (size_t)len &&
+        std::memcmp(c->state.textAlign.data(), buf, (size_t)len) == 0) return;
+    c->state.textAlign.assign(buf, (size_t)len);
+}
+
+void v8_ctx_get_textBaseline(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    info.GetReturnValue().Set(
+        String::NewFromUtf8(info.GetIsolate(), c->state.textBaseline.c_str(),
+                            v8::NewStringType::kNormal,
+                            (int)c->state.textBaseline.size()).ToLocalChecked());
+}
+
+void v8_ctx_set_textBaseline(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Isolate *iso = info.GetIsolate();
+    Local<String> s;
+    if (info[0]->IsString()) s = info[0].As<String>();
+    else if (!info[0]->ToString(iso->GetCurrentContext()).ToLocal(&s)) return;
+    char buf[32];
+    int len = s->WriteUtf8(iso, buf, (int)sizeof(buf) - 1, nullptr,
+                           v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    if (len < 0) len = 0;
+    if (c->state.textBaseline.size() == (size_t)len &&
+        std::memcmp(c->state.textBaseline.data(), buf, (size_t)len) == 0) return;
+    c->state.textBaseline.assign(buf, (size_t)len);
+}
+
+void v8_ctx_get_lineWidth(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) info.GetReturnValue().Set((double)c->state.lineWidth);
+}
+
+void v8_ctx_set_lineWidth(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    double v = 0;
+    if (c && info.Length() >= 1 && toDoubleFast(info.GetIsolate()->GetCurrentContext(), info[0], v) &&
+        std::isfinite(v) && v > 0) {
+        c->state.lineWidth = (float)v;
+    }
+}
+
+void v8_ctx_get_imageSmoothingEnabled(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    info.GetReturnValue().Set(!c || c->state.imageSmoothingEnabled);
+}
+
+void v8_ctx_set_imageSmoothingEnabled(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c && info.Length() >= 1) {
+        c->state.imageSmoothingEnabled = info[0]->BooleanValue(info.GetIsolate());
+    }
+}
+
+void v8_ctx_fillText(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 3) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    std::string text;
+    if (!readV8Str(iso, ctx, info[0], text)) return;
+    double x = 0, y = 0, mw = -1.0;
+    if (!toDoubleFast(ctx, info[1], x) || !toDoubleFast(ctx, info[2], y)) return;
+    if (info.Length() >= 4 && !info[3]->IsUndefined()) (void)toDoubleFast(ctx, info[3], mw);
+    canvas2d::fillText(c, text, (float)x, (float)y, (float)mw);
+}
+
+void v8_ctx_strokeText(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 3) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    std::string text;
+    if (!readV8Str(iso, ctx, info[0], text)) return;
+    double x = 0, y = 0, mw = -1.0;
+    if (!toDoubleFast(ctx, info[1], x) || !toDoubleFast(ctx, info[2], y)) return;
+    if (info.Length() >= 4 && !info[3]->IsUndefined()) (void)toDoubleFast(ctx, info[3], mw);
+    canvas2d::strokeText(c, text, (float)x, (float)y, (float)mw);
+}
+
+void v8_ctx_measureText(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    std::string text;
+    if (!readV8Str(iso, ctx, info[0], text)) return;
+    float w = canvas2d::measureText(c, text);
+    Local<Object> obj = Object::New(iso);
+    (void)obj->Set(ctx, key(iso, K.s_width), v8::Number::New(iso, (double)w));
+    info.GetReturnValue().Set(obj);
+}
+
+void v8_ctx_hrpgMeasureWidth(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 2) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    std::string font, text;
+    if (!readV8Str(iso, ctx, info[0], font) || !readV8Str(iso, ctx, info[1], text)) return;
+    font.swap(c->state.font);
+    const float w = canvas2d::measureText(c, text);
+    font.swap(c->state.font);
+    info.GetReturnValue().Set((double)w);
+}
+
+void v8_ctx_hrpgBitmapText(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 9) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    double x = 0, y = 0, width = 0, thickness = 0;
+    if (!toDoubleFast(ctx, info[1], x) || !toDoubleFast(ctx, info[2], y) ||
+        !toDoubleFast(ctx, info[3], width) || !toDoubleFast(ctx, info[7], thickness)) return;
+    std::string text, font, align, outlineColor, fillColor;
+    if (!readV8Str(iso, ctx, info[0], text) || !readV8Str(iso, ctx, info[4], font) ||
+        !readV8Str(iso, ctx, info[5], align) || !readV8Str(iso, ctx, info[6], outlineColor) ||
+        !readV8Str(iso, ctx, info[8], fillColor)) return;
+    canvas2d::drawBitmapText(c, text, (float)x, (float)y, (float)width,
+                             font, align, outlineColor, (float)thickness, fillColor);
+}
+
+void v8_ctx_get_lineJoin(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    info.GetReturnValue().Set(
+        String::NewFromUtf8(info.GetIsolate(), c->state.lineJoin.c_str(),
+                            v8::NewStringType::kNormal,
+                            (int)c->state.lineJoin.size()).ToLocalChecked());
+}
+
+void v8_ctx_set_lineJoin(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Isolate *iso = info.GetIsolate();
+    Local<String> s;
+    if (info[0]->IsString()) s = info[0].As<String>();
+    else if (!info[0]->ToString(iso->GetCurrentContext()).ToLocal(&s)) return;
+    char buf[16];
+    int len = s->WriteUtf8(iso, buf, (int)sizeof(buf) - 1, nullptr,
+                           v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    if (len == 5 && (std::memcmp(buf, "miter", 5) == 0 ||
+                     std::memcmp(buf, "round", 5) == 0 ||
+                     std::memcmp(buf, "bevel", 5) == 0)) {
+        if (c->state.lineJoin.size() != 5 || std::memcmp(c->state.lineJoin.data(), buf, 5) != 0) {
+            c->state.lineJoin.assign(buf, 5);
+        }
+    }
+}
+
+void v8_ctx_get_lineCap(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    info.GetReturnValue().Set(
+        String::NewFromUtf8(info.GetIsolate(), c->state.lineCap.c_str(),
+                            v8::NewStringType::kNormal,
+                            (int)c->state.lineCap.size()).ToLocalChecked());
+}
+
+void v8_ctx_set_lineCap(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Isolate *iso = info.GetIsolate();
+    Local<String> s;
+    if (info[0]->IsString()) s = info[0].As<String>();
+    else if (!info[0]->ToString(iso->GetCurrentContext()).ToLocal(&s)) return;
+    char buf[16];
+    int len = s->WriteUtf8(iso, buf, (int)sizeof(buf) - 1, nullptr,
+                           v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    if ((len == 4 && std::memcmp(buf, "butt", 4) == 0) ||
+        (len == 5 && std::memcmp(buf, "round", 5) == 0) ||
+        (len == 6 && std::memcmp(buf, "square", 6) == 0)) {
+        if (c->state.lineCap.size() != (size_t)len ||
+            std::memcmp(c->state.lineCap.data(), buf, (size_t)len) != 0) {
+            c->state.lineCap.assign(buf, (size_t)len);
+        }
+    }
+}
+
+void v8_ctx_get_miterLimit(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) info.GetReturnValue().Set((double)c->state.miterLimit);
+}
+
+void v8_ctx_set_miterLimit(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    double v = 0;
+    if (c && info.Length() >= 1 && toDoubleFast(info.GetIsolate()->GetCurrentContext(), info[0], v) &&
+        std::isfinite(v) && v > 0) {
+        c->state.miterLimit = (float)v;
+    }
+}
+
+void v8_ctx_get_shadowColor(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c) return;
+    info.GetReturnValue().Set(
+        String::NewFromUtf8(info.GetIsolate(), c->state.shadowColor.c_str(),
+                            v8::NewStringType::kNormal,
+                            (int)c->state.shadowColor.size()).ToLocalChecked());
+}
+
+void v8_ctx_set_shadowColor(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (!c || info.Length() < 1) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    Local<String> s;
+    if (info[0]->IsString()) s = info[0].As<String>();
+    else if (!info[0]->ToString(ctx).ToLocal(&s)) return;
+    char buf[96];
+    int len = s->WriteUtf8(iso, buf, (int)sizeof(buf) - 1, nullptr,
+                           v8::String::NO_NULL_TERMINATION | v8::String::REPLACE_INVALID_UTF8);
+    if (len < 0) len = 0;
+    if (c->state.shadowColor.size() == (size_t)len &&
+        std::memcmp(c->state.shadowColor.data(), buf, (size_t)len) == 0) {
+        return;
+    }
+    std::string v(buf, (size_t)len);
+    dom::RGBA col;
+    if (canvas2d::parseColorStrict(v, col)) {
+        c->state.shadowColor = std::move(v);
+        c->state.shadowRGBA = col;
+    }
+}
+
+void v8_ctx_get_shadowBlur(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) info.GetReturnValue().Set((double)c->state.shadowBlur);
+}
+
+void v8_ctx_set_shadowBlur(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    double v = 0;
+    if (c && info.Length() >= 1 && toDoubleFast(info.GetIsolate()->GetCurrentContext(), info[0], v) &&
+        std::isfinite(v) && v >= 0) {
+        c->state.shadowBlur = (float)v;
+    }
+}
+
+void v8_ctx_get_shadowOffsetX(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) info.GetReturnValue().Set((double)c->state.shadowOffsetX);
+}
+
+void v8_ctx_set_shadowOffsetX(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    double v = 0;
+    if (c && info.Length() >= 1 && toDoubleFast(info.GetIsolate()->GetCurrentContext(), info[0], v) &&
+        std::isfinite(v)) {
+        c->state.shadowOffsetX = (float)v;
+    }
+}
+
+void v8_ctx_get_shadowOffsetY(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    if (c) info.GetReturnValue().Set((double)c->state.shadowOffsetY);
+}
+
+void v8_ctx_set_shadowOffsetY(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *c = unwrapCanvasOrCtx(info.This());
+    double v = 0;
+    if (c && info.Length() >= 1 && toDoubleFast(info.GetIsolate()->GetCurrentContext(), info[0], v) &&
+        std::isfinite(v)) {
+        c->state.shadowOffsetY = (float)v;
+    }
+}
+
 void v8_ctx_drawBatch(const FunctionCallbackInfo<Value> &info) {
     dom::Canvas *dst = unwrapCanvasOrCtx(info.This());
     if (!dst || info.Length() < 3) return;
@@ -587,7 +1179,9 @@ void v8_ctx_drawBatch(const FunctionCallbackInfo<Value> &info) {
             const double *r = rec + (size_t)i * 16;
             Local<Value> sv;
             dom::Canvas *src = nullptr;
-            if (srcs->Get(ctx, (uint32_t)i).ToLocal(&sv)) {
+            if (const int32_t back = canvas_args::batchSameAs(r, i)) {
+                src = const_cast<dom::Canvas *>(items[(size_t)(i - back)].src);
+            } else if (srcs->Get(ctx, (uint32_t)i).ToLocal(&sv)) {
                 if (!lastSv.IsEmpty() && sv->StrictEquals(lastSv)) {
                     src = lastSrc;
                 } else {
@@ -601,13 +1195,164 @@ void v8_ctx_drawBatch(const FunctionCallbackInfo<Value> &info) {
             it.sw = ecmaToInt32(r[2]); it.sh = ecmaToInt32(r[3]);
             it.dx = ecmaToInt32(r[4]); it.dy = ecmaToInt32(r[5]);
             it.dw = ecmaToInt32(r[6]); it.dh = ecmaToInt32(r[7]);
-            for (int k = 0; k < 6; ++k) it.m[k] = (float)r[8 + k];
-            it.alpha = (float)r[14];
-            const int g = (int)r[15];
+            canvas_args::batchPlacement(dst, r, i ? &items[(size_t)i - 1] : nullptr, it, vita_log);
+            const int g = canvas_args::batchBlend(r);
             it.gco = kGcoTable[g >= 0 && g <= 9 ? g : 9];
         }
     }
+    const bool inOrder = info.Length() > 3 && info[3]->IsTrue();   // window.__hrpgNoAdditiveGroups
+    if (inOrder) canvas2d::setGroupAdditive(false);
     canvas2d::drawImageBatch(dst, items.data(), items.size());
+    if (inOrder) canvas2d::setGroupAdditive(true);
+}
+
+// ctx.__hrpgDrawTileQuads(sources, quadsI32, count, animX, animY, m0..m5, alpha, gco):
+// Fast tiled-layer draw: unwraps each unique tileset source once per layer,
+// reads packed 9-int32 tile records [x1, y1, x2, y2, w, h, axMul, ayMul, texId]
+// directly from the Int32Array backing store with zero per-tile V8 API calls,
+// culls off-screen tiles in C++, and submits one GPU batch.
+void v8_ctx_drawTileQuads(const FunctionCallbackInfo<Value> &info) {
+    dom::Canvas *dst = unwrapCanvasOrCtx(info.This());
+    if (!dst || info.Length() < 13) return;
+    Isolate *iso = info.GetIsolate();
+    Local<Context> ctx = iso->GetCurrentContext();
+    int32_t count = 0;
+    if (!toInt32Fast(ctx, info[2], count) || count <= 0) return;
+    if (!info[0]->IsArray() || !info[1]->IsInt32Array()) {
+        iso->ThrowException(v8::Exception::TypeError(intern(iso, "__hrpgDrawTileQuads: invalid args")));
+        return;
+    }
+    Local<Array> srcs = info[0].As<Array>();
+    Local<v8::Int32Array> i32 = info[1].As<v8::Int32Array>();
+    if (i32->Length() < (size_t)count * 9) {
+        iso->ThrowException(v8::Exception::TypeError(intern(iso, "__hrpgDrawTileQuads: quads too short")));
+        return;
+    }
+    int32_t animX = 0, animY = 0, g = 0;
+    double m0 = 1, m1 = 0, m2 = 0, m3 = 1, m4 = 0, m5 = 0, alpha = 1;
+    toInt32Fast(ctx, info[3], animX);
+    toInt32Fast(ctx, info[4], animY);
+    toDoubleFast(ctx, info[5], m0);
+    toDoubleFast(ctx, info[6], m1);
+    toDoubleFast(ctx, info[7], m2);
+    toDoubleFast(ctx, info[8], m3);
+    toDoubleFast(ctx, info[9], m4);
+    toDoubleFast(ctx, info[10], m5);
+    toDoubleFast(ctx, info[11], alpha);
+    toInt32Fast(ctx, info[12], g);
+
+    const uint32_t nSrc = srcs->Length();
+    dom::Canvas *stackSrcs[64];
+    static std::vector<dom::Canvas *> heapSrcs;
+    dom::Canvas **srcTbl = stackSrcs;
+    if (nSrc > 64) {
+        heapSrcs.resize(nSrc);
+        srcTbl = heapSrcs.data();
+    }
+    {
+        v8::HandleScope srcHs(iso);
+        for (uint32_t k = 0; k < nSrc; ++k) {
+            Local<Value> sv;
+            srcTbl[k] = srcs->Get(ctx, k).ToLocal(&sv) ? resolveSourceV8(iso, ctx, sv) : nullptr;
+        }
+    }
+
+    const int32_t *q = (const int32_t *)((const uint8_t *)i32->Buffer()->Data() + i32->ByteOffset());
+    const float fm0 = (float)m0, fm1 = (float)m1, fm2 = (float)m2;
+    const float fm3 = (float)m3, fm4 = (float)m4, fm5 = (float)m5;
+    const float falpha = (float)alpha;
+    const dom::Gco gco = kGcoTable[g >= 0 && g <= 9 ? g : 9];
+    const bool canCull = (fm1 == 0.0f && fm2 == 0.0f && dst->width > 0 && dst->height > 0);
+    const float dstW = (float)dst->width;
+    const float dstH = (float)dst->height;
+
+    static std::vector<canvas2d::DrawItem> items;
+    items.clear();
+    items.reserve((size_t)count);
+    // Track whether every visible quad in this layer lies on a unique cell of a
+    // uniform axis-aligned grid (standard YED_Tiled tile layers). When strictly
+    // disjoint, grouping tiles by (source, 512px sub-tile) preserves exact
+    // pixel output while collapsing per-tile sub-texture switches into at most
+    // one draw call per 512x512 sub-tile per layer.
+    bool disjoint = (fm1 == 0.0f && fm2 == 0.0f);
+    int32_t gridW = 0, gridH = 0, baseX = 0, baseY = 0;
+    uint64_t occ[64][2] = {};
+    const dom::Canvas *prevSrc = nullptr;
+    uint32_t prevSub = 0;
+    int switches = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        const int32_t *r = q + (size_t)i * 9;
+        const uint32_t tid = (uint32_t)r[8];
+        dom::Canvas *src = (tid < nSrc) ? srcTbl[tid] : nullptr;
+        if (!src) continue;
+        const int32_t dx = r[2], dy = r[3], w = r[4], h = r[5];
+        if (w <= 0 || h <= 0) continue;
+        if (canCull) {
+            const float x0 = fm0 * (float)dx + fm4;
+            const float x1 = fm0 * (float)(dx + w) + fm4;
+            if ((x0 < -1.0f && x1 < -1.0f) || (x0 > dstW + 1.0f && x1 > dstW + 1.0f)) continue;
+            const float y0 = fm3 * (float)dy + fm5;
+            const float y1 = fm3 * (float)(dy + h) + fm5;
+            if ((y0 < -1.0f && y1 < -1.0f) || (y0 > dstH + 1.0f && y1 > dstH + 1.0f)) continue;
+        }
+        const int32_t sx = r[0] + r[6] * animX;
+        const int32_t sy = r[1] + r[7] * animY;
+        if (disjoint) {
+            if (gridW == 0) {
+                gridW = w; gridH = h; baseX = dx; baseY = dy;
+                occ[32][1] = 1ULL;
+            } else if (w != gridW || h != gridH) {
+                disjoint = false;
+            } else {
+                const int32_t rx = dx - baseX;
+                const int32_t ry = dy - baseY;
+                if (rx % gridW != 0 || ry % gridH != 0) {
+                    disjoint = false;
+                } else {
+                    const int32_t gx = rx / gridW + 64;
+                    const int32_t gy = ry / gridH + 32;
+                    if ((uint32_t)gx >= 128u || (uint32_t)gy >= 64u) {
+                        disjoint = false;
+                    } else {
+                        uint64_t &word = occ[gy][gx >> 6];
+                        const uint64_t bit = 1ULL << (gx & 63);
+                        if (word & bit) disjoint = false;
+                        else word |= bit;
+                    }
+                }
+            }
+        }
+        const uint32_t sub = (((uint32_t)sy >> 9) << 16) | ((uint32_t)sx >> 9);
+        if (!items.empty() && (src != prevSrc || sub != prevSub)) ++switches;
+        prevSrc = src;
+        prevSub = sub;
+        canvas2d::DrawItem it;
+        it.src = src;
+        it.sx = sx;
+        it.sy = sy;
+        it.sw = w;
+        it.sh = h;
+        it.dx = dx;
+        it.dy = dy;
+        it.dw = w;
+        it.dh = h;
+        it.m[0] = fm0; it.m[1] = fm1; it.m[2] = fm2;
+        it.m[3] = fm3; it.m[4] = fm4; it.m[5] = fm5;
+        it.alpha = falpha;
+        it.gco = gco;
+        items.push_back(it);
+    }
+    if (disjoint && switches > 1 && items.size() > 2) {
+        std::sort(items.begin(), items.end(), [](const canvas2d::DrawItem &a, const canvas2d::DrawItem &b) {
+            if (a.src != b.src) return a.src < b.src;
+            const uint32_t ay = (uint32_t)a.sy >> 9, by = (uint32_t)b.sy >> 9;
+            if (ay != by) return ay < by;
+            return ((uint32_t)a.sx >> 9) < ((uint32_t)b.sx >> 9);
+        });
+    }
+    if (!items.empty()) {
+        canvas2d::drawImageBatch(dst, items.data(), items.size());
+    }
 }
 
 void v8_ctx_clearAndDrawBatch(const FunctionCallbackInfo<Value> &info) {
@@ -667,9 +1412,8 @@ void v8_ctx_clearAndDrawBatch(const FunctionCallbackInfo<Value> &info) {
             it.sw = ecmaToInt32(r[2]); it.sh = ecmaToInt32(r[3]);
             it.dx = ecmaToInt32(r[4]); it.dy = ecmaToInt32(r[5]);
             it.dw = ecmaToInt32(r[6]); it.dh = ecmaToInt32(r[7]);
-            for (int k = 0; k < 6; ++k) it.m[k] = (float)r[8 + k];
-            it.alpha = (float)r[14];
-            const int g = (int)r[15];
+            canvas_args::batchPlacement(dst, r, i ? &items[(size_t)i - 1] : nullptr, it, vita_log);
+            const int g = (int)r[15] & 15;
             it.gco = kGcoTable[g >= 0 && g <= 9 ? g : 9];
         }
     }
@@ -721,16 +1465,34 @@ void v8_ctx_hrpgPixel(const FunctionCallbackInfo<Value> &info) {
     info.GetReturnValue().Set((double)v);
 }
 
+double fast_ctx_hrpgPixel(Local<Object> recv, int32_t x, int32_t y) {
+    dom::Canvas *c = unwrapCanvasOrCtx(recv);
+    if (!c) return -1.0;
+    uint32_t v = 0;
+    if (!canvas2d::exactPixel(c, x, y, &v)) return -1.0;
+    return (double)v;
+}
+
 void v8_perf_now(const FunctionCallbackInfo<Value> &info) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     info.GetReturnValue().Set(ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6);
 }
 
+double fast_perf_now(Local<Object>) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
 static uint64_t g_lastHwFrameUs = 0;
 
 void v8_hrpg_lastFrameUs(const FunctionCallbackInfo<Value> &info) {
     info.GetReturnValue().Set((double)g_lastHwFrameUs);
+}
+
+double fast_hrpg_lastFrameUs(Local<Object>) {
+    return (double)g_lastHwFrameUs;
 }
 
 void v8_hrpg_newSpaceUsed(const FunctionCallbackInfo<Value> &info) {
@@ -779,6 +1541,7 @@ struct PixiRenderState {
     int vw = 0, vh = 0;
     float rRes = 1.f;
     bool roundPixels = false;
+    double linearMode = -1;      // PIXI.SCALE_MODES.LINEAR
     bool projTransform = false;
     bool bmStd = false;
     bool byPluginName = false;
@@ -869,6 +1632,7 @@ struct WalkCtx {
     Local<Value> tsMvRC;
     Local<Value> tsPixiRC;
     Local<Value> tsPixiStockRef;
+    bool mvNoReadyTest = false;  // MV 1.3/1.4: Sprite._renderCanvas has no isReady() test
 };
 
 static bool tryBatchSprite(WalkCtx &W, Local<Object> node, double worldAlpha,
@@ -892,7 +1656,11 @@ static bool tryBatchSprite(WalkCtx &W, Local<Object> node, double worldAlpha,
 
     Local<Value> tintVal;
     if (!node->Get(W.ctx, key(W.iso, K.s_tint)).ToLocal(&tintVal)) return false;
-    if (!tintVal->IsNumber() || tintVal.As<v8::Number>()->Value() != 16777215.0) return true;
+    if (!tintVal->IsNumber()) return true;
+    const double tintNum = tintVal.As<v8::Number>()->Value();
+    if (!(tintNum >= 0.0 && tintNum <= 16777215.0)) return true;
+    const uint32_t tint = (uint32_t)tintNum;
+    if (tint != 0xFFFFFFu && (int64_t)g_prs.vw * (int64_t)g_prs.vh < 262144) return true;
 
     Local<Value> texVal;
     if (!node->Get(W.ctx, key(W.iso, K.s_uTexture)).ToLocal(&texVal)) return false;
@@ -1023,6 +1791,13 @@ static bool tryBatchSprite(WalkCtx &W, Local<Object> node, double worldAlpha,
     it.m[4] = (float)tx; it.m[5] = (float)ty;
     it.alpha = (float)worldAlpha;
     it.gco = kGcoTable[bm];
+    it.tint = tint;
+    if (canvas2d::resizes(it.m[0], it.m[1], it.m[2], it.m[3])) {
+        // A smooth texture (scaleMode LINEAR) is filtered where it is resized.
+        Local<Value> mode;
+        it.smooth = bt->Get(W.ctx, key(W.iso, K.s_scaleMode)).ToLocal(&mode) && mode->IsNumber() &&
+                    mode.As<v8::Number>()->Value() == g_prs.linearMode;
+    }
     g_prs.batch.push_back(it);
     g_prs.lastBlendMode = bm;
     handled = true;
@@ -1271,8 +2046,8 @@ static bool drawNodeOwn(WalkCtx &W, Local<Object> node, double worldAlpha,
                 }
             }
             Local<Value> lsVal;
-            bool ready = false;
-            if (bm->Get(W.ctx, key(W.iso, K.s_loadingState)).ToLocal(&lsVal) && lsVal->IsString()) {
+            bool ready = W.mvNoReadyTest;
+            if (!ready && bm->Get(W.ctx, key(W.iso, K.s_loadingState)).ToLocal(&lsVal) && lsVal->IsString()) {
                 if (lsVal->StrictEquals(key(W.iso, K.s_loaded)) ||
                     lsVal->StrictEquals(key(W.iso, K.s_none))) {
                     ready = true;
@@ -1438,6 +2213,7 @@ void v8_pixi_render(const FunctionCallbackInfo<Value> &info) {
     W.tsMvRC = (info.Length() > 9 && info[9]->IsFunction()) ? info[9] : Local<Value>();
     W.tsPixiRC = (info.Length() > 10 && info[10]->IsFunction()) ? info[10] : Local<Value>();
     W.tsPixiStockRef = (info.Length() > 11 && info[11]->IsFunction()) ? info[11] : Local<Value>();
+    W.mvNoReadyTest = info.Length() > 12 && info[12]->BooleanValue(iso);
 
     const bool topLevel = (g_prs.activeDepth == 0);
     g_prs.activeDepth++;
@@ -1448,6 +2224,7 @@ void v8_pixi_render(const FunctionCallbackInfo<Value> &info) {
         g_prs.lastBlendMode = -1;
         g_prs.frameCount = info[7]->IsInt32() ? info[7].As<v8::Int32>()->Value() : -1;
         g_prs.byPluginName = info[8]->BooleanValue(iso);
+        g_prs.linearMode = info.Length() > 13 && info[13]->IsNumber() ? info[13].As<v8::Number>()->Value() : -1;
 
         Local<Value> v;
         g_prs.rRes = (renderer->Get(ctx, key(iso, K.s_resolution)).ToLocal(&v) && v->IsNumber() && v.As<v8::Number>()->Value() > 0)
@@ -2881,10 +3658,10 @@ void v8_hrpg_checkMemo(const FunctionCallbackInfo<Value> &info) {
     Isolate *iso = info.GetIsolate();
     Local<Context> ctx = iso->GetCurrentContext();
     Local<v8::Int32Array> ta = info[0].As<v8::Int32Array>();
-    auto bs = ta->Buffer()->GetBackingStore();
-    if (!bs || !bs->Data()) { info.GetReturnValue().Set(false); return; }
+    const void *raw = ta->Buffer()->Data();
+    if (!raw) { info.GetReturnValue().Set(false); return; }
     const int32_t *p = reinterpret_cast<const int32_t *>(
-        static_cast<const uint8_t *>(bs->Data()) + ta->ByteOffset());
+        static_cast<const uint8_t *>(raw) + ta->ByteOffset());
     const uint32_t len = (uint32_t)ta->Length();
     if (len < 2) { info.GetReturnValue().Set(false); return; }
 
@@ -2950,25 +3727,25 @@ void v8_hrpg_stepProg(const FunctionCallbackInfo<Value> &info) {
     auto argTa = info[3].As<v8::Int32Array>();
     auto outTa = info[9].As<v8::Int32Array>();
 
-    auto opsBs = opsTa->Buffer()->GetBackingStore();
-    auto kindsBs = kindsTa->Buffer()->GetBackingStore();
-    auto skipBs = skipTa->Buffer()->GetBackingStore();
-    auto argBs = argTa->Buffer()->GetBackingStore();
-    auto outBs = outTa->Buffer()->GetBackingStore();
-    if (!opsBs || !kindsBs || !skipBs || !argBs || !outBs ||
+    const void *opsRaw = opsTa->Buffer()->Data();
+    const void *kindsRaw = kindsTa->Buffer()->Data();
+    const void *skipRaw = skipTa->Buffer()->Data();
+    const void *argRaw = argTa->Buffer()->Data();
+    void *outRaw = outTa->Buffer()->Data();
+    if (!opsRaw || !kindsRaw || !skipRaw || !argRaw || !outRaw ||
         outTa->Length() < 4) {
         info.GetReturnValue().Set(0);
         return;
     }
 
-    const uint8_t *ops = static_cast<const uint8_t *>(opsBs->Data()) + opsTa->ByteOffset();
-    const uint8_t *kinds = static_cast<const uint8_t *>(kindsBs->Data()) + kindsTa->ByteOffset();
+    const uint8_t *ops = static_cast<const uint8_t *>(opsRaw) + opsTa->ByteOffset();
+    const uint8_t *kinds = static_cast<const uint8_t *>(kindsRaw) + kindsTa->ByteOffset();
     const int32_t *skip = reinterpret_cast<const int32_t *>(
-        static_cast<const uint8_t *>(skipBs->Data()) + skipTa->ByteOffset());
+        static_cast<const uint8_t *>(skipRaw) + skipTa->ByteOffset());
     const int32_t *args = reinterpret_cast<const int32_t *>(
-        static_cast<const uint8_t *>(argBs->Data()) + argTa->ByteOffset());
+        static_cast<const uint8_t *>(argRaw) + argTa->ByteOffset());
     int32_t *out = reinterpret_cast<int32_t *>(
-        static_cast<uint8_t *>(outBs->Data()) + outTa->ByteOffset());
+        static_cast<uint8_t *>(outRaw) + outTa->ByteOffset());
 
     int32_t pc = info[4]->Int32Value(ctx).FromMaybe(0);
     const int32_t n = info[5]->Int32Value(ctx).FromMaybe(0);
@@ -3135,26 +3912,25 @@ void v8_hrpg_checkMemoShadow(const FunctionCallbackInfo<Value> &info) {
     auto swTa = info[1].As<v8::Uint8Array>();
     auto varTa = info[2].As<v8::Float64Array>();
     auto tagTa = info[3].As<v8::Uint8Array>();
-    auto bs = ta->Buffer()->GetBackingStore();
-    auto swBs = swTa->Buffer()->GetBackingStore();
-    auto varBs = varTa->Buffer()->GetBackingStore();
-    auto tagBs = tagTa->Buffer()->GetBackingStore();
-    if (!bs || !bs->Data() || !swBs || !swBs->Data() ||
-        !varBs || !varBs->Data() || !tagBs || !tagBs->Data()) {
+    const void *raw = ta->Buffer()->Data();
+    const void *swRaw = swTa->Buffer()->Data();
+    const void *varRaw = varTa->Buffer()->Data();
+    const void *tagRaw = tagTa->Buffer()->Data();
+    if (!raw || !swRaw || !varRaw || !tagRaw) {
         info.GetReturnValue().Set(false);
         return;
     }
     const int32_t *p = reinterpret_cast<const int32_t *>(
-        static_cast<const uint8_t *>(bs->Data()) + ta->ByteOffset());
+        static_cast<const uint8_t *>(raw) + ta->ByteOffset());
     const uint32_t len = (uint32_t)ta->Length();
     if (len < 2) { info.GetReturnValue().Set(false); return; }
 
-    const uint8_t *sw = static_cast<const uint8_t *>(swBs->Data()) + swTa->ByteOffset();
+    const uint8_t *sw = static_cast<const uint8_t *>(swRaw) + swTa->ByteOffset();
     const uint32_t swLen = (uint32_t)swTa->Length();
     const double *vars = reinterpret_cast<const double *>(
-        static_cast<const uint8_t *>(varBs->Data()) + varTa->ByteOffset());
+        static_cast<const uint8_t *>(varRaw) + varTa->ByteOffset());
     const uint32_t varLen = (uint32_t)varTa->Length();
-    const uint8_t *tags = static_cast<const uint8_t *>(tagBs->Data()) + tagTa->ByteOffset();
+    const uint8_t *tags = static_cast<const uint8_t *>(tagRaw) + tagTa->ByteOffset();
     const uint32_t tagLen = (uint32_t)tagTa->Length();
 
     uint32_t pos = 0;
@@ -3213,35 +3989,35 @@ void v8_hrpg_stepProgShadow(const FunctionCallbackInfo<Value> &info) {
     auto tagTa = info[8].As<v8::Uint8Array>();
     auto outTa = info[10].As<v8::Int32Array>();
 
-    auto opsBs = opsTa->Buffer()->GetBackingStore();
-    auto kindsBs = kindsTa->Buffer()->GetBackingStore();
-    auto skipBs = skipTa->Buffer()->GetBackingStore();
-    auto argBs = argTa->Buffer()->GetBackingStore();
-    auto swBs = swTa->Buffer()->GetBackingStore();
-    auto varBs = varTa->Buffer()->GetBackingStore();
-    auto tagBs = tagTa->Buffer()->GetBackingStore();
-    auto outBs = outTa->Buffer()->GetBackingStore();
-    if (!opsBs || !kindsBs || !skipBs || !argBs || !swBs || !varBs || !tagBs || !outBs ||
+    const void *opsRaw = opsTa->Buffer()->Data();
+    const void *kindsRaw = kindsTa->Buffer()->Data();
+    const void *skipRaw = skipTa->Buffer()->Data();
+    const void *argRaw = argTa->Buffer()->Data();
+    const void *swRaw = swTa->Buffer()->Data();
+    const void *varRaw = varTa->Buffer()->Data();
+    const void *tagRaw = tagTa->Buffer()->Data();
+    void *outRaw = outTa->Buffer()->Data();
+    if (!opsRaw || !kindsRaw || !skipRaw || !argRaw || !swRaw || !varRaw || !tagRaw || !outRaw ||
         outTa->Length() < 4) {
         info.GetReturnValue().Set(0);
         return;
     }
 
-    const uint8_t *ops = static_cast<const uint8_t *>(opsBs->Data()) + opsTa->ByteOffset();
-    const uint8_t *kinds = static_cast<const uint8_t *>(kindsBs->Data()) + kindsTa->ByteOffset();
+    const uint8_t *ops = static_cast<const uint8_t *>(opsRaw) + opsTa->ByteOffset();
+    const uint8_t *kinds = static_cast<const uint8_t *>(kindsRaw) + kindsTa->ByteOffset();
     const int32_t *skip = reinterpret_cast<const int32_t *>(
-        static_cast<const uint8_t *>(skipBs->Data()) + skipTa->ByteOffset());
+        static_cast<const uint8_t *>(skipRaw) + skipTa->ByteOffset());
     const int32_t *args = reinterpret_cast<const int32_t *>(
-        static_cast<const uint8_t *>(argBs->Data()) + argTa->ByteOffset());
-    const uint8_t *sw = static_cast<const uint8_t *>(swBs->Data()) + swTa->ByteOffset();
+        static_cast<const uint8_t *>(argRaw) + argTa->ByteOffset());
+    const uint8_t *sw = static_cast<const uint8_t *>(swRaw) + swTa->ByteOffset();
     const uint32_t swLen = (uint32_t)swTa->Length();
     const double *vars = reinterpret_cast<const double *>(
-        static_cast<const uint8_t *>(varBs->Data()) + varTa->ByteOffset());
+        static_cast<const uint8_t *>(varRaw) + varTa->ByteOffset());
     const uint32_t varLen = (uint32_t)varTa->Length();
-    const uint8_t *tags = static_cast<const uint8_t *>(tagBs->Data()) + tagTa->ByteOffset();
+    const uint8_t *tags = static_cast<const uint8_t *>(tagRaw) + tagTa->ByteOffset();
     const uint32_t tagLen = (uint32_t)tagTa->Length();
     int32_t *out = reinterpret_cast<int32_t *>(
-        static_cast<uint8_t *>(outBs->Data()) + outTa->ByteOffset());
+        static_cast<uint8_t *>(outRaw) + outTa->ByteOffset());
 
     int32_t pc = info[4]->Int32Value(ctx).FromMaybe(0);
     const int32_t n = info[5]->Int32Value(ctx).FromMaybe(0);
@@ -3447,6 +4223,20 @@ void defMethod(Isolate *iso, Local<Context> ctx, Local<Object> obj,
     }
 }
 
+void defFastMethod(Isolate *iso, Local<Context> ctx, Local<Object> obj,
+                   const char *name, v8::FunctionCallback cb, int length,
+                   const v8::CFunction *cfunc) {
+    Local<v8::FunctionTemplate> tmpl = v8::FunctionTemplate::New(
+        iso, cb, Local<Value>(), Local<v8::Signature>(), length,
+        v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect, cfunc);
+    Local<Function> fn;
+    if (tmpl->GetFunction(ctx).ToLocal(&fn)) {
+        Local<String> k = intern(iso, name);
+        fn->SetName(k);
+        ignoreMaybe(obj->Set(ctx, k, fn));
+    }
+}
+
 void defAccessor(Isolate *iso, Local<Context> ctx, Local<Object> obj,
                  const char *name, v8::FunctionCallback getter, v8::FunctionCallback setter) {
     Local<Function> g, s;
@@ -3494,29 +4284,87 @@ void install(JSContext *ctx,
     Local<Value> xpVal = v8bridge::toLocal(contextProtoVal);
     if (xpVal->IsObject()) {
         Local<Object> xp = xpVal.As<Object>();
-        defMethod(iso, c, xp, "fillRect", v8_ctx_fillRect, 4);
-        defMethod(iso, c, xp, "clearRect", v8_ctx_clearRect, 4);
-        defMethod(iso, c, xp, "setTransform", v8_ctx_setTransform, 6);
+        static const v8::CFunction cf_fillRect = v8::CFunction::Make(fast_ctx_fillRect);
+        static const v8::CFunction cf_clearRect = v8::CFunction::Make(fast_ctx_clearRect);
+        static const v8::CFunction cf_strokeRect = v8::CFunction::Make(fast_ctx_strokeRect);
+        static const v8::CFunction cf_setTransform = v8::CFunction::Make(fast_ctx_setTransform);
+        static const v8::CFunction cf_transform = v8::CFunction::Make(fast_ctx_transform);
+        static const v8::CFunction cf_scale = v8::CFunction::Make(fast_ctx_scale);
+        static const v8::CFunction cf_translate = v8::CFunction::Make(fast_ctx_translate);
+        static const v8::CFunction cf_rotate = v8::CFunction::Make(fast_ctx_rotate);
+        static const v8::CFunction cf_resetTransform = v8::CFunction::Make(fast_ctx_resetTransform);
+        static const v8::CFunction cf_beginPath = v8::CFunction::Make(fast_ctx_beginPath);
+        static const v8::CFunction cf_closePath = v8::CFunction::Make(fast_ctx_closePath);
+        static const v8::CFunction cf_rect = v8::CFunction::Make(fast_ctx_rect);
+        static const v8::CFunction cf_moveTo = v8::CFunction::Make(fast_ctx_moveTo);
+        static const v8::CFunction cf_lineTo = v8::CFunction::Make(fast_ctx_lineTo);
+        static const v8::CFunction cf_arc = v8::CFunction::Make(fast_ctx_arc);
+        static const v8::CFunction cf_stroke = v8::CFunction::Make(fast_ctx_stroke);
+        static const v8::CFunction cf_save = v8::CFunction::Make(fast_ctx_save);
+        static const v8::CFunction cf_restore = v8::CFunction::Make(fast_ctx_restore);
+        static const v8::CFunction cf_pixel = v8::CFunction::Make(fast_ctx_hrpgPixel);
+
+        defFastMethod(iso, c, xp, "fillRect", v8_ctx_fillRect, 4, &cf_fillRect);
+        defFastMethod(iso, c, xp, "clearRect", v8_ctx_clearRect, 4, &cf_clearRect);
+        defFastMethod(iso, c, xp, "strokeRect", v8_ctx_strokeRect, 4, &cf_strokeRect);
+        defFastMethod(iso, c, xp, "setTransform", v8_ctx_setTransform, 6, &cf_setTransform);
+        defFastMethod(iso, c, xp, "transform", v8_ctx_transform, 6, &cf_transform);
+        defFastMethod(iso, c, xp, "scale", v8_ctx_scale, 2, &cf_scale);
+        defFastMethod(iso, c, xp, "translate", v8_ctx_translate, 2, &cf_translate);
+        defFastMethod(iso, c, xp, "rotate", v8_ctx_rotate, 1, &cf_rotate);
+        defFastMethod(iso, c, xp, "resetTransform", v8_ctx_resetTransform, 0, &cf_resetTransform);
+        defFastMethod(iso, c, xp, "beginPath", v8_ctx_beginPath, 0, &cf_beginPath);
+        defFastMethod(iso, c, xp, "closePath", v8_ctx_closePath, 0, &cf_closePath);
+        defFastMethod(iso, c, xp, "rect", v8_ctx_rect, 4, &cf_rect);
+        defFastMethod(iso, c, xp, "moveTo", v8_ctx_moveTo, 2, &cf_moveTo);
+        defFastMethod(iso, c, xp, "lineTo", v8_ctx_lineTo, 2, &cf_lineTo);
+        defFastMethod(iso, c, xp, "arc", v8_ctx_arc, 5, &cf_arc);
+        // fill and clip take an optional rule ("evenodd"). TurboFan drops
+        // arguments a fast call does not declare, so these two have none.
+        defMethod(iso, c, xp, "fill", v8_ctx_fill, 0);
+        defFastMethod(iso, c, xp, "stroke", v8_ctx_stroke, 0, &cf_stroke);
+        defMethod(iso, c, xp, "clip", v8_ctx_clip, 0);
         defMethod(iso, c, xp, "drawImage", v8_ctx_drawImage, 9);
-        defMethod(iso, c, xp, "save", v8_ctx_save, 0);
-        defMethod(iso, c, xp, "restore", v8_ctx_restore, 0);
+        defFastMethod(iso, c, xp, "save", v8_ctx_save, 0, &cf_save);
+        defFastMethod(iso, c, xp, "restore", v8_ctx_restore, 0, &cf_restore);
         defMethod(iso, c, xp, "__hrpgDrawBatch", v8_ctx_drawBatch, 3);
+        defMethod(iso, c, xp, "__hrpgDrawTileQuads", v8_ctx_drawTileQuads, 13);
         defMethod(iso, c, xp, "__hrpgClearAndDrawBatch", v8_ctx_clearAndDrawBatch, 5);
         defMethod(iso, c, xp, "__hrpgDrawRadialLights", v8_ctx_drawRadialLights, 5);
         defMethod(iso, c, xp, "__hrpgTintBlit", v8_ctx_tintBlit, 13);
-        defMethod(iso, c, xp, "__hrpgPixel", v8_ctx_hrpgPixel, 2);
+        defMethod(iso, c, xp, "__hrpgBitmapText", v8_ctx_hrpgBitmapText, 9);
+        defMethod(iso, c, xp, "fillText", v8_ctx_fillText, 3);
+        defMethod(iso, c, xp, "strokeText", v8_ctx_strokeText, 3);
+        defMethod(iso, c, xp, "measureText", v8_ctx_measureText, 1);
+        defMethod(iso, c, xp, "__hrpgMeasureWidth", v8_ctx_hrpgMeasureWidth, 2);
+        defFastMethod(iso, c, xp, "__hrpgPixel", v8_ctx_hrpgPixel, 2, &cf_pixel);
         defAccessor(iso, c, xp, "globalAlpha", v8_ctx_get_globalAlpha, v8_ctx_set_globalAlpha);
         defAccessor(iso, c, xp, "globalCompositeOperation", v8_ctx_get_gco, v8_ctx_set_gco);
         defAccessor(iso, c, xp, "fillStyle", v8_ctx_get_fillStyle, v8_ctx_set_fillStyle);
+        defAccessor(iso, c, xp, "strokeStyle", v8_ctx_get_strokeStyle, v8_ctx_set_strokeStyle);
+        defAccessor(iso, c, xp, "font", v8_ctx_get_font, v8_ctx_set_font);
+        defAccessor(iso, c, xp, "textAlign", v8_ctx_get_textAlign, v8_ctx_set_textAlign);
+        defAccessor(iso, c, xp, "textBaseline", v8_ctx_get_textBaseline, v8_ctx_set_textBaseline);
+        defAccessor(iso, c, xp, "lineWidth", v8_ctx_get_lineWidth, v8_ctx_set_lineWidth);
+        defAccessor(iso, c, xp, "lineJoin", v8_ctx_get_lineJoin, v8_ctx_set_lineJoin);
+        defAccessor(iso, c, xp, "lineCap", v8_ctx_get_lineCap, v8_ctx_set_lineCap);
+        defAccessor(iso, c, xp, "miterLimit", v8_ctx_get_miterLimit, v8_ctx_set_miterLimit);
+        defAccessor(iso, c, xp, "shadowColor", v8_ctx_get_shadowColor, v8_ctx_set_shadowColor);
+        defAccessor(iso, c, xp, "shadowBlur", v8_ctx_get_shadowBlur, v8_ctx_set_shadowBlur);
+        defAccessor(iso, c, xp, "shadowOffsetX", v8_ctx_get_shadowOffsetX, v8_ctx_set_shadowOffsetX);
+        defAccessor(iso, c, xp, "shadowOffsetY", v8_ctx_get_shadowOffsetY, v8_ctx_set_shadowOffsetY);
+        defAccessor(iso, c, xp, "imageSmoothingEnabled", v8_ctx_get_imageSmoothingEnabled, v8_ctx_set_imageSmoothingEnabled);
     }
 
     Local<Value> perfVal = v8bridge::toLocal(performanceObjVal);
     if (perfVal->IsObject()) {
-        defMethod(iso, c, perfVal.As<Object>(), "now", v8_perf_now, 0);
+        static const v8::CFunction cf_perfNow = v8::CFunction::Make(fast_perf_now);
+        defFastMethod(iso, c, perfVal.As<Object>(), "now", v8_perf_now, 0, &cf_perfNow);
     }
 
     Local<Object> global = c->Global();
-    defMethod(iso, c, global, "__hrpgLastFrameUs", v8_hrpg_lastFrameUs, 0);
+    static const v8::CFunction cf_lastFrameUs = v8::CFunction::Make(fast_hrpg_lastFrameUs);
+    defFastMethod(iso, c, global, "__hrpgLastFrameUs", v8_hrpg_lastFrameUs, 0, &cf_lastFrameUs);
     defMethod(iso, c, global, "__hrpgNewSpaceUsed", v8_hrpg_newSpaceUsed, 0);
     defMethod(iso, c, global, "__hrpgPixiRender", v8_pixi_render, 9);
     defMethod(iso, c, global, "__hrpgPixiFlush", v8_pixi_flush, 1);

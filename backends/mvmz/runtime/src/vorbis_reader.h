@@ -4,19 +4,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include "wake_file.h"
 
 // File-backed Vorbis source. The decoder frequently probes single bytes and
 // seeks backwards within the last Ogg page during sample-count detection.
 // Keep those operations local, with one contiguous read per window.
 class VorbisReader {
 public:
-    VorbisReader(FILE *file, uint32_t bytes, const uint8_t *key)
-        : file_(file), length_(bytes), start_(key ? 16 : 0) {
+    VorbisReader(std::unique_ptr<WakeFile> file, uint32_t bytes, const uint8_t *key)
+        : file_(std::move(file)), length_(bytes), start_(key ? 16 : 0) {
         if (key) std::memcpy(key_, key, sizeof(key_));
     }
     VorbisReader(const VorbisReader &) = delete;
     VorbisReader &operator=(const VorbisReader &) = delete;
-    ~VorbisReader() { std::fclose(file_); }
 
     int byte() {
         if (cursor_ - offset_ >= count_ && !refill()) return EOF;
@@ -50,9 +51,8 @@ private:
         const uint32_t capacity = sizeof(buffer_);
         const uint32_t base = std::min(cursor_, length_ > capacity ? length_ - capacity : 0u);
         const uint32_t want = std::min(capacity, length_ - base);
-        if (std::fseek(file_, long(base + start_), SEEK_SET)) return false;
         offset_ = base;
-        count_ = std::fread(buffer_, 1, want, file_);
+        count_ = (uint32_t)file_->readAt(buffer_, want, (uint64_t)base + start_);
         // MV/MZ encryption only modifies payload bytes 0..15. Each refill
         // starts from file data, including after seeking back to the start.
         if (start_ && base < 16) {
@@ -62,7 +62,7 @@ private:
         return cursor_ - offset_ < count_;
     }
 
-    FILE *file_;
+    std::unique_ptr<WakeFile> file_;
     const uint32_t length_, start_;
     uint32_t cursor_ = 0, offset_ = 0, count_ = 0;
     uint8_t key_[16]{};

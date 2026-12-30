@@ -33,14 +33,30 @@ int main(int argc, char **argv) {
         JSValue g = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, g, "__t", JS_NewStringLen(ctx, big.data(), big.size()));
         const char *src =
-            "var o=JSON.parse(__t), p=o.pages[0];"
+            "var plain=eval('('+__t+')'), o=JSON.parse(__t), p=o.pages[0], pp=plain.pages[0];"
             "var r=[];"
             "r.push(JSON.stringify(Object.keys(p))==='[\"a\",\"list\",\"z\"]');"
+            "var fkL=[], fkP=[]; for (var k in p) fkL.push(k); for (var k in pp) fkP.push(k);"
+            "r.push(JSON.stringify(fkL)===JSON.stringify(fkP));"
             "r.push(typeof Object.getOwnPropertyDescriptor(p,'list').get==='function');"
-            "var l=p.list; r.push(Array.isArray(l)&&l.length===101&&l[0].parameters[0]==='h\\u00e9llo \"q\" ]');"
-            "r.push(p.list===l && 'value' in Object.getOwnPropertyDescriptor(p,'list'));"
-            "var o2=JSON.parse(__t); o2.pages[0].list=[1]; r.push(o2.pages[0].list.length===1);"
-            "r.push(JSON.stringify(JSON.parse(__t))===JSON.stringify(eval('('+__t+')')));"
+            "var c1=Object.assign({}, p), c2={...p};"
+            "r.push(JSON.stringify(c1)===JSON.stringify(pp) && JSON.stringify(c2)===JSON.stringify(pp));"
+            "var o3=JSON.parse(__t); var p3=o3.pages[0];"
+            "var l=p3.list; r.push(Array.isArray(l)&&l.length===101&&l[0].parameters[0]==='h\\u00e9llo \"q\" ]');"
+            "r.push(p3.list===l && 'value' in Object.getOwnPropertyDescriptor(p3,'list'));"
+            // Mutate unmaterialized, mutate materialized, delete unmaterialized, delete materialized
+            "var o2=JSON.parse(__t), pl2=eval('('+__t+')');"
+            "o2.pages[0].list=[1]; pl2.pages[0].list=[1];"
+            "r.push(JSON.stringify(o2)===JSON.stringify(pl2));"
+            "var o4=JSON.parse(__t), pl4=eval('('+__t+')');"
+            "delete o4.pages[0].list; delete pl4.pages[0].list;"
+            "r.push(!('list' in o4.pages[0]) && JSON.stringify(o4)===JSON.stringify(pl4));"
+            "var o5=JSON.parse(__t), pl5=eval('('+__t+')');"
+            "o5.pages[0].list[0].code=999; pl5.pages[0].list[0].code=999;"
+            "o5.pages[0].extra=7; pl5.pages[0].extra=7;"
+            "var saveL=JSON.stringify({ver:1,data:o5}), saveP=JSON.stringify({ver:1,data:pl5});"
+            "r.push(saveL===saveP && JSON.stringify(JSON.parse(saveL))===JSON.stringify(JSON.parse(saveP)));"
+            "r.push(JSON.stringify(JSON.parse(__t))===JSON.stringify(plain));"
             "r.push((function(){try{JSON.parse(__t+'x');return false}catch(e){return e instanceof SyntaxError}})());"
             "r.join(',')";
         JSValue v = JS_Eval(ctx, src, std::strlen(src), "<t>", 0);
