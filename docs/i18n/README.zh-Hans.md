@@ -118,9 +118,11 @@ HardRPG 会列出 ZIP 游戏，但不会解压：在 Vita 上即使是小游戏�
 更多细节：[游戏库与设置](../../launcher/README.md)（英文）。
 
 <a id="rtp-only-if-a-game-needs-it"></a>
-### 缩小游戏（可选）
+### 打包游戏：更省内存、加载更快、体积更小
 
-[Game Packer](https://asukate.github.io/HardRPG/packer/) 在浏览器中缩小你自己的游戏。**网页打不开？** 可以在电脑上运行同一个工具：在[项目页面](https://github.com/Asukate/HardRPG)点击 **Code** → **Download ZIP**，解压后打开 `tools/packer` 文件夹。Windows 双击 `start-windows.bat`；Linux 或 Mac 运行 `./start-linux.sh`（需要 Python 3）。
+[Game Packer](https://asukate.github.io/HardRPG/packer/) 在浏览器中为 Vita 处理你自己的游戏。**即使存储空间充足也值得使用：** MV 和 MZ 游戏中的大图片只占一半或四分之一的显存，加载也更快，因此更少因内存不足而崩溃。如果大型游戏因内存不足而停止，请先打包。XP、VX 和 VX Ace 游戏主要是体积变小。
+
+**网页打不开？** 可以在电脑上运行同一个工具：在[项目页面](https://github.com/Asukate/HardRPG)点击 **Code** → **Download ZIP**，解压后打开 `tools/packer` 文件夹。Windows 双击 `start-windows.bat`；Linux 或 Mac 运行 `./start-linux.sh`（需要 Python 3）。
 
 ### RTP（仅当游戏需要时）
 

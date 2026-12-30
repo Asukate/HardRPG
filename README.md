@@ -119,11 +119,24 @@ game already unpacked by an earlier HardRPG still plays.
 
 More detail: [library and settings](launcher/README.md).
 
-### Make games smaller (optional)
+### Pack your games: less memory, faster loading, smaller
 
-The [Game Packer](https://asukate.github.io/HardRPG/packer/) makes your own
-RPG Maker games smaller for the Vita, in your browser. **Page not opening?**
-Run the same packer on your computer, no internet needed:
+The [Game Packer](https://asukate.github.io/HardRPG/packer/) prepares your own
+RPG Maker games for the Vita, in your browser. **It is worth it even with
+plenty of free space:**
+
+- **Fewer out-of-memory crashes in MV and MZ games:** many big pictures take a
+  half or a quarter of the graphics memory. If a big game stops with an
+  out-of-memory error, pack it first.
+- **Faster loading:** those pictures go almost straight to the Vita's graphics
+  chip, with far less work to open them.
+- **Smaller, and quicker to copy:** Look Outside went from 1.28 GB to 584 MB,
+  and from 4,286 files to 48.
+
+Keep the default setting, **Balanced**, or choose **Smallest**: **No loss** saves
+space but no memory. XP, VX and VX Ace games mainly get smaller.
+
+**Page not opening?** Run the same packer on your computer, no internet needed:
 
 1. At the top of the [project page](https://github.com/Asukate/HardRPG), press
    **Code**, then **Download ZIP**, and unzip it.
@@ -248,7 +261,7 @@ A font included in the game's own `Fonts` folder always comes first.
 **0.8.0 Beta** is the current release. New in 0.8.0:
 
 - **Pokémon Essentials games:** Uranium, Infinite Fusion, Insurgence, Reborn, Rejuvenation, Desolation, Xenoverse, Iberia and Nova run ([#43](https://github.com/Asukate/HardRPG/issues/43)).
-- **[Game Packer](https://asukate.github.io/HardRPG/packer/):** a web page that makes your own games smaller, faster to copy and lighter on memory.
+- **[Game Packer](https://asukate.github.io/HardRPG/packer/):** a web page that makes big MV and MZ games use less memory, and every RPG Maker game smaller and faster to copy.
 - **MV and MZ games:** far fewer memory crashes, and faster scripts, maps, menus and battles.
 - **Dozens of reported games fixed**, and Monster Girl Quest! Paradox 3.06 runs.
 - **Launcher:** a Storage page, a Files tab for each game, 3D tilt and DLsite artwork.

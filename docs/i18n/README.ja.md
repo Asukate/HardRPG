@@ -126,9 +126,11 @@ ZIP ゲームは、そのまま遊べます。
 詳しくは [ライブラリと設定](../../launcher/README.md)（英語）をご覧ください。
 
 <a id="rtp-only-if-a-game-needs-it"></a>
-### ゲームを小さくする（任意）
+### ゲームをパックする：メモリ節約、読み込み短縮、サイズ縮小
 
-[Game Packer](https://asukate.github.io/HardRPG/packer/) は、手持ちのゲームをブラウザで小さくします。**ページが開かないときは**、同じものをパソコンで動かせます。[プロジェクトのページ](https://github.com/Asukate/HardRPG)で **Code** → **Download ZIP** を選んで展開し、`tools/packer` フォルダーを開きます。Windows は `start-windows.bat` をダブルクリック、Linux と Mac は `./start-linux.sh` を実行します（Python 3 が必要）。
+[Game Packer](https://asukate.github.io/HardRPG/packer/) は、手持ちのゲームをブラウザで Vita 向けに変換します。**空き容量が十分あっても効果があります。** MV / MZ のゲームでは大きな画像のグラフィックメモリが半分から 4 分の 1 になり、読み込みも速くなるため、メモリ不足で止まりにくくなります。大きなゲームがメモリ不足で止まるときは、まずパックしてください。XP / VX / VX Ace のゲームは主にサイズが小さくなります。
+
+**ページが開かないときは**、同じものをパソコンで動かせます。[プロジェクトのページ](https://github.com/Asukate/HardRPG)で **Code** → **Download ZIP** を選んで展開し、`tools/packer` フォルダーを開きます。Windows は `start-windows.bat` をダブルクリック、Linux と Mac は `./start-linux.sh` を実行します（Python 3 が必要）。
 
 ### RTP（必要なゲームのみ）
 

@@ -124,10 +124,16 @@ funcionando.
 Mais detalhes: [biblioteca e ajustes](../../launcher/README.md) (em inglês).
 
 <a id="rtp-only-if-a-game-needs-it"></a>
-### Deixe os jogos menores (opcional)
+### Empacote os seus jogos: menos memória, carregamento mais rápido, menos espaço
 
-O [Game Packer](https://asukate.github.io/HardRPG/packer/) reduz os seus
-próprios jogos no navegador. **A página não abre?** Use o mesmo programa no
+O [Game Packer](https://asukate.github.io/HardRPG/packer/) prepara os seus
+próprios jogos para o Vita no navegador. **Vale a pena mesmo com espaço de
+sobra:** nos jogos MV e MZ, as imagens grandes usam metade ou um quarto da
+memória gráfica e carregam mais rápido, então há menos travamentos por falta de
+memória. Se um jogo grande fechar por isso, empacote-o primeiro. Jogos XP, VX e
+VX Ace principalmente ficam menores.
+
+**A página não abre?** Use o mesmo programa no
 seu computador: na [página do projeto](https://github.com/Asukate/HardRPG),
 clique em **Code** e **Download ZIP**, descompacte e abra a pasta
 `tools/packer`. No Windows, clique duas vezes em `start-windows.bat`; no Linux
