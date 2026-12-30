@@ -89,7 +89,7 @@ int main(int argc,char **argv) {
  puts("PASS: SDL image decoder loads PNG and BMP, closes streams once and probes GIF without consuming data");
 }
 ''')
-flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng'], text=True).split()
+flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng', 'libwebp', 'libzstd'], text=True).split()
 shim = source/'deps/vendor/vita-sdl2-shim'
 subprocess.run(['cc','-std=c99','-g','-O1','-ffunction-sections','-fdata-sections','-fsanitize=address,undefined','-I'+str(shim/'include/SDL2'),'-I'+str(shim/'include'),str(root/'decoder-check.c'),str(shim/'src/SDL_vita_stubs.c'),'-Wl,--gc-sections','-Wl,--wrap=malloc','-Wl,--wrap=calloc','-lm',*flags,'-o',str(root/'decoder-check')],check=True)
 subprocess.run([str(root/'decoder-check'), str(root/'valid.png'), str(root/'bmp-named-png.png')],check=True)

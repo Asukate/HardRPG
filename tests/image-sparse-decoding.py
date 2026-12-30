@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix='hardrpg-sparse-png-') as name:
  modest_row=b'\xff\xff\xff\0'*50+bytes((11,23,33,255))*1900+b'\xff\xff\xff\0'*50
  (p/'modest.png').write_bytes(png(modest_row*2000))
  (p/'check.cpp').write_text(code)
- flags=subprocess.check_output(['pkg-config','--cflags','--libs','freetype2','libpng'],text=True).split()
+ flags=subprocess.check_output(['pkg-config','--cflags','--libs','freetype2', 'libpng', 'libwebp', 'libzstd'],text=True).split()
  common=['-g','-O1','-ffunction-sections','-fdata-sections','-fsanitize=address,undefined','-I'+str(shim/'include/SDL2'),'-I'+str(shim/'include'),'-I'+str(shim/'src'),'-I'+str(root/'src')]
  subprocess.run(['cc','-std=c99',*common,'-c',str(decoder),*flags,'-o',str(p/'shim.o')],check=True)
  subprocess.run(['c++','-std=c++17',*common,str(p/'check.cpp'),str(p/'shim.o'),'-Wl,--gc-sections','-Wl,--wrap=malloc','-Wl,--wrap=calloc','-lm',*flags,'-o',str(p/'check')],check=True)

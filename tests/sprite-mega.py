@@ -75,6 +75,7 @@ struct Bitmap {
  int width()const{return w;} int height()const{return h;}
  bool isDisposed()const{return disposed;}bool isMega()const{return mega;}
  bool hasHires()const{return false;}Bitmap *getHires()const{return nullptr;}
+ Bitmap *getMegaPage(const IntRect &,IntRect &){return nullptr;}uint32_t megaPageEpoch()const{return 0;}
  int imageBandCount()const{return 0;}void imageBandRows(int,int &t,int &b)const{t=b=0;}void bindImageBand(ShaderBase &,int){}
  IntRect rect()const{return IntRect(0,0,w,h);} static int maxSize(){return limit;}
  void ensureNonMega(){if(mega)throw Exception(Exception::MKXPError,"Operation not supported for mega surfaces");}

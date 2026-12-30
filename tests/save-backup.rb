@@ -136,3 +136,37 @@ Dir.mktmpdir do |root|
   end
 end
 puts 'save-backup: ok'
+
+# System.data_directory: each game's own folder; old shared saves are copied to the game that wrote them.
+Dir.mktmpdir do |shared|
+  root = File.join(shared, 'hardrpg')
+  games = %w[a b].map { |g| File.join(root, 'games', g) + '/' }
+  games.each { |g| FileUtils.mkdir_p(g) }
+  save = File.join(shared, 'Game.rxdata')
+  File.binwrite(save, 'written by b')
+  slot = lambda do |key, size|
+    dir = File.join(root, 'save-backups', key, 'Game.rxdata')
+    FileUtils.mkdir_p(dir)
+    File.binwrite(File.join(dir, 'path.txt'), save)
+    File.binwrite(File.join(dir, 'current.json'), %({"size":#{size},"saved":#{File.mtime(save).to_i}}))
+  end
+  slot['a', 5]
+  slot['b', 12]
+  File.binwrite(File.join(shared, 'File A.rxdata'), 'no record')
+  File.binwrite(File.join(shared, 'other.dat'), 'not a save')
+  ask = lambda do |game, key|
+    HardRPGSaveFolder.instance_variable_set(:@brought, nil)
+    HardRPGSaveFolder.directory(game, shared + '/', root, File.join(root, 'save-backups', key))
+  end
+  check(ask[games[0].chomp('/'), 'a'] == games[0], 'save folder without a slash at its end')
+  check(Dir.children(games[0]) == ['File A.rxdata'], "another game's save was taken, or the free one was not")
+  ask[games[1], 'b']
+  check(Dir.children(games[1]) == ['Game.rxdata'], 'own save missing, or a claimed one taken twice')
+  check(File.binread(games[1] + 'Game.rxdata') == 'written by b', 'old save contents')
+  check(File.mtime(games[1] + 'Game.rxdata').to_i == File.mtime(save).to_i, 'old save time')
+  check(File.exist?(save), 'the shared save must stay')
+  File.binwrite(games[1] + 'Game.rxdata', 'newer')
+  ask[games[1], 'b']
+  check(File.binread(games[1] + 'Game.rxdata') == 'newer', 'a newer save was overwritten')
+end
+puts 'save folder: ok'

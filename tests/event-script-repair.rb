@@ -103,7 +103,7 @@ end
 
 HardRPGCompat.run
 HardRPGCompat.run # a second pass changes nothing
-check('interpreter hooked once', 1, Game_Interpreter.ancestors.count(HardRPGEventScriptRepair::Interpreter))
+check('interpreter hooked once', false, HardRPGCompat.wrap(Game_Interpreter, :command_355) { raise 'rewrapped' })
 
 # 1. Closing quote lost at the end (CE256, the NPC of save 2).
 interp = run(broken)
@@ -145,5 +145,47 @@ end
 # The unreadable escape is dropped; the rest draws as text and real codes still work.
 check('escape fallback', " But\n >Having", Window_Message.new.draw("\\> But\n\\ >Having"))
 check('known code untouched', :fast, Window_Message.new.process_escape_character(Window_Base.new.obtain_escape_code('>'), '', nil))
+
+# A later script section aliases obtain_escape_code and wraps it again (ATS and
+# Yea Message System in Weird and Unfortunate Things, issue 66). The wrapper
+# must be an alias on the class, not a prepend: an alias captured from a
+# prepended module re-enters through super until SystemStackError.
+class Window_Base
+  alias maatspf_obtainesccode_2jk3 obtain_escape_code
+  def obtain_escape_code(*args, &block)
+    code = maatspf_obtainesccode_2jk3(*args, &block)
+    code.nil? ? '' : code
+  end
+end
+HardRPGCompat.run
+check('aliased escape override', " But\n >Having", Window_Message.new.draw("\\> But\n\\ >Having"))
+check('known code after alias', :fast,
+      Window_Message.new.process_escape_character(Window_Base.new.obtain_escape_code('>'), '', nil))
+
+# The same for command_355: a later section aliases it and calls the alias
+# from its replacement. The repair still runs inside the game's chain.
+class Game_Interpreter
+  alias game_command_355 command_355
+  def command_355
+    @game_hook = true
+    game_command_355
+  end
+end
+HardRPGCompat.run
+interp = run(script_list('$wrkword = ', '"\e> Alias', '\e> chain'))
+check('aliased command_355', ["\e> Alias\n\e> chain", true], [$wrkword, interp.instance_variable_get(:@game_hook)])
+
+# A later section replaces the method with a plain def (N.P.C. Dreams'
+# preset bug fixes redefine obtain_escape_code): the fallback is wrapped
+# around the new method on the next run, once.
+class Window_Base
+  def obtain_escape_code(text)
+    text.slice!(/^[\$\.\|\^!><\{\}\\]|^[A-Z]+/i)
+  end
+end
+HardRPGCompat.run
+HardRPGCompat.run
+check('redefined escape wrapped again', " But\n >Having", Window_Message.new.draw("\\> But\n\\ >Having"))
+check('wrapped once after redefinition', false, HardRPGCompat.wrap(Window_Base, :obtain_escape_code) { raise 'rewrapped' })
 
 puts 'event-script-repair: ok'

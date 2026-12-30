@@ -42,6 +42,16 @@ for y in range(H):
     opaque[y * W * 4:(y + 1) * W * 4] = row
 write_png(root / 'opaque.png', W, H, bytes(opaque))
 
+# Wider than a texture (issue 87): the content fits one, or a row of it does not.
+WW, WH = 6000, 1200
+for name, spans in (('wide', ((4, 900), (2900, 3000))), ('toowide', ((4, 900), (5900, 5990)))):
+    wide = bytearray(WW * WH * 4)
+    for x0, x1 in spans:
+        for y in range(6, WH - 6):
+            o = (y * WW + x0) * 4
+            wide[o:o + (x1 - x0) * 4] = bytes((x0 & 255, y & 255, 77, 255)) * (x1 - x0)
+    write_png(root / (name + '.png'), WW, WH, bytes(wide))
+
 (root / 'bands-check.c').write_text(r'''
 #include <assert.h>
 #include <stdarg.h>
@@ -110,8 +120,26 @@ static void check(const char *png, const char *rgba, int opaque) {
  printf("%s: %d bands, %d trimmed\n", opaque?"opaque":"sparse", b->count, trimmed);
  SDL_FreeSurface(s); free(ref); free(bytes);
 }
+static void check_wide(const char *png, const char *rgba) {
+ size_t rn; bytes=load(png,&length); unsigned char *ref=load(rgba,&rn); const int W=6000, H=1200; assert(rn==(size_t)W*H*4);
+ fail_min=20u*1024*1024; /* the full image (27 MB) fails, its crop (14 MB) fits */
+ SDL_Surface *s=decode(); SDL_VitaImageCrop c; assert(s && SDL_VitaGetImageCrop(s,&c));
+ assert(c.logicalWidth==W && c.logicalHeight==H && c.x==0 && c.y==2 && c.width==3004 && c.height==H-4);
+ for(int y=0;y<c.height;++y) assert(!memcmp((unsigned char*)s->pixels+(size_t)y*s->pitch, ref+((size_t)(y+c.y)*W+c.x)*4, (size_t)c.width*4));
+ SDL_FreeSurface(s);
+ fail_min=4u*1024*1024; /* nor does the crop: bands */
+ s=decode(); const SDL_VitaImageBands *b=s?SDL_VitaGetImageBands(s):NULL; assert(b && b->logicalWidth==W);
+ for(int i=0;i<b->count;++i) assert(b->band[i].width==3004);
+ SDL_FreeSurface(s); fail_min=(size_t)-1; free(ref); free(bytes);
+}
+static void check_too_wide(const char *png) {
+ bytes=load(png,&length); fail_min=20u*1024*1024;
+ assert(!decode()); /* no piece may be wider than a texture; nothing leaks */
+ fail_min=(size_t)-1; free(bytes);
+}
 int main(int argc,char **argv) {
- assert(argc==5);
+ assert(argc==8);
+ check_wide(argv[5],argv[6]); check_too_wide(argv[7]);
  check(argv[1],argv[2],0);
  check(argv[3],argv[4],1);
  /* Plenty of memory: an ordinary full surface, no bands. */
@@ -119,7 +147,7 @@ int main(int argc,char **argv) {
  puts("PASS: banded decode keeps every pixel, trims sparse bands, frees cleanly");
 }
 ''')
-flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng'], text=True).split()
+flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng', 'libwebp', 'libzstd'], text=True).split()
 shim = source/'deps/vendor/vita-sdl2-shim'
 subprocess.run(['cc','-std=c99','-g','-O1','-ffunction-sections','-fdata-sections','-fsanitize=address,undefined','-I'+str(shim/'include/SDL2'),'-I'+str(shim/'include'),str(root/'bands-check.c'),str(shim/'src/SDL_vita_stubs.c'),'-Wl,--gc-sections','-Wl,--wrap=malloc','-Wl,--wrap=calloc','-lm',*flags,'-o',str(root/'bands-check')],check=True)
-subprocess.run([str(root/'bands-check'), str(root/'sparse.png'), str(root/'sparse.rgba'), str(root/'opaque.png'), str(root/'opaque.rgba')],check=True)
+subprocess.run([str(root/'bands-check'), str(root/'sparse.png'), str(root/'sparse.rgba'), str(root/'opaque.png'), str(root/'opaque.rgba'), str(root/'wide.png'), str(root/'wide.rgba'), str(root/'toowide.png')],check=True)

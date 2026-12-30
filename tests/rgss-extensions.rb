@@ -2,6 +2,7 @@
 # MiniFFI (Win32API) and Audio. Usage: ruby tests/rgss-extensions.rb [scripts-dir]
 # With a directory of extracted Uranium sections, it also runs the game's own
 # RGSS Linker and FmodEx sections the way the game does at startup.
+require 'fileutils'
 require 'tmpdir'
 
 PLAYED = []
@@ -256,5 +257,58 @@ if scripts
       check('fade forwarded', [:bgm_fade, 500], PLAYED.last)
     end
   end
+end
+# Libraries the Vita does not have: a socket script loads and is offline, and
+# only the version part of the game's own RubyGems is loaded.
+Dir.mktmpdir do |dir|
+  FileUtils.mkdir_p("#{dir}/stdlib/rubygems")
+  File.write("#{dir}/stdlib/rubygems/version.rb", 'class Gem::Version; def self.probe = :bundled; end')
+  code = <<~RUBY
+    module System; def self.vita_pad_script = nil; end
+    class MiniFFI; end
+    module Graphics; def self.snap_to_bitmap = nil; end
+    module Audio; end
+    Win32API = MiniFFI
+    require #{File.expand_path('../launcher/rgss_extensions', __dir__).inspect}
+    Dir.chdir(#{dir.inspect})
+    $:.replace(['stdlib']) # the PC's own Ruby has a rubygems too
+    out = []
+    out << require('rubygems') << require('rubygems') << Gem::Version.probe << Kernel.require('rubygems')
+    out << defined?(Gem::Specification)
+    out << require('socket') << require('socket')
+    out << (TCPSocket.open('example.invalid', 80) { } rescue $!.class)
+    out << (TCPSocket.new('example.invalid', 80) rescue $!.class)
+    out << (begin; require 'net/http'; rescue LoadError; :no_net; end)
+    out << (begin; require 'no_such_library'; rescue LoadError; :missing; end)
+    out << require('discord') << Discord.connected? << Discord.update << Discord.connect(1)
+    load #{Gem.find_files('pathname.rb').first.inspect} # the half the game brings, which asks for the other
+    base = Pathname.new('ux0:/data/games/Pokemon Rejuvenation/')
+    out << base.parent.to_s << (base + 'Game.rxdata').to_s << Pathname('a/b').join('../c').to_s << Pathname('a.rb').sub_ext('.x').to_s
+    out << (Pathname.new(#{dir.inspect}) + 'stdlib').directory? << Pathname.new('a/../b').cleanpath.to_s
+    p out
+  RUBY
+  got = IO.popen([RbConfig.ruby, '--disable-gems', '-e', code], &:read)
+  check('missing libraries', "[true, false, :bundled, false, nil, true, false, SocketError, SocketError, :no_net, :missing, true, false, nil, nil, \"ux0:/data/games\", \"ux0:/data/games/Pokemon Rejuvenation/Game.rxdata\", \"a/c\", \"a.x\", true, \"b\"]\n", got)
+end
+
+# The shared Pokemon script loader: no Discord and no update check, whichever game it is.
+{
+  'ScriptLoader.rb' => ["load(x) if !mobile? && File.exist?(\"gems/discord.so\")\n", "load(x) if !mobile? && false\n"],
+  'Updater.rb' => ["return GAME_VERSION != 'dev' && @@server\n", "return false && @@server\n"],
+  'Reborn/Bootstrap.rb' => ["  a ? 'Online/DiscordRichPresence' : nil,\n", "  nil,\n"],
+  'Bag.rb' => ["x = 1\n", "x = 1\n"]
+}.each do |name, (before, after)|
+  HardRPGReborn.instance_variable_set(:@script_root, '/game/Scripts/')
+  check("script loader #{name}", after, HardRPGReborn.rewrite("/game/Scripts/#{name}", before))
+end
+# Both ways the games read a script: returned from the block (Reborn) and evaluated in it (Rejuvenation).
+Dir.mktmpdir do |dir|
+  HardRPGReborn.instance_variable_set(:@script_root, "#{dir}/")
+  File.write("#{dir}/Updater.rb", "return GAME_VERSION != 'dev'\n")
+  reader = Class.new(File) { singleton_class.prepend(HardRPGReborn::ScriptReads) }
+  inside = nil
+  back = reader.open("#{dir}/Updater.rb") { |f| inside = f.read }
+  check('script read in the block', ["return false\n"] * 2, [inside, back])
+  check('part of a script', 'return GAME', reader.open("#{dir}/Updater.rb", 'r') { |f| f.read(11) })
 end
 puts 'rgss-extensions: ok'

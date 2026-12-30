@@ -129,7 +129,7 @@ int main(int argc,char **argv) {
 '''
     (root / 'check.cpp').write_text(code)
     flags = subprocess.check_output(
-        ['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng'], text=True).split()
+        ['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng', 'libwebp', 'libzstd'], text=True).split()
     common = ['-g', '-O1', '-ffunction-sections', '-fdata-sections',
               '-fsanitize=address,undefined', '-I'+str(shim/'include/SDL2'),
               '-I'+str(shim/'include')]

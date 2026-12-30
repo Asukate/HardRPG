@@ -528,6 +528,36 @@ int main() {
     fr = fs.update(fp, f);
     assert(!fr.actions[12]);
   }
+  {
+    // Holding Run + direction across a >600 ms frame stall keeps both held,
+    // and toggleRun survives a slow-frame gap without resetting.
+    ControlProfile hold;
+    hold.enabled = true;
+    ControlState hs;
+    ControlSample q;
+    q.milliseconds = 100;
+    hs.update(hold, q); // arms on neutral
+    q.milliseconds = 116;
+    q.buttons = 4 | 256; // Square (Run) + Left
+    auto r1 = hs.update(hold, q);
+    assert(r1.actions[11] && r1.actions[4]);
+    q.milliseconds += 1200; // 1.2 s stall while still holding the same buttons
+    auto r2 = hs.update(hold, q);
+    assert(r2.actions[11] && r2.actions[4]);
+    // toggleRun also survives a >600 ms stall.
+    hold.toggleRun = true;
+    q.buttons = 0;
+    q.milliseconds += 16;
+    hs.update(hold, q);
+    q.buttons = 4;
+    q.milliseconds += 16;
+    assert(hs.update(hold, q).actions[11]);
+    q.buttons = 0;
+    q.milliseconds += 16;
+    assert(hs.update(hold, q).actions[11]);
+    q.milliseconds += 1200;
+    assert(hs.update(hold, q).actions[11]);
+  }
   std::cout << "Control transitions, touch filtering, key mappings, right stick, turbo, profile "
                "validation, MV/MZ defaults, pointer, two-finger cancel and release ordering passed\n";
 }

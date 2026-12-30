@@ -148,6 +148,28 @@ int main(int argc, char **argv) {
     }
   assert(ended);
   once.reset();
+  // A music box note held by the pedal fades out (Re:Kinder's garden.mid never
+  // releases it, issue 109), also after a controller reset; an organ holds.
+  auto pedal = [&](uint8_t program, bool reset) {
+    std::vector<uint8_t> track = {0, 0xc0, program};
+    if (reset)
+      track.insert(track.end(), {0, 0xb0, 121, 0});
+    track.insert(track.end(), {0, 0xb0, 64, 127, 0, 0x90, 90, 100, 0x60, 0x80, 90, 0,
+                               0xc0, 0x00, 0xb0, 1, 0, 0, 0xff, 0x2f, 0});
+    std::vector<uint8_t> file = {'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, 1, 0xe0, 'M', 'T', 'r', 'k'};
+    be(file, track.size(), 4);
+    file.insert(file.end(), track.begin(), track.end());
+    auto held = source(file, false);
+    long level = 0;
+    for (int i = 0; i < 9; ++i) // 6.7 s
+      held->fillBuffer({});
+    for (auto v : pcm)
+      level = std::max(level, std::abs(long(v)));
+    return level;
+  };
+  assert(pedal(10, false) < 20);
+  assert(pedal(10, true) < 20);
+  assert(pedal(16, false) > 200);
   for (auto invalid :
        {song(false, true), song(false, false, 0), song(false, false, 0x8000),
         std::vector<uint8_t>{'M', 'T'}}) {

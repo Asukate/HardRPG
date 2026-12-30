@@ -2,6 +2,15 @@
 # Each case is shipped-game syntax that Ruby 1.8/1.9 accepted; the test
 # raises the real SyntaxError, repairs with the real message, the way the
 # engine does, and checks what the repaired section computes.
+
+# A `return` that reaches the top level ends this file quietly with status 0
+# and the checks after it never run. Only the last line may end the test.
+$checks_done = false
+at_exit do
+  next if $checks_done || $!
+  warn 'legacy Ruby compatibility checks stopped before the end'
+  exit!(1)
+end
 require_relative '../launcher/legacy_ruby_compat'
 
 # WF-RGSS version probes (Shin Megami Tensei VX). This host has no rgss_main
@@ -339,6 +348,7 @@ end
 
 if RUBY_VERSION >= '3.4'
   puts "skipped: Ruby #{RUBY_VERSION} parses with Prism; run under Ruby 3.1 (the engine's) to 3.3"
+  $checks_done = true
   exit
 end
 
@@ -377,9 +387,72 @@ retry_each = "loop do\n  [1, 2].each do |i|\n    retry if i == 2\n  end\nend\n"
 check('retry in a nested iterator keeps its diagnostic', nil,
       HardRPGLegacySyntax.repair(retry_each, 'retry-menu:3: Invalid retry'))
 
+# Ruby 1.8 `a = *b` gave b itself when there was one element (Bevel's Painting's
+# picture font, issue 107): its draw_text got ["text"] and drew nothing.
+splat = <<~'RUBY'
+  def lone_splat(*args)
+    if args[0].is_a?(Array)
+      str = *args[1] # one value
+    else
+      str = *args[4]
+    end
+    x = *args[0] + 3 if args[0].is_a?(Integer)
+    @none = *nil; $pair = *[1, 2]
+    list = [*args[4]]; first, rest = *args; both = *args[4], 1
+    [str, x, @none, $pair, list, first, both]
+  end
+  lone_splat(1, 2, 3, 4, "text")
+RUBY
+fixed_splat = HardRPGLoneSplat.rewrite(splat)
+check('1.8 lone splat', ['text', 4, nil, [1, 2], ['text'], 1, ['text', 1]], eval(fixed_splat))
+check('lone splat keeps lines', splat.lines.size, fixed_splat.lines.size)
+check('lone splat of an empty string', nil, HardRPGLoneSplat.value(''))
+check('lone splat of a number', 7, HardRPGLoneSplat.value(7))
+check('no lone splat', nil, HardRPGLoneSplat.rewrite("a = b * c\nputs(*a)\nd = [*a]\ne, f = *a\n"))
+check('lone splat after Japanese text', '文字', eval(HardRPGLoneSplat.rewrite("s = '日本'; v = *'文字'; v")))
+
+# Scripts that build a method name from a number's class (Zeus81's animation
+# module in Claroscuro, issue 105) have the Fixnum name only.
+zeus = <<~'RUBY'
+  module ZeusAnimationTest
+    def animate(value) = send("update_animation_#{value.class}", value)
+    def kind(value)
+      case value.class.to_s
+      when "Fixnum" then :whole
+      when 'Float' then :float
+      end
+    end
+    def self.make_Fixnum; :own; end
+  private
+    def update_animation_Float(v) = [:number, v]
+    alias update_animation_Fixnum update_animation_Float
+    alias update_animation_Bignum update_animation_Float unless $never
+  end
+  class ZeusAnimationUser; include ZeusAnimationTest; end
+RUBY
+sections = [[1, 'Zeus', '', zeus.dup], [2, 'Main', '', "x = 1\n"]]
+HardRPGFixnumNames.apply(sections)
+eval(sections[0][3])
+zeus_user = ZeusAnimationUser.new
+check('Fixnum method name', [:number, 3], zeus_user.animate(3))
+check('Fixnum method alias stays private', true, ZeusAnimationTest.private_method_defined?(:update_animation_Integer))
+check('Fixnum name still there', true, ZeusAnimationTest.private_method_defined?(:update_animation_Fixnum))
+check('Fixnum singleton method', :own, ZeusAnimationTest.make_Integer)
+check('Fixnum class text', :whole, zeus_user.kind(3))
+check('Fixnum rewrite keeps lines', zeus.lines.size, sections[0][3].lines.size)
+check('Fixnum section without use', "x = 1\n", sections[1][3])
+check('class comparison untouched', nil, HardRPGFixnumNames.rewrite("x.class == Fixnum || x.is_a?(Fixnum)\n"))
+own = [[1, 'A', '', "def go_Fixnum; end\n"], [2, 'B', '', "def go_Integer; end\n"]]
+HardRPGFixnumNames.apply(own)
+check('own Integer method wins', "def go_Fixnum; end\n", own[0][3])
+
 # PALETTA: MapNode parent lookup.
 handlers = []
-eval("handlers << proc { |a| return :early if a; :late }", TOPLEVEL_BINDING)
+# The engine evaluates a section from C, so the section is over when its procs
+# run. TOPLEVEL_BINDING is this file, still running, and its `return` ends it.
+$handlers = handlers
+def eval_section(source) = eval(source, nil, 'Section001')
+eval_section("$handlers << proc { |a| return :early if a; :late }")
 check('return in a top-level proc', :early, handlers[0].call(true))
 check('proc without return', :late, handlers[0].call(false))
 check('return through Proc#[]', :early, handlers[0][true])
@@ -551,4 +624,5 @@ check('code end skips comment', 8, HardRPGLegacySyntax.code_end('return a, # b,'
 
 # A section that fails for another reason gets no rewrite.
 check('unrelated error', nil, HardRPGLegacySyntax.repair("x = (\n", "{0001}:1: syntax error, unexpected end-of-input"))
+$checks_done = true
 puts 'legacy Ruby compatibility checks passed'

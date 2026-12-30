@@ -274,6 +274,48 @@ class TapToWalkTest
       end
     end
   end
+  def test_essentials_map_factory_edge_crossing_and_spriteset_args
+    raw_map = Struct.new(:map_id, :width, :height, :display_x, :display_y).new(10, 10, 10, 0, 0)
+    raw_map.define_singleton_method(:valid?) { |x, y| x >= 0 && x < width && y >= 0 && y < height }
+    neighbor = Object.new
+    $MapFactory = Object.new
+    $MapFactory.define_singleton_method(:getNewMap) { |x, y| y < 0 ? [neighbor, x, 9] : nil }
+    $MapFactory.define_singleton_method(:isPassableFromEdge?) { |x, y| y == -1 && x == 4 }
+    adapter = HardRPGTapWalk::MapAdapter.new(raw_map, 128, true)
+    assert_equal [4, -1], adapter.clamp_target([4, -3])
+    assert adapter.edge_passable?(4, -1)
+    refute adapter.edge_passable?(5, -1)
+    player = Object.new
+    px, py = 4, 1
+    player.define_singleton_method(:x) { px }
+    player.define_singleton_method(:y) { py }
+    player.define_singleton_method(:moving?) { false }
+    player.define_singleton_method(:movable?) { true }
+    player.define_singleton_method(:passable?) do |x, y, d|
+      nx = x + (d == 6 ? 1 : d == 4 ? -1 : 0)
+      ny = y + (d == 2 ? 1 : d == 8 ? -1 : 0)
+      raw_map.valid?(nx, ny) || $MapFactory.isPassableFromEdge?(nx, ny)
+    end
+    player.define_singleton_method(:move_straight) do |d|
+      px += (d == 6 ? 1 : d == 4 ? -1 : 0)
+      py += (d == 2 ? 1 : d == 8 ? -1 : 0)
+    end
+    drv = HardRPGTapWalk::Driver.new
+    drv.request(adapter, player, [4, -3], 2)
+    t = 10.0
+    10.times { t += 0.02; drv.tick(adapter, player, :now => t); break if drv.status == :arrived }
+    assert_equal [4, -1], [player.x, player.y]
+    # Survives a 450 ms hitch without cancelling, still cancels on 1 s gap.
+    px, py = 4, 1   # the edge step moved to the next map
+    drv.request(adapter, player, [0, 1], 0)
+    t += 0.02; drv.tick(adapter, player, :now => t)
+    t += 0.45; drv.tick(adapter, player, :now => t)
+    assert drv.active?
+    t += 1.0; drv.tick(adapter, player, :now => t)
+    assert_equal :time_gap, drv.reason
+  ensure
+    $MapFactory = nil
+  end
 end
 
 tests = TapToWalkTest.instance_methods.grep(/^test_/).sort

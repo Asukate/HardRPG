@@ -54,6 +54,9 @@ int sceKernelAllocMemBlock(const char*,int,size_t n,void*) {
  if(kernel_fail)return -1;
  void *p=aligned_alloc(4096,n);assert(p);blocks[++next_uid]=p;return next_uid;
 }
+/* The engine gives unused graphics memory back once. */
+static bool room_available;
+extern "C" int vitaKernelMakeRoom(void){if(!room_available)return 0;room_available=kernel_fail=false;return 1;}
 int sceKernelGetMemBlockBase(int uid,void **p){*p=blocks.at(uid);return 0;}
 int sceKernelFreeMemBlock(int uid){std::free(blocks.at(uid));blocks.erase(uid);++frees;return 0;}
 int sceKernelDelayThread(unsigned){return 0;}
@@ -169,6 +172,8 @@ int main(){
  gpu_alloc_texture(w,h,4,p,&pool,4,nullptr,nullptr,true);vitaEndPixelTransfer();
  assert(pool.status==TEX_VALID&&pool.data==p&&maps==mapped_before);
  vita_big_free(p);vgl_free(p);clean();kernel_fail=false;heap_fail=false;pool_allowed=false;
+ // When the kernel has no block, unused graphics memory is given back and the image still gets one.
+ kernel_fail=room_available=true;p=image();assert(!kernel_fail&&!room_available&&blocks.size()==1);vita_big_free(p);clean();
  // Removing a middle GPU entry must preserve the other registry lookups.
  void *active[3];for(auto &q:active){q=image();vitaBeginPixelTransfer(q);assert(mkxp_adopt_texture_pixels(q,bytes));vitaEndPixelTransfer();vita_big_free(q);}
  vgl_free(active[1]);assert(vgl_malloc_usable_size(active[0])==bytes&&vgl_malloc_usable_size(active[2])==bytes);

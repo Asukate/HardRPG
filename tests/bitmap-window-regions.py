@@ -95,11 +95,13 @@ public:
     static void releaseRecreatableMemory();
     static void reclaimMemory();
     static void releaseReusedImages() {}
+    static void releaseComposePartCache() {}
 };
 static std::list<BitmapPrivate *> cpuBitmapList;
 static int promotions=0,releases=0;
 static void textCacheClear(){++releases;}
 static void dropAllReadbacks(){++releases;}
+static void releaseMegaPages(){}
 namespace AssetPrefetch { static void releaseMemory(){++releases;} }
 static void cpuPromote(BitmapPrivate *p){assert(p->cpu->w<=glState.caps.maxTexSize && p->cpu->h<=glState.caps.maxTexSize);cpuBitmapList.remove(p);p->cpu=nullptr;++promotions;}
 '''

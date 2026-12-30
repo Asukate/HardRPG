@@ -2,6 +2,7 @@
 # the game's own code computes.
 src = File.read(File.expand_path('../launcher/native_events.rb', __dir__), encoding: 'UTF-8')
 eval("module HardRPGNative\n#{src[/  module Norm.*?\n  end\n/m]}\nend")
+eval(src[/^module HardRPGKnownMethods.*?\n^end\n/m])
 module Graphics; def self.update; end; end
 module Kernel; private def rgss_main; end; end
 $RGSS_SCRIPTS = []
@@ -372,4 +373,38 @@ end
 before = GC.count
 loader.paused(false) { File.read(__FILE__) }
 check('stock load has no budget collections', GC.count == before)
+
+# Past MAX_PAUSED_PAGES, a custom loader resumes automatic GC and leaves it enabled.
+saved_max = loader::MAX_PAUSED_PAGES
+begin
+  loader.send(:remove_const, :MAX_PAUSED_PAGES)
+  loader.const_set(:MAX_PAUSED_PAGES, GC.stat(:heap_allocated_pages))
+  module DataManager
+    def self.load_normal_database
+      $gc_during = GC.disable
+      GC.enable unless $gc_during
+      :already_big
+    end
+  end
+  check('already-big custom load keeps GC enabled', DataManager.load_database == :already_big &&
+                                                    $gc_during == false && GC.enable == false)
+
+  loader.send(:remove_const, :MAX_PAUSED_PAGES)
+  loader.const_set(:MAX_PAUSED_PAGES, GC.stat(:heap_allocated_pages) + 1)
+  module DataManager
+    def self.load_normal_database
+      @keep = Array.new(20_000) { |i| "grow #{i}" }
+      File.read(__FILE__)
+      $gc_during = GC.disable
+      GC.enable unless $gc_during
+      @keep = nil
+      :resumed
+    end
+  end
+  check('crossing MAX_PAUSED_PAGES resumes GC at checkpoint',
+        DataManager.load_database == :resumed && $gc_during == false && GC.enable == false)
+ensure
+  loader.send(:remove_const, :MAX_PAUSED_PAGES)
+  loader.const_set(:MAX_PAUSED_PAGES, saved_max)
+end
 puts 'VX Ace map speedup checks passed'

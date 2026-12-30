@@ -41,6 +41,8 @@ def next_tag(tag):
     return f'v{major}.{minor}.{int(patch) + 1}{rest}'
 
 
+PAGE_STORAGE, PAGE_STORAGE_GAMES = 21, 22 # Page::Storage, Page::StorageGames in ui.h
+
 # Key routes on the home screen, which opens on the first game.
 SETTINGS = 'up,up,right,cross'          # toolbar, top bar, the gear
 ABOUT = 'up,up,cross'                   # toolbar, top bar, About
@@ -667,7 +669,7 @@ class NativeLauncher(unittest.TestCase):
         activity=self.root/'activity.txt'
         activity.write_text(f"{keys['Alpha']} 100 50\n{keys['Bravo']} 300 10\n")
         names=lambda state: [e['name'] for e in state['homeEntries']]
-        # Last played first, then the filter panel's sorts (rows 9 to 11); the
+        # Last played first, then the filter panel's sorts (rows 9 to 12); the
         # same sort again turns the order around.
         self.assertEqual(names(self.ui()),['Bravo','Alpha','Charlie'])
         sort=lambda row: 'up,cross'+',down'*row+',cross'
@@ -1244,6 +1246,361 @@ class NativeLauncher(unittest.TestCase):
         # The Add card at the end has none.
         self.assertEqual(self.ui('right,right')['themeFolder'],'')
 
+    def test_descriptions_never_cover_a_row(self):
+        # Settings, and Performance and speed from there, from a game's settings and over a running game.
+        self.game(self.games/'Ace',3,'Ace')
+        shot=self.storage/'notes.png'
+        over={}
+        for lang in ['en','es','ja']:
+            (self.root/'launcher-preferences.json').write_text(json.dumps({'welcomeSeen':True,'language':lang}))
+            for name,page,rows in [('settings',SETTINGS,17),('speed',SETTINGS+',down'*4+',cross',7)]:
+                self.assertEqual(self.ui(page,shot)['language'] if 'language' in self.ui(page) else lang,lang)
+                for row in range(rows):
+                    state=self.ui(page+',down'*row,shot)
+                    self.assertEqual(state['setting'],row,(name,row))
+                    if state['notesOver']: over[lang,name,row]=state['notesOver']
+        self.assertEqual(over,{})
+
+    def test_tilt_effect_setting_and_when_it_shows(self):
+        # The motion sensor runs only while a card that tilts is on screen.
+        self.game(self.games/'Ace',3,'Ace')
+        self.assertTrue(self.ui()['tiltShown'])
+        self.assertTrue(self.ui('square')['tiltShown'])           # details
+        # The Add card, menus, other pages, the list view, a game starting.
+        for away in ['right','triangle',SETTINGS,ABOUT,'up,left,left,left,cross,cross',PLAY]:
+            with self.subTest(away=away):
+                self.assertFalse(self.ui(away)['tiltShown'])
+        (self.root/'launcher-preferences.json').write_text('{"welcomeSeen": true}')
+        row=SETTINGS+',down'*13                                   # Settings: 3D tilt is row 13
+        self.assertFalse(self.ui(row+',cross')['tiltEffect'])
+        state=self.ui()
+        self.assertFalse(state['tiltEffect'])                     # kept
+        self.assertFalse(state['tiltShown'])
+        self.assertTrue(self.ui(row+',cross,circle')['tiltShown'])
+        glare=SETTINGS+',down'*14                                 # the light on the card, the row after it
+        self.assertTrue(self.ui()['cardGlare'])
+        self.assertFalse(self.ui(glare+',cross')['cardGlare'])
+        self.assertFalse(self.ui()['cardGlare'])                  # kept
+        self.assertTrue(self.ui(glare+',cross')['cardGlare'])
+
+    def sized(self, name, size, folder=None, title=None):
+        """A game whose Data folder holds size bytes."""
+        g=self.game((folder or self.games)/name,title=title or name)
+        (g/'payload.bin').unlink()
+        (g/'Data').mkdir(exist_ok=True)
+        with open(g/'Data/big.bin','wb') as f:
+            f.truncate(size)
+        return g
+
+    @staticmethod
+    def on_card(path):
+        """What a game takes: every file rounded up to the card's blocks."""
+        path=Path(path)
+        block=os.statvfs(path).f_frsize
+        files=[path] if path.is_file() else [f for f in path.rglob('*') if f.is_file()]
+        return sum((f.stat().st_size+block-1)//block*block for f in files)
+
+    def assertCount(self, state, name, where, walks=None):
+        """The size shown for a game is what its files take, and it took this
+        many full walks. A mismatch says everything that went into both."""
+        where=where if isinstance(where,list) else [where]
+        want=sum(map(self.on_card,where))
+        got=(state['sizes'].get(name),state['sizeWalks'])
+        if got==(want,got[1] if walks is None else walks):
+            return
+        block=os.statvfs(self.storage).f_frsize
+        lines=[f'{name}: shown {got[0]} bytes after {got[1]} walks, expected {want} after {walks}',
+               f'block size {block}; still to check {state["sizesLeft"]}; now {time.time():.3f}',
+               f'counted: {json.dumps(state["files"].get(name))}','on disk (bytes, on the card, changed, path):']
+        for top in map(Path,where):
+            for f in [top]+sorted(top.rglob('*') if top.is_dir() else []):
+                st=f.stat()
+                lines.append(f'  {st.st_size:>10} {self.on_card(f) if f.is_file() else "folder":>10} {st.st_mtime:.3f} {f.relative_to(self.storage)}')
+        cache=self.root/'cache/game-sizes.txt'
+        lines+=['kept in '+cache.name+':',cache.read_bytes().decode('utf-8','backslashreplace') if cache.is_file() else '  no file']
+        self.fail('\n'.join(lines))
+
+    def test_game_sizes_are_counted_once_and_follow_changes(self):
+        ace=self.sized('Ace',3_000_000)
+        cache=self.root/'cache/game-sizes.txt'
+        self.assertEqual(self.ui()['sizes'],{'Ace':-1})           # nothing is counted at start
+        self.assertFalse(cache.exists())
+        counts=lambda walks: self.assertCount(self.ui('wait-sizes'),'Ace',ace,walks)
+        counts(1)
+        counts(0)              # the next start knows it without walking the game again
+        # A new save counts, and does not cost a walk; nor does a save folder.
+        (ace/'Save01.rvdata2').write_bytes(b's'*20000)
+        counts(0)
+        (ace/'Data/save').mkdir()
+        self.ui('wait-sizes')
+        (ace/'Data/save/file1.rpgsave').write_bytes(b's'*9000)
+        counts(0)
+        # A changed game file is seen and counted.
+        (ace/'Data/patch.bin').write_bytes(b'p'*50000)
+        counts(1)
+        # So is a new file two folders down.
+        (ace/'Graphics/Tiles').mkdir(parents=True)
+        os.utime(ace/'Graphics/Tiles',(1,1))      # folder dates only have seconds
+        self.ui('wait-sizes')
+        (ace/'Graphics/Tiles/a.png').write_bytes(b'x'*70000)
+        counts(1)
+        # Damaged files, and the first version's, only mean counting again.
+        old=f'hardrpg-sizes-1\n{ace}\tx\t1\t2\n'.encode()
+        for bad in [b'',b'other\n1\t2',b'\xff\x00\x01'*50,cache.read_bytes()[:40],old]:
+            cache.write_bytes(bad)
+            counts(1)
+        # A file that cannot be written (a full card) never stops the counting.
+        cache.unlink(); cache.mkdir()
+        counts(1)
+        self.assertEqual([p.name for p in cache.parent.glob('game-sizes*')],['game-sizes.txt'])
+
+    def test_size_of_a_zip_game_includes_its_unpacked_copy(self):
+        z=self.zip(self.games/'Pack.zip')
+        state=self.ui('wait-sizes')
+        name=next(iter(state['sizes']))
+        self.assertCount(state,name,z)
+        self.assertEqual((state['files'][name]['packed'],state['files'][name]['files']),(self.on_card(z),1),state['files'])
+        self.assertFalse(self.cmd('launch',z,kind='zip',inner='Wrapper').get('error'))
+        unpacked=[p for p in (self.root/'cache').glob('zip-*') if p.is_dir()]
+        self.assertEqual(len(unpacked),1)
+        self.assertCount(self.ui('wait-sizes'),name,[z,unpacked[0]])
+
+    def test_what_a_game_is_made_of(self):
+        g=self.sized('Ace',0); (g/'Data/big.bin').unlink(); (g/'Game.ini').write_text('[Game]\nTitle=Ace\nLibrary=RGSS301.dll\n')
+        files={'pictures':['Graphics/Pictures/a.png','Graphics/b.JPG','Graphics/c.rpgmvp'],
+               'sounds':['Audio/BGM/a.ogg','Audio/SE/b.wav','Audio/c.rpgmvm'],'videos':['Movies/op.ogv'],
+               'data':['Data/Map001.rvdata2','Data/x.json'],'packed':['Game.rgss3a'],
+               'saves':['Save01.rvdata2','Data/save/anything.bin'],'other':['Game.exe','Fonts/a.ttf','no extension']}
+        for i,(kind,paths) in enumerate(files.items()):
+            for path in paths:
+                (g/path).parent.mkdir(parents=True,exist_ok=True)
+                (g/path).write_bytes(b'x'*(9000*(i+1)))
+        files['data'].append('Game.ini')
+        want={kind:sum(self.on_card(g/p) for p in paths) for kind,paths in files.items()}
+        want.update(files=sum(map(len,files.values())),folders=sum(p.is_dir() for p in g.rglob('*')),partial=False)
+        for again in ['counted','kept']:
+            got=self.ui('wait-sizes')['files']['Ace']
+            self.assertEqual({k:got[k] for k in want},want,again)
+        # A folder that cannot be read is said, not passed over.
+        if os.geteuid():
+            (self.root/'cache/game-sizes.txt').unlink()
+            (g/'Graphics/Pictures').chmod(0)
+            got=self.ui('wait-sizes')['files']['Ace']
+            (g/'Graphics/Pictures').chmod(0o755)
+            self.assertEqual((got['state'],got['partial']),('counted',True),got)
+            # Readable again: counted again, though nothing in it changed.
+            got=self.ui('wait-sizes')['files']['Ace']
+            self.assertEqual({k:got[k] for k in want},want)
+
+    def test_files_without_a_known_ending_are_told_by_their_folder(self):
+        g=self.games/'Hidden'
+        files={'pictures':['www/img/pictures/0eca00ab78a1e130'],'sounds':['www/audio/bgm/17bb'],'data':['www/data/99aa','www/js/rpg_core.js','www/index.html','package.json'],
+               'other':['nw.dll','locales/en.pak','img-like/x']}
+        for i,(kind,paths) in enumerate(files.items()):
+            for path in paths:
+                (g/path).parent.mkdir(parents=True,exist_ok=True); (g/path).write_bytes(b'x'*(9000*(i+1)))
+        (g/'package.json').write_text(json.dumps({'name':'','window':{'title':'Hidden'}}))
+        got=self.ui('wait-sizes')['files']['Hidden']
+        self.assertEqual({k:got[k] for k in files},{k:sum(self.on_card(g/p) for p in v) for k,v in files.items()})
+        self.assertFalse(got['isPacked'])
+
+    def test_a_packed_game_shows_what_is_inside(self):
+        def fnv(path):
+            h=1469598103934665603
+            for c in path.lower().encode(): h=((h^c)*1099511628211)&(1<<64)-1
+            return h
+        g=self.games/'Pack'; w=g/'www'; (w/'js').mkdir(parents=True); (w/'data').mkdir()
+        (w/'js/rpg_core.js').write_text('//'); (w/'index.html').write_text('<html>')
+        (g/'package.json').write_text(json.dumps({'name':'','window':{'title':'Pack'}}))
+        inside={'img/Pictures/a.rpgmvp':4_000_000,'img/faces/00ff':1_000_000,'audio/bgm/b.rpgmvo':3_000_000,'fonts/f.ttf':500_000}
+        rows,dirs,at=[],{'':set()},0
+        for n,size in inside.items():
+            rows.append((fnv(n),at//16,size,size)); at+=size+-size%16
+            parts=n.split('/')
+            for i in range(len(parts)): dirs.setdefault('/'.join(parts[:i]),set()).add(parts[i])
+        rows.append((fnv('img/faces/copy'),*rows[0][1:])); dirs['img/faces'].add('copy')   # the same contents, stored once
+        blob,table=b'',[]
+        for d,names in dirs.items():
+            b=b''.join(x.encode()+b'\0' for x in sorted(names)); table.append((fnv(d),len(blob),len(b))); blob+=b
+        good=b'HPAK0001'+struct.pack('<4I',len(rows),len(table),len(blob),0)+b''.join(struct.pack('<Q3I',*r) for r in sorted(rows))+b''.join(struct.pack('<Q2I',*t) for t in sorted(table))+blob
+        with open(w/'hardrpg.p00','wb') as f: f.truncate(at)
+        (w/'hardrpg-packed.json').write_text('{}'); (w/'hardrpg.pak').write_bytes(good)
+        for again in ['counted','kept']:
+            state=self.ui('wait-sizes'); got=state['files']['Pack']
+            self.assertCount(state,'Pack',g)                       # the total is still what the card holds
+            self.assertTrue(got['isPacked'],again)
+            self.assertEqual((got['sounds'],got['other'],got['packed']),(3_000_000,500_000,0),again)
+            self.assertTrue(5_000_000<=got['pictures']<5_200_000,got)
+        # A damaged index: one block of packed files, still counted.
+        for bad in [good[:200],b'HPAK0001'+b'\xff'*400,b'']:
+            (w/'hardrpg.pak').write_bytes(bad); os.utime(w/'hardrpg.pak',(len(bad)+9,)*2)
+            state=self.ui('wait-sizes'); got=state['files']['Pack']
+            self.assertCount(state,'Pack',g)
+            self.assertTrue(got['isPacked']); self.assertGreaterEqual(got['packed'],at)
+
+    def test_saves_are_found_where_each_engine_keeps_them(self):
+        def put(path,when,size=5000):
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(b's'*size); os.utime(path,(when,when))
+        def web(path,core):
+            (path/'js').mkdir(parents=True); (path/'data').mkdir()
+            (path/'js'/core).write_text('//'); (path/'index.html').write_text('<html>')
+            top=path.parent if path.name=='www' else path
+            (top/'package.json').write_text(json.dumps({'name':'','window':{'title':top.name}}))
+        g=self.games
+        xp,vx,ace,custom=[self.game(g/n,v,n) for n,v in [('XP',1),('VX',2),('Ace',3),('Custom',1)]]
+        put(xp/'Save1.rxdata',100); put(xp/'Save2.rxdata',300); put(xp/'Notes.rxdata',900)
+        put(vx/'Save1.rvdata',100)
+        put(ace/'Saves/game a.rvdata2',500); put(ace/'Saves/readme.txt',900)
+        lcf=self.lcf_game(g/'LCF','LCF'); fresh=self.lcf_game(g/'Fresh','Fresh')
+        put(fresh/'Save03.lsd',50)
+        web(g/'MV/www','rpg_core.js'); web(g/'Old MV/www','rpg_core.js'); web(g/'MZ','rmmz_core.js'); web(g/'New MZ','rmmz_core.js')
+        for n in ['file1.rpgsave','file12.rpgsave']: put(g/'MV/www/save'/n,700)
+        for n in ['config.rpgsave','global.rpgsave']: put(g/'MV/www/save'/n,900)
+        put(g/'Old MV/save/file1.rpgsave',70)
+        put(g/'MZ/save/file0.rmmzsave',60); put(g/'MZ/save/global.rmmzsave',90)
+        self.pc98_game(g/'Disk','Disk'); self.pc98_game(g/'Dante','Dante')
+        ids={n:v['id'] for n,v in self.ui()['files'].items()}
+        own=self.root/'saves'
+        put(own/'easyrpg'/ids['LCF']/'Save01.lsd',200)
+        put(own/'opendt'/ids['Dante']/'SAVE1.DAT',210); put(own/'opendt'/ids['Dante']/'.imported',900)
+        put(own/'np2kai'/ids['Disk']/'disk.hdi',220)
+        # Pokemon Essentials: its save is elsewhere, known from the backups.
+        put(own/'Pokemon Custom/Game.rxdata',400,20000)
+        for slot,path in [('Game.rxdata',own/'Pokemon Custom/Game.rxdata'),('Gone.rxdata',own/'Gone.rxdata'),('Named.dat','Named.dat')]:
+            put(self.root/'save-backups'/ids['Custom']/slot/'path.txt',1); (self.root/'save-backups'/ids['Custom']/slot/'path.txt').write_text(str(path))
+        put(custom/'Named.dat',90)
+        want={'XP':(2,300,xp),'VX':(1,100,vx),'Ace':(1,500,ace/'Saves'),'Custom':(2,400,own/'Pokemon Custom'),
+              'LCF':(1,200,own/'easyrpg'/ids['LCF']),'Fresh':(1,50,fresh),'MV':(2,700,g/'MV/www/save'),
+              'Old MV':(1,70,g/'Old MV/save'),'MZ':(1,60,g/'MZ/save'),'New MZ':(0,0,g/'New MZ/save'),
+              'Dante':(1,210,own/'opendt'/ids['Dante']),'Disk':(0,0,own/'np2kai'/ids['Disk'])}
+        for again in ['found','kept']:
+            state=self.ui('wait-sizes')
+            got={n:(v['saveCount'],v['newest'],Path(v['saveFolder'])) for n,v in state['files'].items()}
+            self.assertEqual(got,want,again)
+        self.assertEqual({n for n,v in state['files'].items() if v['onDisk']},{'Disk'})
+        # A save kept elsewhere for a game is part of its size.
+        self.assertCount(state,'Custom',[custom,own/'Pokemon Custom/Game.rxdata'])
+        self.assertCount(state,'LCF',[lcf,own/'easyrpg'/ids['LCF']])
+        # The dashboard counts them all, and not as HardRPG's own files.
+        dash=self.ui(SETTINGS+',down'*15+',cross,wait-sizes')['dashboard']
+        self.assertEqual(dash['saveCount'],sum(w[0] for w in want.values()),dash)
+        # A game whose saves are not in yet says so.
+        self.assertNotIn('saveCount',self.sized('Later',10) and self.ui('load-sizes')['files']['Later'])
+
+    def test_files_tab_in_details(self):
+        self.sized('Ace',1_000_000); self.game(self.games/'XP',1,'XP')
+        tab=lambda actions: [self.ui(actions)[k] for k in ('homeDetails','homeFiles')]
+        self.assertEqual(tab('cross'),[True,False])
+        self.assertEqual(tab('cross,r'),[True,True])
+        self.assertEqual(tab('cross,l'),[True,True])
+        self.assertEqual(tab('cross,r,l'),[True,False])
+        self.assertEqual(tab('cross,r,right'),[True,True])       # the next game's files
+        self.assertEqual(tab('cross,r,circle'),[False,True])
+        self.assertEqual(tab('cross,r,circle,cross'),[True,False])  # details open on Overview
+        # In details L and R leave the engine alone; everywhere else they switch it.
+        self.assertEqual(self.ui('cross,r,r,r')['engineFilter'],0)
+        self.assertNotEqual(self.ui('r')['engineFilter'],0)
+        self.assertNotEqual(self.ui('cross,circle,r')['engineFilter'],0)
+        # Touch: the tabs where they are drawn.
+        self.assertEqual(tab('cross,draw,touch:483:168'),[True,True])
+        self.assertEqual(tab('cross,draw,touch:400:168'),[True,False])
+        self.assertEqual(tab('cross,r,draw,touch:400:168'),[True,False])
+        # Cross still plays, and both states draw.
+        self.assertTrue(self.ui('cross,r,cross')['launchingName'])
+        for name,actions in [('files','cross,r,wait-sizes,draw'),('files-counting','cross,r,draw')]:
+            shot=self.storage/(name+'.png')
+            self.ui(actions,shot)
+            self.assertGreater(shot.stat().st_size,10000,name)
+
+    def test_library_sorts_by_size(self):
+        for name,size in [('Alpha',2_000_000),('Bravo',9_000_000),('Charlie',5_000_000)]:
+            self.sized(name,size)
+        names=lambda state: [e['name'] for e in state['homeEntries']]
+        size='up,cross'+',down'*12+',cross'      # the filter panel's last sort
+        self.assertEqual(names(self.ui(size+',wait-sizes')),['Bravo','Charlie','Alpha'])
+        self.assertEqual(names(self.ui(size+',cross,wait-sizes')),['Alpha','Charlie','Bravo'])
+        # A game not counted yet comes last, whichever way it is sorted.
+        self.sized('Aaron',1_000_000)
+        self.assertEqual(self.ui('load-sizes')['sizes']['Aaron'],-1)
+        self.assertEqual(names(self.ui(size+',load-sizes')),['Bravo','Charlie','Alpha','Aaron'])
+        self.assertEqual(names(self.ui(size+',cross,load-sizes')),['Alpha','Charlie','Bravo','Aaron'])
+        # Counts coming in keep the focused game focused.
+        cache=self.root/'cache/game-sizes.txt'
+        focused=lambda state: state['homeEntries'][state['homeTarget']]['name']
+        cache.unlink()
+        route=size+',circle,down,right,'
+        before=self.ui(route)
+        after=self.ui(route+'wait-sizes')
+        self.assertEqual(focused(after),focused(before))
+        self.assertNotEqual(after['homeTarget'],before['homeTarget'])
+
+    def test_storage_dashboard(self):
+        extra=self.storage/'more'
+        self.sized('Small',1_000_000)
+        big=self.sized('Big',8_000_000)
+        # The same game kept in a second game folder: both are listed.
+        copy=self.sized('Big',8_000_000,extra)
+        xp=self.game(self.games/'Old',1,'Old')
+        self.cmd('add-search',extra)
+        page=SETTINGS+',down'*15+',cross'
+        games=[big,copy,self.games/'Small',xp]
+        state=self.ui(page+',wait-sizes')
+        self.assertEqual(state['page'],PAGE_STORAGE)
+        total=sum(map(self.on_card,games))
+        dash=state['dashboard']
+        self.assertEqual(state['storageTotal'],total,dash)
+        self.assertEqual([c['games'] for c in state['storageCards']],[total])
+        self.assertGreater(state['storageCards'][0]['total'],state['storageCards'][0]['free'])
+        self.assertEqual((dash['games'],dash['notCounted'],dash['files']),(4,0,sum(f.is_file() for g in games for f in g.rglob('*'))),dash)
+        self.assertEqual(dash['engines'],[[3,total-self.on_card(xp)],[1,self.on_card(xp)]])
+        # HardRPG's own files: its folder without the games in it. (The size
+        # cache is written again after the count, so allow for its block.)
+        (self.root/'cache/art').mkdir(exist_ok=True); (self.root/'cache/art/x.raw').write_bytes(b'a'*300000)
+        dash=self.ui(page+',wait-sizes')['dashboard']
+        own=self.on_card(self.root)-self.on_card(self.games)
+        self.assertTrue(dash['ownKnown'])
+        self.assertLessEqual(abs(dash['own']-own),3*4096,dash)
+        # Before anything is counted nothing is claimed.
+        (self.root/'cache/game-sizes.txt').unlink()
+        state=self.ui(page+',load-sizes')
+        self.assertEqual((state['storageTotal'],state['dashboard']['notCounted'],state['dashboard']['ownKnown']),(0,4,False),state['dashboard'])
+        self.assertGreater(state['sizesLeft'],0)
+        # Triangle counts everything again.
+        self.assertEqual(self.ui(page+',wait-sizes,triangle,wait-sizes')['sizeWalks'],8)
+        # Cross, or a tap on a panel, lists every game, largest first.
+        for way in [',cross',',touch:200:400']:
+            state=self.ui(page+',wait-sizes'+way)
+            self.assertEqual((state['page'],state['storageRows']),(PAGE_STORAGE_GAMES,['Big','Big','Small','Old']),way)
+        # Cross there shows the game's files in the library, past a filter that hides it.
+        hide='up,cross'+',down'*7+',cross'       # only favourites: none
+        self.assertEqual(self.ui(hide)['homeEntries'],[])
+        state=self.ui(hide+',circle,'+page.split(',',1)[1]+',wait-sizes,cross,down,down,cross')
+        self.assertEqual((state['page'],state['homeDetails'],state['homeFiles']),(0,True,True))
+        self.assertEqual(state['homeEntries'][state['homeTarget']]['name'],'Small')
+        # Circle goes back a page at a time, to Settings' Storage row.
+        self.assertEqual(self.ui(page+',load-sizes,cross,circle')['page'],PAGE_STORAGE)
+        state=self.ui(page+',load-sizes,cross,circle,circle')
+        self.assertEqual((state['page'],state['setting']),(0,15))
+        shot=self.storage/'dashboard.png'
+        self.ui(page+',wait-sizes,draw',shot)
+        self.assertGreater(shot.stat().st_size,10000)
+
+    def test_storage_hides_a_card_that_is_not_there(self):
+        self.sized('Ace',1_000_000)
+        out=json.loads(subprocess.check_output([str(BINARY),'--root',str(self.root),'--storage',str(self.storage)+'/',
+            '--storage',str(self.storage/'no such card')+'/','--font',str(ROOT/'assets/liberation.ttf'),
+            '--actions',SETTINGS+',down'*15+',cross,wait-sizes'],text=True))
+        self.assertEqual([c['root'] for c in out['storageCards']],[str(self.storage)+'/'])
+
+    def test_storage_total_counts_a_shared_folder_once(self):
+        # A collection's folder and a game inside it, both listed.
+        inner=self.sized('Inner',4_000_000,self.games/'Set')
+        self.sized('Other',2_000_000,self.games/'Set')
+        self.cmd('add-search',self.games/'Set')
+        state=self.ui(SETTINGS+',down'*15+',cross,wait-sizes')
+        self.assertEqual(state['storageTotal'],self.on_card(self.games/'Set'),(state['storageRows'],state['files'],state['dashboard']))
+
     def test_launcher_preferences_and_artwork_keys(self):
         prefs=self.root/'launcher-preferences.json'
         # Settings: Game info and artwork is row 6, then Sound; Exit is last.
@@ -1261,7 +1618,7 @@ class NativeLauncher(unittest.TestCase):
         self.assertTrue(self.ui()['autoGameInfo'])
         info=page+',down'
 
-        self.assertTrue(self.ui(SETTINGS+',down'*13+',cross')['exitRequested'])
+        self.assertTrue(self.ui(SETTINGS+',down'*16+',cross')['exitRequested'])
         # Confirm button (row 9): System, Cross, Circle, saved; Left goes back.
         self.assertEqual(self.ui(SETTINGS+',down'*9+',cross')['confirmButton'],'cross')
         self.assertEqual(json.loads(prefs.read_text())['confirmButton'],'cross')
@@ -1415,6 +1772,91 @@ class NativeLauncher(unittest.TestCase):
         # A report from this app (the host has no title ID) still opens.
         (self.root/'last-error.txt').write_text('here.rb:2\n')
         self.assertGreater(self.ui('')['errorLines'],0)
+    def test_packing_tip_after_an_unpacked_game_ran_out_of_memory(self):
+        g=self.games
+        def web(path):
+            (path/'js').mkdir(parents=True); (path/'data').mkdir()
+            (path/'js/rpg_core.js').write_text('//'); (path/'index.html').write_text('<html>')
+        ace=self.game(g/'Ace',3,'Ace'); xp=self.game(g/'XP',1,'XP')
+        web(g/'Web/www'); web(g/'Plain')
+        self.zip(g/'Zipped.zip')
+        # Every report of the XP/VX/Ace engine carries these figures.
+        def ruby(kind,message):
+            return ('Reporter: 2 (failure-only)\nCapture runtime: HardRPG 0.8.0 build 0\nGame root: ux0:/x\nRGSS: 3\n'
+                'Graphics allocation recovery cycles (process lifetime): 2\nBitmap memory: cpu_bitmaps=17\n\n'
+                'Native allocation history (last 1 of 1 failure/recovery events):\nt=9.1 phase=before-gc-retry image=a.png\n'
+                ' decoder=Out of memory width=9 height=9\nMemory values are bytes. totals do not measure the largest allocatable block.\n\n'
+                f'Graphics frame: 12\nException: {kind}\n\n{message}\n\nBacktrace:\nout of memory:12:in `update\'\n')
+        def mv(what): return f'RPG Maker MV/MZ\n{what}\nWhere: Scene_Map, map 3, main thread.\nMemory: 250 MB used\n'
+        full=ruby('NoMemoryError','failed to allocate memory')
+        def crash(game,report,actions=''):
+            """Starts a game, leaves its report as the engine does and opens the launcher."""
+            if game=='ZIP game':
+                (self.root/'active-game.json').write_text(json.dumps(dict(name=game,engine=3,kind=2,root=str(g),
+                    relative='Zipped.zip',inner='Wrapper',archive=True,alias='')))
+                (self.root/'last-error.txt').write_text(report)
+                return self.ui(actions)
+            listed=self.ui('')['homeEntries']
+            at=[x['name'] for x in listed].index(game)
+            self.ui(','.join(['right']*at+['cross','cross']))
+            self.assertEqual(json.loads((self.root/'active-game.json').read_text())['name'],game)
+            (self.root/'last-error.txt').write_text(report)
+            return self.ui(actions)
+        # The whole report first; the tip after it, once.
+        state=crash('Ace',full)
+        self.assertEqual((state['packingTipGame'],state['releaseIsPacker']),('Ace',False))
+        self.assertGreaterEqual(state['errorLines'],len(full.splitlines()))  # long lines wrap
+        for close in 'cross','circle':
+            state=crash('Ace',full,close)
+            self.assertEqual((state['errorLines'],state['releaseIsPacker']),(0,True))
+        state=crash('Ace',full,'cross,cross')
+        self.assertEqual((state['releaseIsPacker'],state['releaseIsSupport'],state['homeActive']),(False,False,True))
+        self.assertEqual(self.ui('')['packingTipGame'],'')
+        # The other ways memory runs out.
+        for game,report in [
+                ('XP',ruby('RGSSError','Graphics memory: out of memory allocating 768x480 texture')),
+                ('XP',ruby('RuntimeError','Due to error NoMemoryErrorthis program is unable to continue.\nfailed to allocate memory')),
+                ('Web',mv('The game stopped: out of memory, it needed 2880 KB in one block.')),
+                ('Plain',mv('The game stopped: JavaScript engine out of memory (JS heap) at NewSpace::EnsureCurrentCapacity.')),
+                ('Plain',mv('RangeError: Array buffer allocation failed')),
+                ('ZIP game',full)]:
+            with self.subTest(game=game,report=report.splitlines()[-4:]):
+                self.assertEqual(crash(game,report)['packingTipGame'],game)
+        # Other errors, also ones that only mention memory elsewhere.
+        for game,report in [
+                ('Ace',ruby('NoMethodError','undefined method `x\' for nil:NilClass')),
+                ('Ace',ruby('Errno::ENOENT','No such file or directory - Graphics/Memory')),
+                ('Web',mv('The game stopped: a native crash (bad memory read at address 0x00000010).')),
+                ('Web',mv('TypeError: x is not a function\n    at outOfMemory (out of memory.js:3)')),
+                ('Ace','script.rb:1\nout of memory\n')]:
+            with self.subTest(game=game,report=report.splitlines()[-4:]):
+                state=crash(game,report,'cross')
+                self.assertEqual((state['packingTipGame'],state['releaseIsPacker']),('',False))
+        # Another app's game, and a game whose folder is gone.
+        (self.root/'last-error.txt.owner').write_text('OTHER0001')
+        self.assertEqual(crash('Ace',full)['packingTipGame'],'')
+        self.assertFalse((self.root/'last-error.txt.owner').exists())
+        # Packed games never: the packer's files lie in the game or in its www.
+        (ace/'hardrpg-packed.json').write_text('{}'); (xp/'hardrpg.pak').write_bytes(b'x')
+        (g/'Web/www/hardrpg-packed.json').write_text('{}'); (g/'Plain/HardRPG-Packed.json').write_text('{}')
+        with zipfile.ZipFile(g/'Zipped.zip','a') as z: z.writestr('Wrapper/hardrpg-packed.json','{}')
+        web_error=mv('The game stopped: out of memory, it needed 2880 KB in one block.')
+        for game,report in [('Ace',full),('XP',full),('ZIP game',full),('Web',web_error),('Plain',web_error)]:
+            with self.subTest(packed=game):
+                state=crash(game,report,'cross')
+                self.assertEqual((state['packingTipGame'],state['releaseIsPacker']),('',False))
+        (ace/'hardrpg-packed.json').unlink()
+        self.assertEqual(crash('Ace',full)['packingTipGame'],'Ace')
+        (self.root/'last-error.txt').write_text(full); shutil.rmtree(ace)
+        self.assertEqual(self.ui('')['packingTipGame'],'')
+
+    def test_packer_address_and_its_code(self):
+        # One address in the code; the QR code was made from it.
+        sources=[f for f in (ROOT/'src/native_launcher').iterdir() if '/packer/' in f.read_text(errors='replace')]
+        self.assertEqual([f.name for f in sources],['release.h'])
+        address=re.search(r'packerSite = "([^"]+)"',sources[0].read_text()).group(1)
+        self.assertIn(b'url\0'+address.encode(),(ROOT/'launcher/ui/qr-packer.png').read_bytes())
+
     def test_nested_games_engine_detection_and_keys(self):
         a = self.game(self.games / 'Collection/Game', 3, 'Ace')
         b = self.game(self.games / 'Other/Game', 2, 'VX')
@@ -1500,10 +1942,16 @@ class NativeLauncher(unittest.TestCase):
         self.assertIs(config()['saveBackups'], False)
         self.ui(speed + ',down,down,down,square')
         self.assertIs(config()['saveBackups'], True)
+        # Faster scripts (the Ruby compiler): on unless switched off.
+        self.ui(speed + ',down,down,down,down,down,down,cross')
+        self.assertIs(config()['rubyJit'], False)
+        self.assertNotIn('powerLog', config())
+        self.ui(speed + ',down,down,down,down,down,down,square')
+        self.assertIs(config()['rubyJit'], True)
         before = file.read_bytes()
         for key, invalid in [('SESourceCount', [7]), ('performanceMetrics', [-1, 4, True, 'FPS']),
                              ('fastForward', [0, 1, 'on', None]), ('crashRescue', [0, 'off', None]),
-                             ('saveBackups', [0, 'off', None])]:
+                             ('saveBackups', [0, 'off', None]), ('rubyJit', [0, 'on', None])]:
             for value in invalid:
                 with self.subTest(key=key, value=value):
                     self.assertIn('error', self.cmd('set-display', key=key, value=value))
@@ -2177,6 +2625,11 @@ class NativeLauncher(unittest.TestCase):
         self.assertTrue(state['releaseIsSupport'])
         state=self.ui(ABOUT+',triangle,circle')
         self.assertEqual((state['releaseIsSupport'],state['focus']),(False,2))
+        # Square opens the game packer's page, on every start.
+        for i in range(2):
+            self.assertTrue(self.ui(ABOUT+',square')['releaseIsPacker'])
+        state=self.ui(ABOUT+',square,circle')
+        self.assertEqual((state['releaseIsPacker'],state['releaseIsSupport'],state['focus']),(False,False,2))
         # Exit is the last settings row; Circle leaves Settings instead.
         self.assertTrue(self.ui(SETTINGS+',up,cross')['exitRequested'])
         state=self.ui(SETTINGS+',up,circle')
@@ -2505,6 +2958,9 @@ class NativeLauncher(unittest.TestCase):
         self.assertGreater(state['releaseLines'],0)
         self.assertEqual(json.loads(prefs.read_text())['newsSeen'],VERSION_TAG)
         self.assertFalse(self.run_binary('--offer-news','1')['releaseIsNews'])
+        # Also when 0.7.5's news was seen: a beta is an update to an alpha.
+        prefs.write_text('{"homeView": "list", "welcomeSeen": true, "newsSeen": "v0.7.5-alpha"}')
+        self.assertTrue(self.run_binary('--offer-news','1')['releaseIsNews'])
         # A newer release found meanwhile shows after the news is closed.
         prefs.write_text('{"homeView": "list", "welcomeSeen": true}')
         newer=next_tag(VERSION_TAG)
@@ -2514,13 +2970,23 @@ class NativeLauncher(unittest.TestCase):
         state=self.run_binary('--offer-news','1','--release-fixture',fixture)
         self.assertTrue(state['releaseIsNews'])
         prefs.write_text('{"homeView": "list", "welcomeSeen": true}')
-        # Closing the news shows the support page once; the newer release
-        # waits behind it too.
+        # Closing the news shows the game packer's page, then the support
+        # page, once each; the newer release waits behind them too.
         state=self.run_binary('--offer-news','1','--release-fixture',fixture,'--actions','cross')
         self.assertFalse(state['releaseIsNews'])
-        self.assertTrue(state['releaseIsSupport'])
+        self.assertTrue(state['releaseIsPacker'])
+        # Pressing on at once does not skip the packer's page: it waits 3 s.
         prefs.write_text('{"homeView": "list", "welcomeSeen": true}')
-        state=self.run_binary('--offer-news','1','--release-fixture',fixture,'--actions','cross,cross')
+        state=self.run_binary('--offer-news','1','--release-fixture',fixture,'--actions','cross,cross,circle,cross')
+        self.assertTrue(state['releaseIsPacker'])
+        prefs.write_text('{"homeView": "list", "welcomeSeen": true}')
+        state=self.run_binary('--offer-news','1','--release-fixture',fixture,'--actions','cross,draw,cross')
+        self.assertFalse(state['releaseIsPacker'])
+        self.assertTrue(state['releaseIsSupport'])
+        state=self.run_binary('--offer-news','1')
+        self.assertFalse(state['releaseIsNews'] or state['releaseIsPacker'] or state['releaseIsSupport'])
+        prefs.write_text('{"homeView": "list", "welcomeSeen": true}')
+        state=self.run_binary('--offer-news','1','--release-fixture',fixture,'--actions','cross,draw,cross,cross')
         self.assertFalse(state['releaseIsSupport'])
         self.assertEqual(state['releaseTag'],newer)
         self.assertGreater(state['releaseLines'],0)

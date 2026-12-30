@@ -19,7 +19,7 @@ using PHYSFS_sint64=int64_t; using PHYSFS_uint64=uint64_t;
 struct PHYSFS_File;
 PHYSFS_sint64 PHYSFS_fileLength(PHYSFS_File*) { return 0; }
 int PHYSFS_setBuffer(PHYSFS_File*,PHYSFS_uint64) { return 1; }
-struct SDL_RWops { int64_t pos=0; bool stale=false,closed=false; };
+struct SDL_RWops { int64_t pos=0; bool stale=false,closed=false; int buffered=-1; };
 struct PHYSFS_Io {
  int version; void *opaque;
  int64_t (*read)(PHYSFS_Io*,void*,uint64_t);
@@ -42,6 +42,7 @@ int64_t SDL_RWseek(SDL_RWops *f,int64_t p,int mode) {
 }
 size_t SDL_RWread(SDL_RWops *f,void *out,size_t,size_t n) {
  if(f->stale)return 0;
+ if(f->buffered>=0){n=std::min<size_t>(n,f->buffered);f->stale=true;} // the rest was in a dead handle
  n=std::min<size_t>(n,8-f->pos); memcpy(out,"abcdefgh"+f->pos,n); f->pos+=n; return n;
 }
 int SDL_RWclose(SDL_RWops *f) { assert(!f->closed);f->closed=true;++closes;return 0; }
@@ -86,6 +87,11 @@ int main(int argc, char **argv) {
  assert(io->read(io,out,1)==-1 && !old->closed && files[opens-1].closed);
  failSeek=false;
  assert(io->read(io,out,2)==2 && !memcmp(out,"bc",2) && old->closed);
+ assert(io->seek(io,1)); ctx->ops->buffered=3; count=opens; // cut short after three bytes
+ assert(io->read(io,out,6)==6 && !memcmp(out,"bcdefg",6) && opens==count+1 && io->tell(io)==7);
+ assert(io->seek(io,1)); ctx->ops->buffered=3; failOpen=true;
+ assert(io->read(io,out,6)==3 && !memcmp(out,"bcd",3) && io->tell(io)==4); failOpen=false;
+ assert(io->read(io,out,2)==2 && !memcmp(out,"ef",2));
  count=opens; assert(!io->seek(io,UINT64_MAX) && opens==count);
  failSeek=true; assert(!io->duplicate(io)); failSeek=false;
  io->destroy(io); clone->destroy(clone);

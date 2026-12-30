@@ -5,6 +5,7 @@ require 'tmpdir'
 require 'fileutils'
 src = File.read(File.expand_path('../launcher/native_events.rb', __dir__), encoding: 'UTF-8')
 eval("module HardRPGNative\n#{src[/  module Norm.*?\n  end\n/m]}\nend")
+eval(src[/^module HardRPGKnownMethods.*?\n^end\n/m])
 module Graphics; def self.update; end; end
 module Kernel; private def rgss_main; end; end
 $RGSS_SCRIPTS = []

@@ -73,7 +73,7 @@ int main(int argc,char **argv) {
  return 0;
 }
 ''')
-flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng'], text=True).split()
+flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng', 'libwebp', 'libzstd'], text=True).split()
 shim = source/'deps/vendor/vita-sdl2-shim'
 subprocess.run(['cc','-std=c99','-g','-O1','-ffunction-sections','-fdata-sections','-fsanitize=address,undefined','-I'+str(shim/'include/SDL2'),'-I'+str(shim/'include'),str(root/'jpeg-check.c'),str(shim/'src/SDL_vita_stubs.c'),'-Wl,--gc-sections','-lm',*flags,'-o',str(root/'jpeg-check')],check=True)
 subprocess.run([str(root/'jpeg-check'), str(root/'red.png'), str(root/'red.jpg')],check=True)
