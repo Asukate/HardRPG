@@ -118,6 +118,10 @@ HardRPG 会列出 ZIP 游戏，但不会解压：在 Vita 上即使是小游戏�
 更多细节：[游戏库与设置](../../launcher/README.md)（英文）。
 
 <a id="rtp-only-if-a-game-needs-it"></a>
+### 缩小游戏（可选）
+
+[Game Packer](https://asukate.github.io/HardRPG/packer/) 在浏览器中缩小你自己的游戏。**网页打不开？** 可以在电脑上运行同一个工具：在[项目页面](https://github.com/Asukate/HardRPG)点击 **Code** → **Download ZIP**，解压后打开 `tools/packer` 文件夹。Windows 双击 `start-windows.bat`；Linux 或 Mac 运行 `./start-linux.sh`（需要 Python 3）。
+
 ### RTP（仅当游戏需要时）
 
 有些游戏不包含 RPG Maker 的标准图像和声音，而是要求单独安装对应引擎的 **RTP**

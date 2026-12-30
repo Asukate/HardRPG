@@ -119,6 +119,21 @@ game already unpacked by an earlier HardRPG still plays.
 
 More detail: [library and settings](launcher/README.md).
 
+### Make games smaller (optional)
+
+The [Game Packer](https://asukate.github.io/HardRPG/packer/) makes your own
+RPG Maker games smaller for the Vita, in your browser. **Page not opening?**
+Run the same packer on your computer, no internet needed:
+
+1. At the top of the [project page](https://github.com/Asukate/HardRPG), press
+   **Code**, then **Download ZIP**, and unzip it.
+2. Open the `tools/packer` folder.
+3. **Windows:** double-click `start-windows.bat`. Nothing to install. If
+   Windows shows a warning, press **More info**, then **Run anyway**.
+   **Linux or Mac:** run `./start-linux.sh` in a terminal. It needs Python 3.
+
+Your browser opens the packer. Keep the starter's window open while you pack.
+
 ### RTP (only if a game needs it)
 
 Some games don't include RPG Maker's standard graphics and sounds, and expect

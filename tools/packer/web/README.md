@@ -3,6 +3,7 @@
 A static page that packs RPG Maker games for HardRPG inside the browser. Nothing is uploaded: the page's
 Content-Security-Policy only allows its own files.
 
+- On your own computer: `../start-windows.bat` (nothing to install) or `../start-linux.sh` (Python 3; also for a Mac).
 - Start: `tools/packer/web/serve.sh`, then open <http://localhost:8790/>. Any static host works, also under a sub-path.
 - `rules.js`, `formats.js`: the rules and file formats of `../hrpack.py`. A change there belongs here too;
   `tests/packer/web.sh` compares the output of both, file by file.

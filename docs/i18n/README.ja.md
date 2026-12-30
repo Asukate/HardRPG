@@ -126,6 +126,10 @@ ZIP ゲームは、そのまま遊べます。
 詳しくは [ライブラリと設定](../../launcher/README.md)（英語）をご覧ください。
 
 <a id="rtp-only-if-a-game-needs-it"></a>
+### ゲームを小さくする（任意）
+
+[Game Packer](https://asukate.github.io/HardRPG/packer/) は、手持ちのゲームをブラウザで小さくします。**ページが開かないときは**、同じものをパソコンで動かせます。[プロジェクトのページ](https://github.com/Asukate/HardRPG)で **Code** → **Download ZIP** を選んで展開し、`tools/packer` フォルダーを開きます。Windows は `start-windows.bat` をダブルクリック、Linux と Mac は `./start-linux.sh` を実行します（Python 3 が必要）。
+
 ### RTP（必要なゲームのみ）
 
 ゲームによっては、RPGツクール標準の画像や音楽を同梱せず、エンジンごとの **RTP**

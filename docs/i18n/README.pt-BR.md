@@ -124,6 +124,15 @@ funcionando.
 Mais detalhes: [biblioteca e ajustes](../../launcher/README.md) (em inglês).
 
 <a id="rtp-only-if-a-game-needs-it"></a>
+### Deixe os jogos menores (opcional)
+
+O [Game Packer](https://asukate.github.io/HardRPG/packer/) reduz os seus
+próprios jogos no navegador. **A página não abre?** Use o mesmo programa no
+seu computador: na [página do projeto](https://github.com/Asukate/HardRPG),
+clique em **Code** e **Download ZIP**, descompacte e abra a pasta
+`tools/packer`. No Windows, clique duas vezes em `start-windows.bat`; no Linux
+ou Mac, execute `./start-linux.sh` (precisa do Python 3).
+
 ### RTP (só se um jogo precisar)
 
 Alguns jogos não incluem os gráficos e sons padrão do RPG Maker e esperam que o **RTP**
