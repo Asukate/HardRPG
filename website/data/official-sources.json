@@ -1,0 +1,11 @@
+{
+  "pokemon-uranium": [{ "store": "Official Discord", "url": "https://discord.gg/uranium" }, { "store": "Official site", "url": "https://www.pokemonuranium.org/" }],
+  "pokemon-infinite-fusion": [{ "store": "Official Discord", "url": "https://discord.gg/infinitefusion" }, { "store": "Official subreddit", "url": "https://www.reddit.com/r/PokemonInfiniteFusion/" }],
+  "pokemon-insurgence": [{ "store": "Official site", "url": "https://p-insurgence.com/" }],
+  "pokemon-reborn": [{ "store": "Official site", "url": "https://www.rebornevo.com/" }],
+  "pokemon-rejuvenation": [{ "store": "Official site", "url": "https://www.rebornevo.com/rejuvenation/" }],
+  "pokemon-desolation": [{ "store": "Official site", "url": "https://www.rebornevo.com/" }],
+  "pokemon-xenoverse": [{ "store": "WeedleTeam's thread on Eevee Expo", "url": "https://eeveeexpo.com/xenoverse/" }],
+  "pokemon-iberia": [{ "store": "Official site", "url": "https://ericlostie.vercel.app/" }, { "store": "Eric Lostie on X", "url": "https://x.com/Eric_Lostie" }],
+  "pokemon-nova": [{ "store": "PhionGames, its makers", "url": "https://phiongames.blogspot.com/" }]
+}

@@ -1,0 +1,1038 @@
+{
+ "alice-in-the-nightmare-land": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2583430/"
+   }
+  ]
+ },
+ "amalie": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://aletiune.itch.io/amalie"
+   }
+  ],
+  "notes": "Player report: Visual issues (areas are darker than on PC), extreme slow down from any event, otherwise fullspeed when walking",
+  "version": "0.7.5"
+ },
+ "arias-story": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://lydiabluebell.itch.io/arias-story"
+   }
+  ]
+ },
+ "ayakashi-akashi": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/ayakashi.htm"
+   }
+  ],
+  "notes": "Player report: Doesnt work past main menu, hangs, no crash/error",
+  "version": "0.7.5"
+ },
+ "beary-the-hatchet": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://mokadevs.itch.io/beary-the-hatchet"
+   }
+  ],
+  "notes": "Player report: Blackscreen after spooktober splash",
+  "version": "0.7.5"
+ },
+ "bevels-painting": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/bevelspainting.htm"
+   }
+  ],
+  "notes": "Player report: Text is missing entirely",
+  "version": "0.7.5"
+ },
+ "black-souls": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/3755860/"
+   }
+  ]
+ },
+ "black-souls-ii": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/3855540/"
+   }
+  ]
+ },
+ "blank-dream": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/blankdream.htm"
+   }
+  ]
+ },
+ "brutal-complex": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://brutalvap.itch.io/brutal-complex-ver-japanese"
+   }
+  ],
+  "notes": "Player report: Boots, hangs often, becomes unplayable after 5 minutes. Audio issues. No crash/error",
+  "version": "0.7.5"
+ },
+ "capellas-promise": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/capella.htm"
+   }
+  ],
+  "notes": "Player report: Runs in slow motion despite being smooth",
+  "version": "0.7.5"
+ },
+ "cat-in-the-box": {
+  "links": [
+   {
+    "store": "RPGMaker.net",
+    "url": "https://rpgmaker.net/games/11555/"
+   },
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1257410/"
+   }
+  ]
+ },
+ "claroscuro-definitive-demo": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://ximsol182.itch.io/claroscuro"
+   }
+  ],
+  "notes": "Player report: Crash during intro sequence",
+  "version": "0.7.5"
+ },
+ "clinical-trial": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://homieshouse.itch.io/clinical-trial"
+   }
+  ]
+ },
+ "country-girl-keiko": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1065940/"
+   }
+  ]
+ },
+ "cradle-of-nightmare": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/3469850/"
+   }
+  ]
+ },
+ "dark-hero-party": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1015790/"
+   }
+  ]
+ },
+ "dearest-lucy": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://kazurpg.itch.io/dearest-lucy"
+   }
+  ]
+ },
+ "demons-roots": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1933660/"
+   }
+  ]
+ },
+ "desecration-of-wings": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/793450/"
+   }
+  ]
+ },
+ "didnapper": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://didgames.itch.io/didnapper-1"
+   }
+  ]
+ },
+ "divina-comoedia": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://lapithai.itch.io/vestibulum"
+   }
+  ],
+  "notes": "Player report: Intro is fine, runs really slow after the intro",
+  "version": "0.7.5"
+ },
+ "dont-let-it-out": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://smilestrawbunny.itch.io/dont-let-it-out"
+   }
+  ],
+  "notes": "Player report: Runs really slow, hangs after a few touchscreen inputs",
+  "version": "0.7.5"
+ },
+ "dwellers-empty-path": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://tuyoki.itch.io/dwellers-empty-path"
+   }
+  ],
+  "notes": "Player report: Visual glitches during map scroll, extreme slow downs",
+  "version": "0.7.5"
+ },
+ "escaped-chasm": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://tuyoki.itch.io/escaped-chasm"
+   }
+  ]
+ },
+ "etcetera": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://slitherbop.itch.io/etcetera"
+   }
+  ],
+  "notes": "Player report: Corrupt text",
+  "version": "0.7.5"
+ },
+ "fallen-princess-lucia": {
+  "notes": "Player report: Appears to be an utter mess of bugs. 1. The title screen is off-center, tucked up in the top left corner; however, you can still see the menu to select an option, except... 2. All menus do not accurately show what option you have highlighted. The highlight stays on the first option. You can still move to a different …",
+  "version": "0.7.5"
+ },
+ "fear-hunger": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1002300/"
+   }
+  ]
+ },
+ "fear-hunger-2-termina": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2171440/"
+   }
+  ]
+ },
+ "felvidek": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2299900/"
+   }
+  ]
+ },
+ "finding-paradise": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/337340/"
+   }
+  ]
+ },
+ "ghost-six": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://maduzu.itch.io/ghost-six"
+   }
+  ],
+  "notes": "Player report: Crash during intro sequence, slow performance",
+  "version": "0.7.5"
+ },
+ "good-morgan-eve": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://bergmite.itch.io/good-morgan-eve"
+   }
+  ],
+  "notes": "Player report: Slow performance, visuals not consistent with PC (no blur when menu is brought up)",
+  "version": "0.7.5"
+ },
+ "hako-and-mewo": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://inuu104.itch.io/hako-and-mewo"
+   }
+  ]
+ },
+ "harem-in-another-world": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2419800/"
+   }
+  ],
+  "notes": "Player report: Crash after a long loading after press new game in the title screen. Error log attached below.",
+  "version": "0.7.5"
+ },
+ "hazumi-and-the-pregnation": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1136330/"
+   }
+  ]
+ },
+ "heart-knots": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://starwingsakura.itch.io/heartknots"
+   }
+  ]
+ },
+ "heaven-for-death": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://yiminghack.itch.io/heaven-for-death"
+   }
+  ],
+  "notes": "Player report: Crash after dialogue with npc in the beginning of the game",
+  "version": "0.7.5"
+ },
+ "hello-charlotte-ep1": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://etherane.itch.io/hello-charlotte-ep1"
+   }
+  ]
+ },
+ "hello-charlotte-ep2-requiem-aeternam-deo": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/557630/"
+   }
+  ]
+ },
+ "hello-charlotte-ep3-childhoods-end": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/760890/"
+   }
+  ]
+ },
+ "hello-hell-o": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://www.vgperson.com/games/hellohello.htm"
+   }
+  ]
+ },
+ "hero-daughter": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/heroanddaughter.htm"
+   }
+  ]
+ },
+ "hidden-by-the-whales": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://jukarts.itch.io/hidden-by-the-whales"
+   }
+  ]
+ },
+ "human-construction-site": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://faesu.itch.io/humanconstructionsite"
+   }
+  ],
+  "notes": "Player report: Boots but cant reach main menu, black screen, no crash/error",
+  "version": "0.7.5"
+ },
+ "hylics": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/397740/"
+   }
+  ]
+ },
+ "ib": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/ib.htm"
+   }
+  ]
+ },
+ "idol-of-fear": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://suspain.itch.io/idol-of-fear"
+   }
+  ]
+ },
+ "impostor-factory": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1182620/"
+   }
+  ],
+  "notes": "Player report: Crashes on startup.",
+  "version": "0.7.5"
+ },
+ "in-stars-and-time": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1677310/"
+   }
+  ],
+  "notes": "Player report: Title screen doesn't display a menu, causing a softlock. Crash on trying to exit to library, with the error report cut off.",
+  "version": "0.7.5"
+ },
+ "it-moves": {
+  "links": [
+   {
+    "store": "RPGMaker.net",
+    "url": "https://rpgmaker.net/games/6022/"
+   },
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1028930/"
+   }
+  ]
+ },
+ "its-not-me-its-my-basement": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://arcadekitten.itch.io/its-not-me-its-my-basement"
+   }
+  ]
+ },
+ "its-our-revolution": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/ourrevolution.htm"
+   }
+  ]
+ },
+ "jimmy-and-the-pulsating-mass": {
+  "links": [
+   {
+    "store": "RPGMaker.net",
+    "url": "https://rpgmaker.net/games/7503/"
+   },
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/706560/"
+   }
+  ]
+ },
+ "kana-exe": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://hatoge.itch.io/kanaexe"
+   }
+  ],
+  "notes": "Player report: 10 minutes, main menu is bugged. Some assets load slow",
+  "version": "0.7.5"
+ },
+ "karryns-prison": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1619750/"
+   }
+  ]
+ },
+ "kinoko-nun": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://totally-a-mokoi.itch.io/kinoko-nun-en"
+   }
+  ]
+ },
+ "liar-jeannie-in-crucifix-kingdom": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/liarjeannie.htm"
+   }
+  ],
+  "notes": "Player report: Crash after pressing new game",
+  "version": "0.7.5"
+ },
+ "lisa-the-joyful": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/379310/"
+   }
+  ]
+ },
+ "lisa-the-painful": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/335670/"
+   }
+  ]
+ },
+ "little-red-memories": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://smilestrawbunny.itch.io/littleredmemories"
+   }
+  ],
+  "notes": "Player report: Extreme slowdowns during gameplay, runs fine while in menus",
+  "version": "0.7.5"
+ },
+ "lonarpg": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://eccma417.itch.io/lonarpg"
+   }
+  ]
+ },
+ "lonely-silver-rose": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://laceeakane.itch.io/lonely-silver-rose"
+   }
+  ],
+  "notes": "Player report: Boots into main menu, crashes after any input",
+  "version": "0.7.5"
+ },
+ "lonely-wolf-treat-the-complete-series": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://nomnomnami.itch.io/treat-complete"
+   }
+  ]
+ },
+ "look-outside": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/3373660/"
+   }
+  ]
+ },
+ "magical-girl-konoha": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2529520/"
+   }
+  ],
+  "notes": "Player report: 1. On the title screen, there are supposed to be small floating orbs on the screen. However, there are squares overlapping the orbs, so it mostly looks like there's a bunch of small floating squares instead. This effect happens in the introduction scene, as well. 2. Upon starting a new game, choosing to skip the …",
+  "version": "0.7.5"
+ },
+ "mario-the-music-box": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://teamari.itch.io/mario-the-music-box"
+   }
+  ]
+ },
+ "married-in-red": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://racheldrawsthis.itch.io/married-in-red"
+   }
+  ],
+  "notes": "Player report: 10 minutes, cant open todo list thats mouse only, seems like it needs a drag touchscreen input",
+  "version": "0.7.5"
+ },
+ "me-when-she-demo": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://yochita.itch.io/me-when-she-demo"
+   }
+  ],
+  "notes": "Player report: Crash after pressing new game",
+  "version": "0.7.5"
+ },
+ "meltys-quest": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/723090/"
+   }
+  ],
+  "notes": "Player report: You can open the menu without problem, but trying to close the menu softlocks the game. Trying to use the side menu to exit to the library while softlocked causes a crash. Additional testing shows that using the crash recovery quick save to load the game causes the menu to close normally. Loading a save normally …",
+  "version": "0.7.5"
+ },
+ "midnight-train": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://lydiabluebell.itch.io/midnight-train"
+   }
+  ]
+ },
+ "mira-and-the-mysteries-of-alchemy": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1328920/"
+   }
+  ]
+ },
+ "missing": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://c2phos.itch.io/missing"
+   }
+  ]
+ },
+ "mogeko-castle": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://funamusea.itch.io/mogeko-castle"
+   }
+  ]
+ },
+ "monster-girl-quest-paradox": {
+  "notes": "Player report: Runs fine on pc, on vita there is music playing while the game is selected on the menu. But when you try to run it, it goes black for a while and then crashes",
+  "version": "0.7.5"
+ },
+ "moonlight-ghost": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/moonlightghost.htm"
+   }
+  ]
+ },
+ "noelle-does-her-best": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1724320/"
+   }
+  ]
+ },
+ "omori": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1150690/"
+   }
+  ],
+  "notes": "Player report: Title.",
+  "version": "0.7.5"
+ },
+ "once-ever-after": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/951860/"
+   }
+  ],
+  "notes": "Player report: A lot of out of memory errors",
+  "version": "0.7.5"
+ },
+ "one-way-lane-demo": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://0newaylane.itch.io/one-way-lane"
+   }
+  ],
+  "notes": "Player report: Slow performance during intro. Custom font game uses didnt load, instead default is used (inconsistent with PC)",
+  "version": "0.7.5"
+ },
+ "paletta": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://cosmic-latte-games.itch.io/paletta"
+   }
+  ]
+ },
+ "pocket-mirror": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://astralshiftpro.itch.io/pocket-mirror"
+   }
+  ]
+ },
+ "pokemon-naughty-version": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://zozoxx.itch.io/pkmn-naughty"
+   }
+  ],
+  "notes": "Player report: 30 minutes, slow performance",
+  "version": "0.7.5"
+ },
+ "princess-of-zeven": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1040510/"
+   }
+  ]
+ },
+ "re-kinder": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/rekinder.htm"
+   }
+  ],
+  "notes": "Player report: Plays, various visual bugs related to alignment. Audio bug, infinitely hanging notes which results in audio dropping out",
+  "version": "0.7.5"
+ },
+ "ricoche": {
+  "notes": "Player report: The title screen loads, and you can load a save without problems, but attempting to start a new game causes the game to softlock on a black screen. Using the side menu to exit while in this softlock causes a crash. The error report on the crash is weirdly cut off in the middle.",
+  "version": "0.7.5"
+ },
+ "sai": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://catowo.itch.io/sai"
+   }
+  ]
+ },
+ "saihate-station": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/3486670/"
+   }
+  ]
+ },
+ "sheryl-the-alchemist-of-the-island-ruins": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2787300/"
+   }
+  ]
+ },
+ "shtdn": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://maduzu.itch.io/shtdn"
+   }
+  ],
+  "notes": "Player report: Choppy/stuttery performance",
+  "version": "0.7.5"
+ },
+ "silver-thread-deux": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://spicaze.itch.io/silver-thread-deux"
+   }
+  ],
+  "notes": "Player report: Missing visual effects in the intro compared to PC, slow performance",
+  "version": "0.7.5"
+ },
+ "snowmans-miracle": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://noreemii.itch.io/snowman-s-miracle"
+   }
+  ],
+  "notes": "Player report: Opens but cant reach main menu, black screen, no crash/error",
+  "version": "0.7.5"
+ },
+ "succubus-farm": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/1455220/"
+   }
+  ]
+ },
+ "summer-memories": {
+  "notes": "Player report: The game launches successfully and displays the main menu. However, the mouse cursor does not appear, even after configuring the right stick as a mouse pointer in HardRPG. As a result, I cannot interact with the menu or start the game. The main menu is displayed correctly, with no visible graphical glitches or …",
+  "version": "0.7.0"
+ },
+ "the-black-guards-of-odom": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2687990/"
+   }
+  ]
+ },
+ "the-coffin-of-andy-and-leyley": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2378900/"
+   }
+  ]
+ },
+ "the-deed": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/420740/"
+   }
+  ],
+  "notes": "Player report: Both games crash on boot. The Deed II (RPG Maker MV) runs pretty well, but it takes a while to boot, and the intro cutscene is extremely slow. Hope that helps",
+  "version": "0.7.5"
+ },
+ "the-deed-dynasty": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/460960/"
+   }
+  ],
+  "notes": "Player report: Both games crash on boot. The Deed II (RPG Maker MV) runs pretty well, but it takes a while to boot, and the intro cutscene is extremely slow. Hope that helps",
+  "version": "0.7.5"
+ },
+ "the-endless-empty": {
+  "links": [
+   {
+    "store": "RPGMaker.net",
+    "url": "https://rpgmaker.net/games/9949/"
+   },
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/959410/"
+   }
+  ]
+ },
+ "the-last-sovereign": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/951830/"
+   }
+  ]
+ },
+ "the-never-ending-sleepover": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://danananproject.itch.io/the-never-ending-sleepover"
+   }
+  ]
+ },
+ "the-shell-of-permafrost": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://rabbitongames.itch.io/permafrost"
+   }
+  ]
+ },
+ "the-witchs-house": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/witchhouse.htm"
+   }
+  ]
+ },
+ "to-the-moon": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/206440/"
+   }
+  ]
+ },
+ "toga": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://kikaba.itch.io/toga"
+   }
+  ],
+  "notes": "Player report: Very slow performance despite simple visuals",
+  "version": "0.7.5"
+ },
+ "trench-face": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/3894170/"
+   }
+  ]
+ },
+ "twin-skeletons-at-the-sacrificial-festival": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://stitchgirlechox.itch.io/twin-skeletons-at-the-sacrificial-festival"
+   }
+  ]
+ },
+ "violated-princess": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/3632530/"
+   }
+  ],
+  "notes": "Player report: The game runs out of memory (reaches heap limit) before reaching the title screen.",
+  "version": "0.7.5"
+ },
+ "vorlorn": {
+  "links": [
+   {
+    "store": "RPGMaker.net",
+    "url": "https://rpgmaker.net/games/5288/"
+   }
+  ]
+ },
+ "weird-and-unfortunate-things-are-happening": {
+  "links": [
+   {
+    "store": "RPGMaker.net",
+    "url": "https://rpgmaker.net/games/8394/"
+   },
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2274410/"
+   }
+  ],
+  "notes": "Player report: Crashes shortly into starting a new game, when the first dialogue box is opened. Adding the game's fonts to HardRPG's font library doesn't help.",
+  "version": "0.7.5"
+ },
+ "wheres-juniper": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://bergmite.itch.io/wheres-juniper"
+   }
+  ],
+  "notes": "Player report: Slow performance, gives error code if you exit the game",
+  "version": "0.7.5"
+ },
+ "whispering-dream": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://memonote.itch.io/whisperingdream"
+   }
+  ],
+  "notes": "Player report: Big performance drop when in room with npc",
+  "version": "0.7.5"
+ },
+ "winter-memories": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/2495450/"
+   }
+  ]
+ },
+ "wireland": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://rambamboo.itch.io/wireland"
+   }
+  ],
+  "notes": "Player report: No music during intro cutscene",
+  "version": "0.7.5"
+ },
+ "yes-the-queen-is-the-best": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/queenisbest.htm"
+   }
+  ],
+  "notes": "Player report: Gets to main menu, hangs after, no crash/error",
+  "version": "0.7.5"
+ },
+ "yesterdays-meat": {
+  "links": [
+   {
+    "store": "itch.io",
+    "url": "https://mogegames.itch.io/yesterdaysmeat"
+   }
+  ],
+  "notes": "Player report: Big performance slowdown after first intro scene, which gradually becomes worse through the second scene, until game is unplayable",
+  "version": "0.7.5"
+ },
+ "your-turn-to-die": {
+  "links": [
+   {
+    "store": "vgperson",
+    "url": "https://vgperson.com/games/yourturntodie/"
+   }
+  ]
+ },
+ "yume-nikki": {
+  "links": [
+   {
+    "store": "Steam",
+    "url": "https://store.steampowered.com/app/650700/"
+   }
+  ]
+ }
+}

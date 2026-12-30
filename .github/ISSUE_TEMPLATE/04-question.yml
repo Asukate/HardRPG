@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        The [README](https://github.com/Asukate/mkxp-z-vita#readme) covers installation, controls, saves, and error reports. Use Bug report for something that is broken, or Feature request for an improvement.
+        The [README](https://github.com/Asukate/HardRPG#readme) covers installation, controls, saves, and error reports. Use Bug report for something that is broken, or Feature request for an improvement.
   - type: textarea
     id: question
     attributes:

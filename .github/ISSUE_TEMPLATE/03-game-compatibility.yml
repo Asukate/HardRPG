@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Reports help grow the [compatibility list](https://github.com/Asukate/mkxp-z-vita/blob/master/docs/COMPATIBILITY.md). Include what you actually played: reaching the title screen, playing part of the game, and finishing it are different results. For a specific reproducible problem, use Bug report.
+        Reports help grow the [compatibility list](https://github.com/Asukate/HardRPG/blob/master/docs/COMPATIBILITY.md). Include what you actually played: reaching the title screen, playing part of the game, and finishing it are different results. For a specific reproducible problem, use Bug report.
   - type: input
     id: game
     attributes:
@@ -19,7 +19,7 @@ body:
     id: version
     attributes:
       label: HardRPG version
-      placeholder: "For example: 0.7.5 Alpha"
+      placeholder: "For example: 0.8.0 Beta"
     validations:
       required: true
   - type: dropdown

@@ -9,6 +9,8 @@ on:
       - 'LICENSES/**'
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/FUNDING.yml'
+      - '.github/workflows/pages.yml'
+      - 'website/**'
   pull_request:
     paths-ignore:
       - '**.md'
@@ -16,6 +18,8 @@ on:
       - 'LICENSES/**'
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/FUNDING.yml'
+      - '.github/workflows/pages.yml'
+      - 'website/**'
   workflow_dispatch:
 
 permissions:

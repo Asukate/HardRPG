@@ -1,0 +1,80 @@
+<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>Tutorial stage</title>
+<style>
+@font-face { font-family: Rajdhani; src: url(/packer/rajdhani.ttf); }
+* { box-sizing: border-box; margin: 0; }
+body { width: 1280px; height: 720px; overflow: hidden; background: #000; color: #fff; font: 700 44px/1 Rajdhani; }
+body.tall { width: 720px; height: 940px; }
+#head { position: absolute; inset: 0 0 auto; height: 88px; display: flex; align-items: center; gap: 20px; padding: 0 26px; background: #141416; border-bottom: 3px solid #e0233f; }
+.tall #head { height: 110px; gap: 16px; padding: 0 20px; font-size: 40px; }
+#n { flex: none; width: 58px; height: 58px; display: grid; place-content: center; background: #e0233f; }
+#dots { margin-left: auto; display: flex; gap: 8px; } #dots i { width: 14px; height: 14px; background: #3f3f46; } #dots i.on { background: #e0233f; }
+#scene { position: absolute; left: 0; top: 88px; width: 1280px; height: 632px; overflow: hidden; }
+.tall #scene { top: 110px; width: 720px; height: 830px; }
+#scene > * { position: absolute; }
+.full { inset: 0; width: 100%; height: 100%; }
+.ring { border: 7px solid #fff; outline: 4px solid #e0233f; }
+.key { width: 118px; height: 118px; border: 7px solid #d4d4d8; border-radius: 50%; display: grid; place-content: center; background: #17171a; }
+.key svg { width: 58px; height: 58px; }
+#tap { border: 6px solid #fff; border-radius: 50%; }
+#pointer { width: 64px; height: 84px; filter: drop-shadow(3px 4px 3px #000); }
+</style>
+<div id="head"><span id="n"></span><span id="say"></span><span id="dots"></span></div><div id="scene"></div>
+<script type="module">
+const kind = new URLSearchParams(location.search).get("kind"), tall = kind === "pack-phone"; document.body.classList.toggle("tall", tall);
+const rects = await fetch("rects.json").then((r) => r.json()), $ = (id) => document.getElementById(id), scene = $("scene"), W = tall ? 720 : 1280, H = tall ? 830 : 632;
+const img = (src, box) => `<img src="${src}" ${box ? `style="left:${box[0]}px;top:${box[1]}px;width:${box[2]}px;height:${box[3]}px"` : 'class="full"'}>`;
+const at = (x, y, more = "") => `style="left:${x}px;top:${y}px;${more}"`;
+const ring = (r, t, round = 0) => { const g = 8 + 7 * Math.abs(Math.sin(t * 4)); return `<div class="ring" ${at(r[0] - g, r[1] - g, `width:${r[2] + 2 * g}px;height:${r[3] + 2 * g}px;border-radius:${round}`)}></div>`; };
+const ease = (p) => { p = Math.min(1, Math.max(0, p)); return p * p * (3 - 2 * p); }, mix = (a, b, p) => a + (b - a) * ease(p);
+const px = (r) => [r[0] * W, r[1] * H, r[2] * W, r[3] * H], mid = (r) => [r[0] + r[2] / 2, r[1] + r[3] / 2];
+// An arrow for the mouse, a finger for touch; it presses at `hit` seconds.
+const pointer = (from, to, t, hit, finger = tall) => {
+  const p = (t - .3) / (hit - .5), x = mix(from[0], to[0], p), y = mix(from[1], to[1], p), d = t - hit, s = d > 0 && d < .2 ? .82 : 1;
+  const wave = d > 0 && d < .5 ? `<div id="tap" ${at(x - 90 * d - 14, y - 90 * d - 14, `width:${180 * d + 28}px;height:${180 * d + 28}px;opacity:${1 - 2 * d}`)}></div>` : "";
+  return wave + (finger ? `<svg id="pointer" viewBox="0 0 32 42" ${at(x - 30 * s, y - 4, `width:${92 * s}px;height:${120 * s}px`)}><path d="M8 21V5a4 4 0 0 1 8 0v11l9 2q5 1 5 6v7q0 9-9 9h-4q-5 0-8-4L2 27q-2-4 1-5 2-1 5 3z" fill="#fff" stroke="#000" stroke-width="2"/></svg>`
+    : `<svg id="pointer" viewBox="0 0 32 42" ${at(x, y, `width:${64 * s}px;height:${84 * s}px`)}><path d="M2 2v31l8-7 5 13 6-3-5-12h11z" fill="#fff" stroke="#000" stroke-width="2.5"/></svg>`);
+};
+// Real screens of HardRPG on the Vita. Upright there is no room for the whole console: the screen, and below it the button to press.
+const screen = tall ? [0, 110, 720, 408] : [285.5, 82, 751.5, 426.5], cross = [301, 612, 118, 118], button = { x: [1124, 241, 72, 72], t: [1124, 138, 72, 72] };
+const sign = { x: '<path d="M4 4 20 20M20 4 4 20" stroke="#8fb4ee"/>', t: '<path d="M12 3 22 21H2z" stroke="#5fd0a8"/>' };
+const key = (what, r) => tall ? `<div class="key" ${at(r[0], r[1])}><svg viewBox="0 0 24 24" fill="none" stroke-width="3">${sign[what]}</svg></div>` : "";
+const vita = (inside, press, t = 0, what = "x") => { const at_ = tall ? cross : button[what]; return (tall ? "" : img("/site/app/tour.webp", [40, 37, 1240, 560])) + inside + (press ? key(what, at_) + ring(at_, t, "50%") : "") + (press && t > press && t < press + .22 ? `<div ${at(at_[0], at_[1], `width:${at_[2]}px;height:${at_[3]}px;border-radius:50%;background:#e0233fcc`)}></div>` : ""); };
+const launch = (file) => img(file, screen);
+const [sx, sy, sw, sh] = screen;
+const page = (name, target) => (t) => { const r = target && px(rects[name]); return img(`${name}.png`) + (r ? ring(r, t) + pointer([W * .8, H * .95], mid(r), t, 1.7) : ""); };
+// The Vita has no mouse: buttons get a ring, and the start of an app is one touch.
+const tapAt = (x, y, t, hit) => { const d = t - hit; return d > 0 && d < .6 ? `<div id="tap" ${at(x - 80 * d - 20, y - 80 * d - 20, `width:${160 * d + 40}px;height:${160 * d + 40}px;opacity:${1 - 1.6 * d}`)}></div>` : ""; };
+const gate = [sx + sw * 340 / 960, sy + sh * 300 / 544, sw * 280 / 960, sh * 158 / 544];
+const open = (t) => vita(launch("live.png")) + ring(gate, t) + tapAt(...mid(gate), t, .9);
+const real = (file, press, what) => (t) => vita(launch(file), press, t, what);
+const both = (one, two, first, second, turn, w1 = "x", w2 = "x") => (t) => t < turn ? vita(launch(one), first, t, w1) : vita(launch(two), second, t, w2);
+const windows = (from, to, item, drop) => (t) => { const p = (t - .7) / 1.3; return img(t < 2.2 ? from : to) + ring(t < 2.2 ? item : drop, t) + (t < 2.2 ? pointer([item[0] + 60, item[1] + 220], [mix(item[0] + item[2] / 2, drop[0] + 80, p), mix(item[1] + item[3] / 2, drop[1] + 20, p)], t < .7 ? t * 1.3 : 9, .9) : ""); };
+const dialog = (file, item, button) => (t) => { const k = 1.3, x = (1280 - 624 * k) / 2, y = 10, on = (r) => [x + r[0] * k, y + r[1] * k, r[2] * k, r[3] * k], a = on(item), b = on(button);
+  return `<div class="full" style="background:#101013"></div>` + img(file, [x, y, 624 * k, 470 * k]) + (t > 1.3 ? ring(b, t) + pointer(mid(a), mid(b), t - 1.1, 1.2) : ring(a, t) + pointer([1000, 560], mid(a), t, 1.1)); };
+const usb = (t) => vita(launch("s-vpk0.png")) + ring([1078, 466, 60, 30], t, "20px");
+const pickRow = [168, 203, 120, 24], pickButton = [398, 431, 108, 26], saveIcon = [472, 126, 78, 64];
+const end = [[1.6, "Open HardRPG", open], [2.8, "Pick your game", (t) => vita(launch(`l${Math.min(5, Math.floor(t / .28))}.png`), t > 1.6 && 2.4, t)], [1.7, "Play", real("l6.png", 1.2)], [2.6, "Have fun!", (t) => vita(launch("playing.png")) + (t < .5 ? `<div ${at(sx, sy, `width:${sw}px;height:${sh}px;background:#000;opacity:${1 - 2 * t}`)}></div>` : "")]];
+const work = (k) => (t) => img(t < 2.2 ? `${k}-work${1 + Math.min(rects[k + "Steps"] - 1, Math.floor(t / 2.2 * rects[k + "Steps"]))}.png` : `${k}-done.png`);
+// The packed ZIP on the Vita
+const unzip = [[2.4, "Copy it to the Vita, open it", real("s-zip.png", 1.4)], [2.6, "Copy the folder", both("s-inzip.png", "s-menu.png", .8, 2, 1.2, "t", "x")],
+    [3.2, "Paste it in games", (t) => t < 2.4 ? both("s-games.png", "s-paste.png", .8, 1.9, 1.2, "t", "x")(t) : vita(launch("s-pasted.png"))]];
+const plays = {
+  "pack-pc": [[2.2, "Open the Game Packer", page("pc-open", true)], [2.8, "Choose the game folder", dialog("w-pick.png", pickRow, pickButton)], [2.2, "Choose where to save", page("pc-game", true)], [2.8, "Pick any folder", dialog("w-save.png", saveIcon, pickButton)],
+    [3.4, "Wait until it is ready", work("pc")], [3.4, "Copy the new folder to the Vita", windows("w-c.png", "w-c2.png", [181, 150, 74, 82], [822, 150, 74, 82])], ...end],
+  "pack-zip": [[2.2, "Open the Game Packer", page("zip-open", true)], [2.8, "Choose the game folder", dialog("w-pick.png", pickRow, pickButton)], [2.2, "Pack it", page("zip-game", true)], [3.4, "Wait until it is ready", work("zip")], [2.2, "Save the ZIP", page("zip-done", true)], ...unzip, ...end],
+  "pack-phone": [[2.2, "Open the Game Packer", page("phone-open", true)], [2.2, "Choose the ZIP and start", page("phone-game", true)], [3.2, "Wait. Keep the page open", work("phone")], [2.2, "Save the ZIP", page("phone-done", true)], ...unzip, ...end],
+  "install": [[2.6, "Download the VPK from GitHub", (t) => { const r = [87, 374, 138, 26]; return img("gh.png") + ring(r, t) + pointer([700, 560], mid(r), t, 1.7); }],
+    [2.4, "VitaShell: press Select", usb], [3.4, "Copy the VPK to the Vita", windows("w-a.png", "w-a2.png", [180, 202, 260, 26], [820, 398, 260, 26])],
+    [2.2, "Open the VPK", real("s-vpk.png", 1.3)], [2.8, "Install it", (t) => t < 1.5 ? vita(launch("s-ask.png"), .9, t) : vita(launch("s-installing.png"))], [1.6, "Open HardRPG once", open],
+    [3.4, "Copy your game folders", windows("w-b.png", "w-b2.png", [332, 150, 74, 82], [822, 150, 74, 82])], ...end],
+};
+const play = plays[kind]; let total = 0; for (const s of play) total += s[0];
+await document.fonts.load("700 40px Rajdhani");
+// Every picture once, so that no frame waits for one
+const used = new Set(play.flatMap(([d, , f]) => Array.from({ length: 12 }, (_, i) => f(d * i / 12))).join("").match(/src="[^"]+"/g)); window.keep = [];
+await Promise.all([...used].map((s) => { const i = new Image(); i.src = s.slice(5, -1); keep.push(i); return i.decode(); }));
+window.length_ = total;
+window.show = async (time) => { let i = 0; while (i < play.length - 1 && time >= play[i][0]) time -= play[i++][0];
+  $("n").textContent = i + 1; $("say").textContent = play[i][1]; $("dots").innerHTML = tall ? "" : play.map((_, k) => `<i class="${k <= i ? "on" : ""}"></i>`).join(""); scene.innerHTML = play[i][2](time); await Promise.all([...document.images].map((m) => m.decode())); return i; };
+window.ready = true;
+</script></html>

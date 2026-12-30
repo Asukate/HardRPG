@@ -6,12 +6,12 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check the [existing issues](https://github.com/Asukate/mkxp-z-vita/issues) for the same problem. Include enough detail to reproduce it; screenshots and exported error reports help.
+        Check the [existing issues](https://github.com/Asukate/HardRPG/issues) for the same problem. Include enough detail to reproduce it; screenshots and exported error reports help.
   - type: input
     id: version
     attributes:
       label: HardRPG version
-      placeholder: "For example: 0.7.5 Alpha"
+      placeholder: "For example: 0.8.0 Beta"
     validations:
       required: true
   - type: input
