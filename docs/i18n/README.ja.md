@@ -1,4 +1,4 @@
-# mkxp-z-vita · HardRPG
+# HardRPG
 
 <p align="center"><a href="../../README.md">English</a> | <b>日本語</b> | <a href="README.es.md">Español</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <a href="README.zh-Hans.md">简体中文</a></p>
 
@@ -6,13 +6,13 @@
   <img src="../images/readme-header.gif" width="900" alt="PS Vita で動く HardRPG：ランチャー、Fear &amp; Hunger 2: Termina、Look Outside、The Coffin of Andy and Leyley などの MV / MZ ゲーム、To the Moon、LISA、Hylics など">
 </p>
 
-<p align="center"><b>RPGツクールのゲームを PS Vita で遊ぼう</b><br>XP · VX · VX Ace · 2000 · 2003 · Dante 98 · MV / MZ（アルファ）</p>
+<p align="center"><b>RPGツクールのゲームを PS Vita で遊ぼう</b><br>XP · VX · VX Ace · 2000 · 2003 · Dante 98 · MV / MZ</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-PS%20Vita-0070d1?style=for-the-badge" alt="Platform: PS Vita">
-  <a href="#status"><img src="https://img.shields.io/badge/Status-Alpha-orange?style=for-the-badge" alt="Status: Alpha"></a>
+  <a href="#status"><img src="https://img.shields.io/badge/Status-Beta-orange?style=for-the-badge" alt="Status: Beta"></a>
   <a href="../COMPATIBILITY.md"><img src="https://img.shields.io/badge/RPG%20Maker-XP%20%2F%20VX%20%2F%20Ace%20%2F%202000%20%2F%202003%20%2F%20Dante%2098%20%2F%20MV%20%2F%20MZ-5865f2?style=for-the-badge" alt="RPG Maker: XP, VX, VX Ace, 2000, 2003, Dante 98, MV, MZ"></a>
-  <a href="https://github.com/Asukate/mkxp-z-vita/stargazers"><img src="https://img.shields.io/github/stars/Asukate/mkxp-z-vita?style=for-the-badge&logo=github&label=Star%20HardRPG&color=f5c542" alt="Star HardRPG on GitHub"></a>
+  <a href="https://github.com/Asukate/HardRPG/stargazers"><img src="https://img.shields.io/github/stars/Asukate/HardRPG?style=for-the-badge&logo=github&label=Star%20HardRPG&color=f5c542" alt="Star HardRPG on GitHub"></a>
 </p>
 
 <p align="center"><a href="#install">インストール</a> · <a href="#add-your-games">ゲームの追加</a> · <a href="#what-hardrpg-can-do">機能</a> · <a href="#using-hardrpg">使い方</a> · <a href="#per-game-settings-and-controls">操作設定</a> · <a href="#artwork-game-info-and-title-music">画像と情報</a> · <a href="#compatibility">動作状況</a> · <a href="#something-went-wrong">困ったとき</a> · <a href="#faq">よくある質問</a> · <a href="#building">ビルド</a> · <a href="#support-hardrpg">支援</a></p>
@@ -21,7 +21,7 @@
 > これは英語版 [README](../../README.md) の日本語訳です。内容に違いがある場合は、英語版が最新です。
 
 **HardRPG** は、RPGツクール XP、VX、VX Ace、2000、2003、Dante 98、MV、MZ
-のゲームを PS Vita で遊べるようにするアプリです（MV と MZ は初期アルファ版）。
+のゲームを PS Vita で遊べるようにするアプリです（MV と MZ はベータ版）。
 ゲームを Vita にコピーするだけで、カバー画像つきのライブラリから起動できます。
 
 - XP、VX、VX Ace のゲームは、このリポジトリで Vita 向けに移植した
@@ -47,7 +47,7 @@ HENkaku または Ensō を導入した Vita なら、どの機種でも使え�
 
 | 入手先 | 方法 |
 | --- | --- |
-| [GitHub Releases](https://github.com/Asukate/mkxp-z-vita/releases/latest) | `.vpk` をダウンロードして Vita にコピーし、[VitaShell](https://github.com/TheOfficialFloW/VitaShell) でインストールします。 |
+| [GitHub Releases](https://github.com/Asukate/HardRPG/releases/latest) | `.vpk` をダウンロードして Vita にコピーし、[VitaShell](https://github.com/TheOfficialFloW/VitaShell) でインストールします。 |
 | [VitaDB Downloader](https://github.com/Rinnegatamante/VitaDB-Downloader) | Vita 上で **HardRPG** を検索してインストールします。 |
 | [NeoVitaDB Downloader](https://github.com/robin994/NeoVitaDB-Downloader) | Vita 上で **HardRPG** を検索してインストールします。 |
 | [VitaForge](https://github.com/josephinoo/vitaForge) | Vita 上で **HardRPG** を検索してインストールします。 |
@@ -234,27 +234,26 @@ Kosugi を使います）。文字はきちんと読めますが、作者が意�
 ## 開発状況
 
 > [!NOTE]
-> HardRPG はアルファ版です。快適に遊べるゲームが多い一方で、問題があるゲームや、
+> HardRPG はベータ版です。快適に遊べるゲームが多い一方で、問題があるゲームや、
 > 起動しないゲームもあります。遊びたいゲームは [動作確認リスト](../COMPATIBILITY.md)（英語）でご確認ください。
 
-現在のリリースは **0.7.0 Alpha** です。0.7.0 の主な変更点：
+現在のリリースは **0.8.0 Beta** です。0.8.0 の主な変更点：
 
-- **RPGツクール MV と MZ のゲーム（初期アルファ）:** 同じライブラリから起動でき、ゲーム内メニュー、チート、操作設定、キーボード、クラッシュ救済、早送りも使えます。処理落ちや読み込み時の停止はまだあります。遊んでみたら、問題なく動いた場合も含めて [報告](https://github.com/Asukate/mkxp-z-vita/issues/new?template=00-mv-mz-game.yml) をお願いします。報告の一つひとつが、動くゲームを増やす力になります。
-- **日本語テキスト:** ビットマップを内蔵したフォントで文字が縞模様になる問題を修正し、ゲーム同梱の `.ttc` フォントを読み込めるようにしました。日本語を含まないフォントでも日本語が表示されます（[#41](https://github.com/Asukate/mkxp-z-vita/issues/41)）。
-- **King Exit 3.0.0j** など、古い Langscore 翻訳を使うゲームが起動するようになりました（[#42](https://github.com/Asukate/mkxp-z-vita/issues/42)）。
-- BLACK SOULS II、N.P.C. Dreams など、ATB や多段階の戦闘がある VX Ace ゲームで **戦闘がなめらかに** なりました。
-- **クラッシュからの再開** で、戻る時点の画面が表示されるようになりました。
-- **Exit Fate** を Vita で最初から最後までプレイして確認しました（[#40](https://github.com/Asukate/mkxp-z-vita/issues/40)）。
+- **ポケモン Essentials のゲーム:** Uranium、Infinite Fusion、Insurgence、Reborn、Rejuvenation、Desolation、Xenoverse、Iberia、Nova が動きます（[#43](https://github.com/Asukate/HardRPG/issues/43)）。
+- **[Game Packer](https://asukate.github.io/HardRPG/packer/):** 手持ちのゲームを小さくする Web ページです。コピーが速くなり、メモリの使用量も減ります。
+- **MV と MZ のゲーム:** メモリ不足による停止が大きく減り、スクリプト、マップ、メニュー、戦闘が速くなりました。
+- **報告された数十本のゲームを修正**。Monster Girl Quest! Paradox 3.06 も動きます。
+- **ランチャー:** ストレージのページ、ゲームごとのファイルタブ、3D の傾き、DLsite の画像。
 
-全変更点：[0.7.0 リリースノート](../RELEASE-NOTES-0.7.0.md)（英語）。
+全変更点：[0.8.0 リリースノート](../RELEASE-NOTES-0.8.0.md)（英語）。
 
-過去のバージョン： [0.6.2](../RELEASE-NOTES-0.6.2.md) · [0.6.1](../RELEASE-NOTES-0.6.1.md) · [0.6.0](../RELEASE-NOTES-0.6.0.md) · [0.5.3](../RELEASE-NOTES-0.5.3.md) · [0.5.2](../RELEASE-NOTES-0.5.2.md) ·
+過去のバージョン： [0.7.5](../RELEASE-NOTES-0.7.5.md) · [0.7.0](../RELEASE-NOTES-0.7.0.md) · [0.6.2](../RELEASE-NOTES-0.6.2.md) · [0.6.1](../RELEASE-NOTES-0.6.1.md) · [0.6.0](../RELEASE-NOTES-0.6.0.md) · [0.5.3](../RELEASE-NOTES-0.5.3.md) · [0.5.2](../RELEASE-NOTES-0.5.2.md) ·
 [0.5.1](../RELEASE-NOTES-0.5.1.md) · [0.5.0](../RELEASE-NOTES-0.5.0.md) ·
 [0.4.9](../RELEASE-NOTES-0.4.9.md) · [0.4.8](../RELEASE-NOTES-0.4.8.md) ·
 [0.4.7](../RELEASE-NOTES-0.4.7.md) · [0.4.6](../RELEASE-NOTES-0.4.6.md) ·
 [0.4.5](../RELEASE-NOTES-0.4.5.md) · [0.4.0](../RELEASE-NOTES-0.4.0.md) ·
 [0.3.1](../RELEASE-NOTES-0.3.1.md) · [0.3.0](../RELEASE-NOTES-0.3.0.md) ·
-[0.2.1](../RELEASE-NOTES-0.2.1.md) · [すべてのリリース](https://github.com/Asukate/mkxp-z-vita/releases)
+[0.2.1](../RELEASE-NOTES-0.2.1.md) · [すべてのリリース](https://github.com/Asukate/HardRPG/releases)
 
 <a id="what-hardrpg-can-do"></a>
 ## HardRPG でできること
@@ -267,7 +266,7 @@ Kosugi を使います）。文字はきちんと読めますが、作者が意�
 - Steam 版の XP、VX、VX Ace ゲームでは、実績をローカルで解除できます。
   詳しくは [HardRPG の実績](../ACHIEVEMENTS.md)（英語）をご覧ください。
 - RPGツクール **2000 と 2003** のゲームは、内蔵の EasyRPG Player で、同じライブラリから動きます。
-- RPGツクール **MV と MZ** のゲーム（初期アルファ）は、内蔵の V8 JavaScript と vitaGL
+- RPGツクール **MV と MZ** のゲーム（ベータ）は、内蔵の V8 JavaScript と vitaGL
   のランタイムでネイティブに動きます。同じライブラリから起動でき、ゲーム内メニュー、
   チート、操作設定、画面キーボード、クラッシュ救済、早送り、音量ブーストも使えます。
   処理落ち、読み込み時の停止、未検証のプラグインによる問題はまだよくあります。
@@ -276,7 +275,8 @@ Kosugi を使います）。文字はきちんと読めますが、作者が意�
   早送り、プレイ時間の記録も、ほかのゲームと同じように使えます。
 - Steam、itch.io、DLsite、フリーゲームなど、入手先に関係なく追加方法は同じです。
   ゲームのフォルダをそのまま Vita にコピーするだけで、変換や再パックは不要です。
-- 一部の **ポケモン Essentials** 製ファンゲーム（Pokémon Uranium、Pokémon Insurgence）は、部分的に動きます。
+- **ポケモン Essentials** 製ファンゲームが動きます：Uranium、Infinite Fusion、Insurgence、
+  Reborn、Rejuvenation、Desolation、Xenoverse、Iberia、Nova。
 
 **ライブラリ**
 
@@ -431,7 +431,7 @@ RAWG には無料のキーが必要で、**設定 → ゲーム情報と画像**
 <a id="compatibility"></a>
 ## 動作状況
 
-HardRPG は、RPGツクール XP、VX、VX Ace、2000、2003、Dante 98、そして（初期アルファで）
+HardRPG は、RPGツクール XP、VX、VX Ace、2000、2003、Dante 98、そして（ベータで）
 MV と MZ のゲームを動かします。スクリプトエラーで止まるゲームもあり、とても重いゲームは
 遅くなることがあります。
 
@@ -467,15 +467,14 @@ PC-98 と同じ **56 fps** で動きます。
 | OFF、Ib、ゆめにっき、Flow | 2000/2003 | ✅ 遊べます（内蔵の EasyRPG Player） |
 | Peret em Heru: For the Prisoners | Dante 98 | ✅ 遊べます、ネイティブ（OpenDT） |
 | Corpse Party（1996 年、PC-98 オリジナル版） | Dante 98 | 🟡 フルスピードで音もセーブも動作、後半は未確認 |
-| Pokémon Uranium、Pokémon Insurgence | XP（ポケモン Essentials） | 🟡 遊べます、進行は未確認 |
-| Pokémon Infinite Fusion | XP（ポケモン Essentials） | ⛔ 不可：Vita がゲームに割り当てられる以上のメモリが必要 |
-| Fear & Hunger | MV | 🟡 遊べます（初期アルファ。重い場所や戦闘で処理落ち、後半は未確認） |
-| Fear & Hunger 2: Termina | MV | 🟡 遊べます（初期アルファ。読み込みが遅く、にぎやかなマップで処理落ち、後半は未確認） |
-| The Coffin of Andy and Leyley | MV | 🟡 遊べます（初期アルファ。たまに止まる、後半は未確認） |
-| Felvidek | MV | 🟡 遊べます（初期アルファ。ムービーとマップは動作、後半は未確認） |
-| Trench Face | MV | 🟡 遊べます（初期アルファ。マップ移動で少し止まる、後半は未確認） |
-| Look Outside | MZ | 🟡 遊べます（初期アルファ。後半は未確認） |
-| 最果て駅（Saihate Station） | MZ | 🟡 遊べます（初期アルファ。重い場面で処理落ち、後半は未確認） |
+| Pokémon Reborn、Rejuvenation、Desolation、Xenoverse、Iberia、Nova、Uranium、Insurgence、Infinite Fusion | XP（ポケモン Essentials） | 🟡 遊べます、後半は未確認 |
+| Fear & Hunger | MV | 🟡 遊べます（ベータ。重い場所や戦闘で処理落ち、後半は未確認） |
+| Fear & Hunger 2: Termina | MV | 🟡 遊べます（ベータ。読み込みが遅く、にぎやかなマップで処理落ち、後半は未確認） |
+| The Coffin of Andy and Leyley | MV | 🟡 遊べます（ベータ。たまに止まる、後半は未確認） |
+| Felvidek | MV | 🟡 遊べます（ベータ。ムービーとマップは動作、後半は未確認） |
+| Trench Face | MV | 🟡 遊べます（ベータ。マップ移動で少し止まる、後半は未確認） |
+| Look Outside | MZ | 🟡 遊べます（ベータ。後半は未確認） |
+| 最果て駅（Saihate Station） | MZ | 🟡 遊べます（ベータ。重い場面で処理落ち、後半は未確認） |
 
 表にないゲームは、まだ確認されていないだけです。XP、VX、VX Ace、2000、2003 の
 ゲームはたいてい起動するので、ぜひ試してみてください。ゲームごとの詳しいメモは
@@ -483,14 +482,13 @@ PC-98 と同じ **56 fps** で動きます。
 問題なく動いた場合も [ぜひ教えてください](../COMPATIBILITY.md#tested-a-game)。
 
 > [!NOTE]
-> **RPGツクール MV と MZ への対応は初期アルファテスト中です。** 確認済みのゲームは起動して
+> **RPGツクール MV と MZ への対応はベータテスト中です。** 確認済みのゲームは起動して
 > 遊べますが、最後までプレイしたものはまだなく、処理落ち、読み込み時の停止、メモリ不足、
 > プラグインの非互換はまだよくあります。MV/MZ の動作報告やセーブデータは大歓迎です。
 
 > [!NOTE]
-> **ポケモン Essentials のゲーム** は対応したばかりで、部分的な対応です。Pokémon Uranium と
-> Pokémon Insurgence は遊べますが、一部のマップや戦闘はゲーム本来の速度の上限を下回ります。
-> Pokémon Infinite Fusion は起動しません。その他の Essentials 製ファンゲームは未確認です。
+> **ポケモン Essentials のゲーム** は 40 fps（Uranium は 50 fps）で動くように作られています。
+> ほかの Essentials 製ゲームも動くかもしれません。試したら教えてください。
 
 <a id="something-went-wrong"></a>
 ## 困ったとき
@@ -502,7 +500,7 @@ PC-98 と同じ **56 fps** で動きます。
 もう一度起動すると、最後のマップ移動か戦闘開始の時点から再開するか聞かれます。この
 コピーは `ux0:/data/hardrpg/rescue/` に保存され、自分のセーブデータを上書きすることはありません。
 
-不具合は [Issue を作成](https://github.com/Asukate/mkxp-z-vita/issues) して報告してください。
+不具合は [Issue を作成](https://github.com/Asukate/HardRPG/issues) して報告してください。
 次の内容を書いていただけると助かります。
 
 - ゲームの名前とバージョン（Steam、DLsite など入手先も）
@@ -538,7 +536,7 @@ PC-98 と同じ **56 fps** で動きます。
 
 **PS Vita で RPGツクールのゲームは遊べますか？**
 はい、自作ソフト環境（HENkaku または Ensō）があれば遊べます。HardRPG は RPGツクール XP、
-VX、VX Ace、2000、2003、Dante 98、そして（初期アルファで）MV と MZ のゲームを動かします。
+VX、VX Ace、2000、2003、Dante 98、そして（ベータで）MV と MZ のゲームを動かします。
 [インストール](#install) をご覧ください。
 
 **RPGツクール XP、VX、VX Ace のゲームは遊べますか？**
@@ -549,7 +547,7 @@ VX、VX Ace、2000、2003、Dante 98、そして（初期アルファで）MV �
 はい、どれも HardRPG で遊べます。[人気ゲームの表](#compatibility) をご覧ください。
 
 **Fear & Hunger、Look Outside、OMORI など、RPGツクール MV・MZ のゲームは？**
-0.7.0 から、MV と MZ に **初期アルファテスト** として対応しました。HardRPG は内蔵の
+0.7.0 から、MV と MZ に **ベータテスト** として対応しました。HardRPG は内蔵の
 V8 JavaScript と vitaGL のランタイムで MV・MZ ゲームをネイティブに動かします。いくつかの
 ゲーム（Fear & Hunger、Fear & Hunger 2: Termina、The Coffin of Andy and Leyley、Felvidek、
 Trench Face、Look Outside、最果て駅など）はすでに起動して遊べますが、最後までプレイした
@@ -564,14 +562,14 @@ mkxp の後継として開発が続いている mkxp-z の Vita 移植版で、�
 
 **Vita 版 EasyRPG Player とは何が違いますか？**
 EasyRPG Player が遊べるのは RPGツクール 2000 と 2003 のゲームだけです。HardRPG は
-それらのために EasyRPG Player を内蔵したうえで、XP、VX、VX Ace、Dante 98、アルファ版の
+それらのために EasyRPG Player を内蔵したうえで、XP、VX、VX Ace、Dante 98、ベータ版の
 MV/MZ のゲームにも対応し、すべてをカバー画像つきの 1 つのライブラリ、ゲームごとの操作設定、
 クラッシュ救済、ゲーム内メニューとともに使えます。2000 と 2003 のゲームは EasyRPG の
 フォルダに置いたままでも、フォルダブラウザで追加できます。
 
 **Steam や DLsite で買った RPGツクールのゲームは遊べますか？**
 RPGツクール XP、VX、VX Ace、2000、2003、MV、MZ で作られたゲームなら遊べます（MV と MZ は
-初期アルファテスト中）。Steam ならインストールフォルダ（`steamapps/common/<ゲーム>`）から、
+ベータテスト中）。Steam ならインストールフォルダ（`steamapps/common/<ゲーム>`）から、
 DLsite なら展開したフォルダから、`ux0:/data/hardrpg/games/` にコピーしてください。
 `Game.ini`、`RPG_RT.ini`、または `index.html` / `www/` が入っているフォルダをコピーします。
 
@@ -668,7 +666,7 @@ PC-98 ディスクは内蔵の NP2kai で動きます。[ゲームの追加](#ad
 <a id="screenshots"></a>
 ## スクリーンショット
 
-MV・MZ のゲーム（アルファ）。HardRPG 0.7.0 を動かす PS Vita で撮影：
+MV・MZ のゲーム（ベータ）。HardRPG 0.7.0 を動かす PS Vita で撮影：
 
 <table>
   <tr>
@@ -846,7 +844,7 @@ HardRPG は無料で、一人で開発しています。修正、高速化、新
 
 <table>
 <tr>
-<td align="center" width="50%"><a href="https://github.com/Asukate/mkxp-z-vita"><img src="../images/how-to-star.gif" alt="Star"></a><br><b>スター：</b>プロジェクトページ右上の <b>Star</b> を押します。</td>
+<td align="center" width="50%"><a href="https://github.com/Asukate/HardRPG"><img src="../images/how-to-star.gif" alt="Star"></a><br><b>スター：</b>プロジェクトページ右上の <b>Star</b> を押します。</td>
 <td align="center" width="50%"><a href="https://github.com/sponsors/Asukate"><img src="../images/how-to-sponsor.gif" alt="Sponsor"></a><br><b>スポンサー：</b><a href="https://github.com/sponsors/Asukate">github.com/sponsors/Asukate</a>（毎月または 1 回、金額は自由）。</td>
 </tr>
 </table>

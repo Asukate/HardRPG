@@ -1,6 +1,6 @@
 # HardRPG third-party notices
 
-mkxp-z-vita ports mkxp-z to PS Vita and includes the HardRPG launcher. Each
+HardRPG ports mkxp-z to PS Vita (mkxp-z-vita) and includes the HardRPG launcher. Each
 component retains its own notices and terms; original copyright headers remain
 in source. The source paths below refer to the matching source distribution.
 
@@ -16,10 +16,12 @@ in source. The source paths below refer to the matching source distribution.
 | TimGM6mb SoundFont | Default General MIDI bank, Copyright Tim Brechbill and David Bolton, GPL-2.0-only. [Notice and source hashes](LICENSES/TimGM6mb.txt). Unmodified editable SoundFont source included in `assets/TimGM6mb.sf2`. |
 | Ruby 3.1 | Bundled source snapshot under `deps/vendor/`; Ruby license and alternative BSD terms in its `COPYING` and `BSDL`. The Vita patch is included in `deps/`. |
 | SDL-derived headers | SDL 2.30.0, zlib license: [LICENSE-SDL.txt](deps/vendor/vita-sdl2-shim/LICENSE-SDL.txt). |
+| sljit | Copyright Zoltan Herczeg, machine code generator inside the Ruby patch (`sljit_src/`), used by the Faster scripts setting. [BSD-2-Clause](LICENSES/sljit.txt). |
 | vitaGL and vitaShaRK | Fetched from Rinnegatamante's public repositories at locked revisions; LGPL v3. [LGPL-3.0](LICENSES/LGPL-3.0.txt). Local vitaGL patch is included. |
 | math-neon | MIT, Lachlan Tychsen-Smith; [license](LICENSES/math-neon.txt). |
 | libnsgif | MIT, NetSurf contributors; [COPYING](src/display/libnsgif/COPYING). |
 | stb_image | Dual public-domain / MIT terms in its header. |
+| stb_image_write | Dual public-domain / MIT terms in its header. |
 | dr_mp3 | MIT-0 terms in `deps/dr_libs/dr_mp3.h`. |
 | Liberation fonts | SIL Open Font License 1.1, including the packaged `launcher/font.ttf`; [license](LICENSES/Liberation.txt). |
 | Kosugi | Built-in stand-in for MS Gothic / MS Mincho (`assets/kosugi.ttf`), MOTOYA; Apache License 2.0, subset by HardRPG to Latin, punctuation and kana and hinted with ttfautohint; [license and changes](LICENSES/Kosugi.txt). |

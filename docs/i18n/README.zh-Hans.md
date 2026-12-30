@@ -1,4 +1,4 @@
-# mkxp-z-vita · HardRPG
+# HardRPG
 
 <p align="center"><a href="../../README.md">English</a> | <a href="README.ja.md">日本語</a> | <a href="README.es.md">Español</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <b>简体中文</b></p>
 
@@ -6,13 +6,13 @@
   <img src="../images/readme-header.gif" width="900" alt="PS Vita 上的 HardRPG：启动器、Fear &amp; Hunger 2: Termina、Look Outside、The Coffin of Andy and Leyley 等 MV 和 MZ 游戏，以及 To the Moon、LISA、Hylics 等游戏">
 </p>
 
-<p align="center"><b>在 PlayStation Vita 上玩你的 RPG Maker 游戏</b><br>XP · VX · VX Ace · 2000 · 2003 · Dante 98 · MV / MZ（测试版）</p>
+<p align="center"><b>在 PlayStation Vita 上玩你的 RPG Maker 游戏</b><br>XP · VX · VX Ace · 2000 · 2003 · Dante 98 · MV / MZ</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-PS%20Vita-0070d1?style=for-the-badge" alt="Platform: PS Vita">
-  <a href="#status"><img src="https://img.shields.io/badge/Status-Alpha-orange?style=for-the-badge" alt="Status: Alpha"></a>
+  <a href="#status"><img src="https://img.shields.io/badge/Status-Beta-orange?style=for-the-badge" alt="Status: Beta"></a>
   <a href="../COMPATIBILITY.md"><img src="https://img.shields.io/badge/RPG%20Maker-XP%20%2F%20VX%20%2F%20Ace%20%2F%202000%20%2F%202003%20%2F%20Dante%2098%20%2F%20MV%20%2F%20MZ-5865f2?style=for-the-badge" alt="RPG Maker: XP, VX, VX Ace, 2000, 2003, Dante 98, MV, MZ"></a>
-  <a href="https://github.com/Asukate/mkxp-z-vita/stargazers"><img src="https://img.shields.io/github/stars/Asukate/mkxp-z-vita?style=for-the-badge&logo=github&label=Star%20HardRPG&color=f5c542" alt="Star HardRPG on GitHub"></a>
+  <a href="https://github.com/Asukate/HardRPG/stargazers"><img src="https://img.shields.io/github/stars/Asukate/HardRPG?style=for-the-badge&logo=github&label=Star%20HardRPG&color=f5c542" alt="Star HardRPG on GitHub"></a>
 </p>
 
 <p align="center"><a href="#install">安装</a> · <a href="#add-your-games">添加游戏</a> · <a href="#what-hardrpg-can-do">功能</a> · <a href="#using-hardrpg">使用</a> · <a href="#per-game-settings-and-controls">操作</a> · <a href="#artwork-game-info-and-title-music">图片</a> · <a href="#compatibility">兼容性</a> · <a href="#something-went-wrong">帮助</a> · <a href="#faq">常见问题</a> · <a href="#building">编译</a> · <a href="#support-hardrpg">支持</a></p>
@@ -21,7 +21,7 @@
 > 本文是英文 [README](../../README.md) 的翻译。如有不一致，以英文版为准。
 
 **HardRPG** 可以在 PS Vita 上运行 RPG Maker XP、VX、VX Ace、2000、2003、Dante 98、MV
-和 MZ 游戏（MV 和 MZ 处于早期测试版）。
+和 MZ 游戏（MV 和 MZ 处于测试版）。
 把游戏复制到 Vita，就能从带封面的游戏库中启动。
 
 - XP、VX 和 VX Ace 游戏在 mkxp-z-vita 上原生运行，这是本仓库为 Vita 移植的
@@ -46,7 +46,7 @@
 
 | 来源 | 方法 |
 | --- | --- |
-| [GitHub Releases](https://github.com/Asukate/mkxp-z-vita/releases/latest) | 下载 `.vpk`，复制到 Vita，用 [VitaShell](https://github.com/TheOfficialFloW/VitaShell) 安装。 |
+| [GitHub Releases](https://github.com/Asukate/HardRPG/releases/latest) | 下载 `.vpk`，复制到 Vita，用 [VitaShell](https://github.com/TheOfficialFloW/VitaShell) 安装。 |
 | [VitaDB Downloader](https://github.com/Rinnegatamante/VitaDB-Downloader) | 在 Vita 上搜索 **HardRPG** 并安装。 |
 | [NeoVitaDB Downloader](https://github.com/robin994/NeoVitaDB-Downloader) | 在 Vita 上搜索 **HardRPG** 并安装。 |
 | [VitaForge](https://github.com/josephinoo/vitaForge) | 在 Vita 上搜索 **HardRPG** 并安装。 |
@@ -221,27 +221,26 @@ HardRPG 会列出 ZIP 游戏，但不会解压：在 Vita 上即使是小游戏�
 ## 开发状态
 
 > [!NOTE]
-> HardRPG 处于测试版（Alpha）。很多游戏运行良好，有些有问题，少数无法启动。请在
+> HardRPG 处于测试版（Beta）。很多游戏运行良好，有些有问题，少数无法启动。请在
 > [兼容性列表](../COMPATIBILITY.md)（英文）中查看你的游戏。
 
-当前版本是 **0.7.0 Alpha**。0.7.0 的新内容：
+当前版本是 **0.8.0 Beta**。0.8.0 的新内容：
 
-- **RPG Maker MV 和 MZ 游戏（早期测试版）：** 从同一个游戏库启动，支持游戏内菜单、作弊、操作设置、键盘、崩溃救援和快进。可能会有卡顿和加载停顿。试过某个游戏？请[报告](https://github.com/Asukate/mkxp-z-vita/issues/new?template=00-mv-mz-game.yml)，即使运行正常也欢迎：每份报告都能帮助更多游戏运行起来。
-- **日文文字：** 带位图的字体不再显示成条纹状文字，游戏自带的 `.ttc` 字体可以加载，字体中没有日文时日文也能显示（[#41](https://github.com/Asukate/mkxp-z-vita/issues/41)）。
-- **King Exit 3.0.0j** 和其他使用旧版 Langscore 翻译的游戏可以启动了（[#42](https://github.com/Asukate/mkxp-z-vita/issues/42)）。
-- BLACK SOULS II、N.P.C. Dreams 等带 ATB 或多阶段战斗的 VX Ace 游戏，**战斗更流畅**。
-- **崩溃后继续** 会显示要返回的那一刻的画面。
-- **Exit Fate** 已在 Vita 上从头玩到尾（[#40](https://github.com/Asukate/mkxp-z-vita/issues/40)）。
+- **Pokémon Essentials 游戏：** Uranium、Infinite Fusion、Insurgence、Reborn、Rejuvenation、Desolation、Xenoverse、Iberia 和 Nova 可以运行（[#43](https://github.com/Asukate/HardRPG/issues/43)）。
+- **[Game Packer](https://asukate.github.io/HardRPG/packer/)：** 一个网页工具，让你自己的游戏更小、复制更快、占用内存更少。
+- **MV 和 MZ 游戏：** 内存不足导致的崩溃大幅减少，脚本、地图、菜单和战斗更快。
+- **修复了数十款被报告的游戏**，Monster Girl Quest! Paradox 3.06 可以运行。
+- **启动器：** 存储页面、每个游戏的文件标签页、3D 倾斜和 DLsite 图片。
 
-完整列表：[0.7.0 更新说明](../RELEASE-NOTES-0.7.0.md)（英文）。
+完整列表：[0.8.0 更新说明](../RELEASE-NOTES-0.8.0.md)（英文）。
 
-旧版本：[0.6.2](../RELEASE-NOTES-0.6.2.md) · [0.6.1](../RELEASE-NOTES-0.6.1.md) · [0.6.0](../RELEASE-NOTES-0.6.0.md) · [0.5.3](../RELEASE-NOTES-0.5.3.md) · [0.5.2](../RELEASE-NOTES-0.5.2.md) ·
+旧版本：[0.7.5](../RELEASE-NOTES-0.7.5.md) · [0.7.0](../RELEASE-NOTES-0.7.0.md) · [0.6.2](../RELEASE-NOTES-0.6.2.md) · [0.6.1](../RELEASE-NOTES-0.6.1.md) · [0.6.0](../RELEASE-NOTES-0.6.0.md) · [0.5.3](../RELEASE-NOTES-0.5.3.md) · [0.5.2](../RELEASE-NOTES-0.5.2.md) ·
 [0.5.1](../RELEASE-NOTES-0.5.1.md) · [0.5.0](../RELEASE-NOTES-0.5.0.md) ·
 [0.4.9](../RELEASE-NOTES-0.4.9.md) · [0.4.8](../RELEASE-NOTES-0.4.8.md) ·
 [0.4.7](../RELEASE-NOTES-0.4.7.md) · [0.4.6](../RELEASE-NOTES-0.4.6.md) ·
 [0.4.5](../RELEASE-NOTES-0.4.5.md) · [0.4.0](../RELEASE-NOTES-0.4.0.md) ·
 [0.3.1](../RELEASE-NOTES-0.3.1.md) · [0.3.0](../RELEASE-NOTES-0.3.0.md) ·
-[0.2.1](../RELEASE-NOTES-0.2.1.md) · [所有版本](https://github.com/Asukate/mkxp-z-vita/releases)
+[0.2.1](../RELEASE-NOTES-0.2.1.md) · [所有版本](https://github.com/Asukate/HardRPG/releases)
 
 <a id="what-hardrpg-can-do"></a>
 ## HardRPG 能做什么
@@ -253,14 +252,15 @@ HardRPG 会列出 ZIP 游戏，但不会解压：在 Vita 上即使是小游戏�
 - 为 XP、VX 和 VX Ace 游戏的 Steam 版提供本地成就。详见
   [HardRPG 成就](../ACHIEVEMENTS.md)（英文）。
 - RPG Maker **2000 和 2003** 游戏在内置的 EasyRPG Player 上运行，从同一个游戏库启动。
-- RPG Maker **MV 和 MZ** 游戏（早期测试版）在内置的 V8 JavaScript 与 vitaGL 运行时上
+- RPG Maker **MV 和 MZ** 游戏（测试版）在内置的 V8 JavaScript 与 vitaGL 运行时上
   原生运行，从同一个游戏库启动，支持游戏内菜单、作弊、操作设置、屏幕键盘、崩溃救援、
   快进和音量增强。性能下降、加载停顿和未经测试的插件问题仍然常见。
 - RPG Maker **Dante 98 和 Dante 98 II** 游戏（PC-98）在内置的 OpenDT 移植版上直接从
   磁盘镜像原生运行，和其他游戏一样有游戏内菜单、操作设置、画面过滤、快进和游戏时间记录。
 - 来自 Steam、itch.io、DLsite 或免费下载的游戏，添加方法都一样：把游戏文件夹原样复制到
   Vita，无需转换或重新打包。
-- 部分 **Pokémon Essentials** 同人游戏（Pokémon Uranium、Pokémon Insurgence）可以部分运行。
+- **Pokémon Essentials** 同人游戏可以运行：Uranium、Infinite Fusion、Insurgence、
+  Reborn、Rejuvenation、Desolation、Xenoverse、Iberia 和 Nova。
 
 **游戏库**
 
@@ -400,7 +400,7 @@ HardRPG 打开并联网时，会在后台为每个新游戏自动查找封面、
 <a id="compatibility"></a>
 ## 兼容性
 
-HardRPG 可以运行 RPG Maker XP、VX、VX Ace、2000、2003、Dante 98，以及（早期测试版的）
+HardRPG 可以运行 RPG Maker XP、VX、VX Ace、2000、2003、Dante 98，以及（测试版的）
 MV 和 MZ 游戏。有些游戏会因脚本错误停止，要求很高的游戏可能会变慢。
 
 **帧率：** 每个 RPG Maker 版本都有自己的速度上限。XP 游戏最高 **40 fps**，所以 40 fps
@@ -433,28 +433,26 @@ MV 和 MZ 游戏。有些游戏会因脚本错误停止，要求很高的游戏�
 | OFF、Ib、Yume Nikki（梦日记）、Flow | 2000/2003 | ✅ 可以，通过内置的 EasyRPG Player |
 | Peret em Heru: For the Prisoners | Dante 98 | ✅ 可以，原生运行（OpenDT） |
 | Corpse Party（1996 年 PC-98 原版） | Dante 98 | 🟡 全速运行，声音和存档正常，后期未测试 |
-| Pokémon Uranium、Pokémon Insurgence | XP（Pokémon Essentials） | 🟡 能玩，流程未测试 |
-| Pokémon Infinite Fusion | XP（Pokémon Essentials） | ⛔ 不行：需要的内存超过 Vita 能给游戏的 |
-| Fear & Hunger | MV | 🟡 能玩（早期测试版；繁重区域和战斗中卡顿，后期未测试） |
-| Fear & Hunger 2: Termina | MV | 🟡 能玩（早期测试版；加载慢，热闹的地图掉帧，后期未测试） |
-| The Coffin of Andy and Leyley | MV | 🟡 能玩（早期测试版；偶尔停顿，后期未测试） |
-| Felvidek | MV | 🟡 能玩（早期测试版；影片和地图正常，后期未测试） |
-| Trench Face | MV | 🟡 能玩（早期测试版；切换地图时短暂停顿，后期未测试） |
-| Look Outside | MZ | 🟡 能玩（早期测试版；后期未测试） |
-| Saihate Station（最果站） | MZ | 🟡 能玩（早期测试版；繁重场景掉帧，后期未测试） |
+| Pokémon Reborn、Rejuvenation、Desolation、Xenoverse、Iberia、Nova、Uranium、Insurgence、Infinite Fusion | XP（Pokémon Essentials） | 🟡 能玩，后期内容未测试 |
+| Fear & Hunger | MV | 🟡 能玩（测试版；繁重区域和战斗中卡顿，后期未测试） |
+| Fear & Hunger 2: Termina | MV | 🟡 能玩（测试版；加载慢，热闹的地图掉帧，后期未测试） |
+| The Coffin of Andy and Leyley | MV | 🟡 能玩（测试版；偶尔停顿，后期未测试） |
+| Felvidek | MV | 🟡 能玩（测试版；影片和地图正常，后期未测试） |
+| Trench Face | MV | 🟡 能玩（测试版；切换地图时短暂停顿，后期未测试） |
+| Look Outside | MZ | 🟡 能玩（测试版；后期未测试） |
+| Saihate Station（最果站） | MZ | 🟡 能玩（测试版；繁重场景掉帧，后期未测试） |
 
 不在列表中的游戏只是还没有测试。大多数 XP、VX、VX Ace、2000 和 2003 游戏都能启动，不妨
 试试。完整的[兼容性列表](../COMPATIBILITY.md)有每个游戏的说明。玩过不在列表中的游戏？
 即使运行正常，也请[告诉我们](../COMPATIBILITY.md#tested-a-game)。
 
 > [!NOTE]
-> **RPG Maker MV 和 MZ 支持处于早期测试阶段。** 测试过的游戏可以启动和游玩，但还没有一个
+> **RPG Maker MV 和 MZ 支持处于测试阶段。** 测试过的游戏可以启动和游玩，但还没有一个
 > 从头玩到尾，掉帧、加载停顿、内存限制和插件不兼容仍然常见。非常欢迎 MV/MZ 测试的报告和存档。
 
 > [!NOTE]
-> **Pokémon Essentials 游戏** 是新加入的，只有部分支持：Pokémon Uranium 和 Pokémon
-> Insurgence 可以玩，但部分地图和战斗低于游戏自身的速度上限；Pokémon Infinite Fusion
-> 无法启动。其他 Essentials 同人游戏尚未测试。
+> **Pokémon Essentials 游戏** 本身按 40 fps 运行（Uranium 为 50 fps）。
+> 其他 Essentials 游戏也可能可以运行：欢迎试玩并告诉我们。
 
 <a id="something-went-wrong"></a>
 ## 出了问题？
@@ -465,7 +463,7 @@ MV 和 MZ 游戏。有些游戏会因脚本错误停止，要求很高的游戏�
 开启 **崩溃救援** 时（XP、VX、VX Ace、MV 和 MZ 游戏默认开启），再次启动游戏会询问是否从
 上次切换地图或战斗开始处继续。这份副本保存在 `ux0:/data/hardrpg/rescue/`，绝不会替换你的存档。
 
-要报告问题，请[提交 issue](https://github.com/Asukate/mkxp-z-vita/issues)，并附上：
+要报告问题，请[提交 issue](https://github.com/Asukate/HardRPG/issues)，并附上：
 
 - 游戏的名称和版本（以及获取途径，例如 Steam），
 - 问题发生时你在做什么，
@@ -498,7 +496,7 @@ MV 和 MZ 游戏。有些游戏会因脚本错误停止，要求很高的游戏�
 
 **PS Vita 能玩 RPG Maker 游戏吗？**
 能，需要自制软件环境（HENkaku 或 Ensō）。HardRPG 可以运行 RPG Maker XP、VX、VX Ace、
-2000、2003、Dante 98，以及（早期测试版的）MV 和 MZ 游戏。见[安装](#install)。
+2000、2003、Dante 98，以及（测试版的）MV 和 MZ 游戏。见[安装](#install)。
 
 **能在 Vita 上玩 RPG Maker XP、VX 或 VX Ace 游戏吗？**
 能。HardRPG 像电脑版一样，用真正的 Ruby 解释器原生运行它们。打包在 `Game.rgssad`、
@@ -508,7 +506,7 @@ MV 和 MZ 游戏。有些游戏会因脚本错误停止，要求很高的游戏�
 能，它们都可以在 HardRPG 上运行。见[热门游戏表](#compatibility)。
 
 **Fear & Hunger、Look Outside、OMORI 等 RPG Maker MV 和 MZ 游戏呢？**
-从 0.7.0 起，MV 和 MZ 支持以 **早期测试版** 提供。HardRPG 在内置的 V8 JavaScript 与
+从 0.7.0 起，MV 和 MZ 支持以 **测试版** 提供。HardRPG 在内置的 V8 JavaScript 与
 vitaGL 运行时上原生运行 MV 和 MZ 游戏。已有多款游戏可以启动和游玩（包括 Fear & Hunger、
 Fear & Hunger 2: Termina、The Coffin of Andy and Leyley、Felvidek、Trench Face、Look
 Outside 和 Saihate Station），但还没有一款从头玩到尾，掉帧、加载停顿和插件问题仍然常见。
@@ -527,7 +525,7 @@ EasyRPG Player 只能运行 RPG Maker 2000 和 2003 游戏。HardRPG 内置了 E
 
 **能在 Vita 上玩我在 Steam 上买的 RPG Maker 游戏吗？**
 如果游戏是用 RPG Maker XP、VX、VX Ace、2000、2003、MV 或 MZ 制作的，就能（MV 和 MZ 处于
-早期测试阶段）。把它的文件夹从 Steam 安装目录（`steamapps/common/<游戏>`）复制到
+测试阶段）。把它的文件夹从 Steam 安装目录（`steamapps/common/<游戏>`）复制到
 `ux0:/data/hardrpg/games/`。复制里面有 `Game.ini`、`RPG_RT.ini` 或 `index.html` / `www/`
 的那个文件夹。
 
@@ -789,7 +787,7 @@ HardRPG 免费，由一个人开发。每个修复、提速和新引擎，每个
 
 <table>
 <tr>
-<td align="center" width="50%"><a href="https://github.com/Asukate/mkxp-z-vita"><img src="../images/how-to-star.gif" alt="Star"></a><br><b>点星：</b>在项目页面右上角按 <b>Star</b>。</td>
+<td align="center" width="50%"><a href="https://github.com/Asukate/HardRPG"><img src="../images/how-to-star.gif" alt="Star"></a><br><b>点星：</b>在项目页面右上角按 <b>Star</b>。</td>
 <td align="center" width="50%"><a href="https://github.com/sponsors/Asukate"><img src="../images/how-to-sponsor.gif" alt="Sponsor"></a><br><b>赞助：</b><a href="https://github.com/sponsors/Asukate">github.com/sponsors/Asukate</a>，按月或一次性，金额自选。</td>
 </tr>
 </table>

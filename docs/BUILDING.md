@@ -10,8 +10,8 @@ On Linux x86_64, install Docker and clone this repository. Build the branch
 you intend to test; the workflow checks out the triggering revision.
 
 ```bash
-git clone https://github.com/Asukate/mkxp-z-vita.git
-cd mkxp-z-vita
+git clone https://github.com/Asukate/HardRPG.git
+cd HardRPG
 docker build -f ci/Dockerfile -t hardrpg-build .
 mkdir -p build/real-vita
 docker run --rm -e JOBS=4 \

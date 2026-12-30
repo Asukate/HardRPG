@@ -43,7 +43,7 @@ own engine tabs and launch through `app0:/mvmz.self` (early alpha support).
   locations, game information, Play and Remove from library. Circle returns to
   the same game.
 - The filter panel hides engines, shows favourites or unplayed games only, and
-  sorts by recent play, name or play time (choosing the same sort reverses it).
+  sorts by recent play, name, play time or size (choosing the same sort reverses it).
 - The library scans automatically on each fresh app boot, including extra
   search folders. Start opens the storage browser; Square scans its folder
   and adds references without moving game files.
@@ -56,6 +56,55 @@ and Dante 98). ZIP metadata is inspected
 without extraction. Launching shows a Starting game panel immediately; ZIP
 preparation displays progress and can be cancelled. Completed working copies
 are reused and never automatically evicted. See [library and save details](../launcher/README.md).
+
+## Storage
+
+A game's details have two tabs, Overview and Files, switched with L and R (or a
+tap); everywhere else L and R still switch the engine. Files shows what takes
+the space as one bar by kind of file, how many files and folders there are, the
+saves with the date of the newest, and where the game and its saves are, in
+full.
+
+Settings -> Storage is a dashboard: the totals, one bar for each card (games,
+HardRPG itself, everything else, free), the biggest games, the engines and the
+kinds of files. Cross lists every game, largest first, and from there shows a
+game's Files tab; Triangle counts everything again. Nothing is deleted there.
+
+Sizes are counted on a low-priority thread (`game_sizes.cpp`) that only reads
+the card while no button is pressed, no pictures load and no scan runs, and
+that stops before a game starts. Counts are kept in `cache/game-sizes.txt`. On
+later starts only a game's first two folder levels are read; the whole game is
+walked again when those changed. Files at the top and in save folders are added
+up each time. Triangle also picks up a change deeper than two levels. Files are
+rounded up to the card's block size, and a ZIP game counts with its unpacked
+copy. A folder listed twice counts once in the totals.
+
+What is not known is said, never guessed: until everything is counted the
+totals read "so far" and the rest of a card "Not counted yet"; a game or folder
+that cannot be read is named as such; a card the Vita reports nothing for is
+left out. Kinds are told by the file name's ending. RGSS archives, ZIPs and
+disk images hold several kinds and are not opened: they count as "Packed
+files". "HardRPG itself" is its data folder (artwork, cache, RTPs, save backups,
+save states) without the games in it and the saves it keeps for them, plus the
+app. A collection counts as one entry, and saves in it are not looked for.
+
+### Where saves are
+
+| Engine | Counted as saves |
+| --- | --- |
+| XP, VX, VX Ace | `Save*.rxdata/.rvdata/.rvdata2` beside the game, data files in a save folder there, and any other save the game was seen writing (`save-backups/<key>/*/path.txt`; Pokemon Essentials writes to `saves/`) |
+| 2000/2003 | `Save*.lsd` in `saves/easyrpg/<key>`; before the first start, beside the game |
+| MV, MZ | `file<number>.rpgsave/.rmmzsave` in `save` beside `index.html` (`www/save` in most games), or in `save` beside `www` for MV before 1.3. `config` and `global` are settings, not saves |
+| Dante 98 | `SAVE?.DAT`, `SAVEDATA.*` in `saves/opendt/<key>` |
+| Other PC-98 | on the game's own disk image in `saves/np2kai/<key>`, so they cannot be counted |
+
+## 3D tilt
+
+On the home carousel and in a game's details the selected card and its title
+lean a few pixels against the way the Vita is tilted; the rest of the screen
+stays still. Settings -> 3D tilt turns it off. The motion sensor runs only
+while such a card is on screen, never in a game, and a Vita that lies still
+causes no redraws.
 
 ## Sound
 
@@ -114,6 +163,15 @@ Hold L+R+Select in a game, or choose Back to library in the in-game menu, to
 return to the launcher. With crash rescue on, the game is copied where it is
 and the launcher offers Resume where you left. Handled script failures also return to the menu. The splash
 appears only on a fresh app launch. About includes dated release notes.
+
+### Game packer page
+
+"Make your games smaller" shows the web packer: three steps, measured examples
+and a QR code. It appears once per update between the news and Support HardRPG,
+and from the info page with Square. After the error report of a game that ran
+out of memory and is not packed, the same page appears as a tip
+(`ranOutOfMemory` and `unpackedGameName` in `model.cpp`). The address is only in
+`release.h`; after changing it, run `scripts/make-packer-qr.py`.
 
 ## Languages and the welcome guide
 

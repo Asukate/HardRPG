@@ -1,4 +1,4 @@
-# mkxp-z-vita · HardRPG
+# HardRPG
 
 <p align="center"><b>English</b> | <a href="docs/i18n/README.ja.md">日本語</a> | <a href="docs/i18n/README.es.md">Español</a> | <a href="docs/i18n/README.pt-BR.md">Português (Brasil)</a> | <a href="docs/i18n/README.zh-Hans.md">简体中文</a></p>
 
@@ -6,20 +6,20 @@
   <img src="docs/images/readme-header.gif" width="900" alt="HardRPG on a PS Vita: the launcher, MV and MZ games such as Fear &amp; Hunger 2: Termina, Look Outside and The Coffin of Andy and Leyley, then To the Moon, LISA, Hylics and other games">
 </p>
 
-<p align="center"><b>Play your RPG Maker games on PlayStation Vita</b><br>XP · VX · VX Ace · 2000 · 2003 · Dante 98 · MV / MZ (alpha)</p>
+<p align="center"><b>Play your RPG Maker games on PlayStation Vita</b><br>XP · VX · VX Ace · 2000 · 2003 · Dante 98 · MV / MZ</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-PS%20Vita-0070d1?style=for-the-badge" alt="Platform: PS Vita">
-  <a href="#status"><img src="https://img.shields.io/badge/Status-Alpha-orange?style=for-the-badge" alt="Status: Alpha"></a>
+  <a href="#status"><img src="https://img.shields.io/badge/Status-Beta-orange?style=for-the-badge" alt="Status: Beta"></a>
   <a href="docs/COMPATIBILITY.md"><img src="https://img.shields.io/badge/RPG%20Maker-XP%20%2F%20VX%20%2F%20Ace%20%2F%202000%20%2F%202003%20%2F%20Dante%2098%20%2F%20MV%20%2F%20MZ-5865f2?style=for-the-badge" alt="RPG Maker: XP, VX, VX Ace, 2000, 2003, Dante 98, MV, MZ"></a>
-  <a href="https://github.com/Asukate/mkxp-z-vita/stargazers"><img src="https://img.shields.io/github/stars/Asukate/mkxp-z-vita?style=for-the-badge&logo=github&label=Star%20HardRPG&color=f5c542" alt="Star HardRPG on GitHub"></a>
+  <a href="https://github.com/Asukate/HardRPG/stargazers"><img src="https://img.shields.io/github/stars/Asukate/HardRPG?style=for-the-badge&logo=github&label=Star%20HardRPG&color=f5c542" alt="Star HardRPG on GitHub"></a>
 </p>
 
 <p align="center"><a href="#install">Install</a> · <a href="#add-your-games">Add games</a> · <a href="#what-hardrpg-can-do">Features</a> · <a href="#using-hardrpg">Use</a> · <a href="#per-game-settings-and-controls">Controls</a> · <a href="#artwork-game-info-and-title-music">Artwork</a> · <a href="#compatibility">Compatibility</a> · <a href="#something-went-wrong">Help</a> · <a href="#faq">FAQ</a> · <a href="#building">Build</a> · <a href="#support-hardrpg">Support</a></p>
 
 
 **HardRPG** plays RPG Maker XP, VX, VX Ace, 2000, 2003, Dante 98, MV and MZ
-games on the PS Vita (MV and MZ in early alpha).
+games on the PS Vita (MV and MZ in beta).
 Copy your games to the Vita and play them from a game library with covers.
 XP, VX and VX Ace games run natively on mkxp-z-vita, this repository's Vita
 port of [mkxp-z](https://github.com/mkxp-z/mkxp-z). RPG Maker 2000 and 2003
@@ -42,7 +42,7 @@ You need a homebrew-enabled Vita. Get HardRPG from these sources:
 
 | Where | How |
 | --- | --- |
-| [GitHub Releases](https://github.com/Asukate/mkxp-z-vita/releases/latest) | Download the `.vpk`, copy it to the Vita and install it with [VitaShell](https://github.com/TheOfficialFloW/VitaShell). |
+| [GitHub Releases](https://github.com/Asukate/HardRPG/releases/latest) | Download the `.vpk`, copy it to the Vita and install it with [VitaShell](https://github.com/TheOfficialFloW/VitaShell). |
 | [VitaDB Downloader](https://github.com/Rinnegatamante/VitaDB-Downloader) | On the Vita, search for **HardRPG** and install. |
 | [NeoVitaDB Downloader](https://github.com/robin994/NeoVitaDB-Downloader) | On the Vita, search for **HardRPG** and install. |
 | [VitaForge](https://github.com/josephinoo/vitaForge) | On the Vita, search for **HardRPG** and install. |
@@ -227,25 +227,26 @@ A font included in the game's own `Fonts` folder always comes first.
 ## Status
 
 > [!NOTE]
-> HardRPG is in alpha. Many games play well, some have problems, and a few do
+> HardRPG is in beta. Many games play well, some have problems, and a few do
 > not start. Check the [compatibility list](docs/COMPATIBILITY.md) for your game.
 
-**0.7.5 Alpha** is the current release. New in 0.7.5:
+**0.8.0 Beta** is the current release. New in 0.8.0:
 
-- **Faster MV and MZ games:** drawing runs on its own CPU core, games start faster and use less memory. Fear & Hunger 1 and 2 battles and menus are faster.
-- **More games work:** Idol of Fear, Your Turn To Die (the touchscreen works as a mouse), Noelle Does Her Best!, older MV games, Harem in Another World, Escaped Chasm (its videos play), Vitamin Quest 2ND Attract, Princess of Zeven, Kodachi, Bible Violet, Demoness Litty, Didnapper and Pokémon Iberia, Reborn and Nova.
-- **Circle or Cross:** the launcher and HardRPG's menus in every engine confirm with the button your Vita uses ([#56](https://github.com/Asukate/mkxp-z-vita/issues/56)).
-- **Faster VX Ace starts** and a CPU speed setting.
+- **Pokémon Essentials games:** Uranium, Infinite Fusion, Insurgence, Reborn, Rejuvenation, Desolation, Xenoverse, Iberia and Nova run ([#43](https://github.com/Asukate/HardRPG/issues/43)).
+- **[Game Packer](https://asukate.github.io/HardRPG/packer/):** a web page that makes your own games smaller, faster to copy and lighter on memory.
+- **MV and MZ games:** far fewer memory crashes, and faster scripts, maps, menus and battles.
+- **Dozens of reported games fixed**, and Monster Girl Quest! Paradox 3.06 runs.
+- **Launcher:** a Storage page, a Files tab for each game, 3D tilt and DLsite artwork.
 
-Full list: [0.7.5 release notes](docs/RELEASE-NOTES-0.7.5.md).
+Full list: [0.8.0 release notes](docs/RELEASE-NOTES-0.8.0.md).
 
-Older versions: [0.7.0](docs/RELEASE-NOTES-0.7.0.md) · [0.6.2](docs/RELEASE-NOTES-0.6.2.md) · [0.6.1](docs/RELEASE-NOTES-0.6.1.md) · [0.6.0](docs/RELEASE-NOTES-0.6.0.md) · [0.5.3](docs/RELEASE-NOTES-0.5.3.md) · [0.5.2](docs/RELEASE-NOTES-0.5.2.md) ·
+Older versions: [0.7.5](docs/RELEASE-NOTES-0.7.5.md) · [0.7.0](docs/RELEASE-NOTES-0.7.0.md) · [0.6.2](docs/RELEASE-NOTES-0.6.2.md) · [0.6.1](docs/RELEASE-NOTES-0.6.1.md) · [0.6.0](docs/RELEASE-NOTES-0.6.0.md) · [0.5.3](docs/RELEASE-NOTES-0.5.3.md) · [0.5.2](docs/RELEASE-NOTES-0.5.2.md) ·
 [0.5.1](docs/RELEASE-NOTES-0.5.1.md) · [0.5.0](docs/RELEASE-NOTES-0.5.0.md) ·
 [0.4.9](docs/RELEASE-NOTES-0.4.9.md) · [0.4.8](docs/RELEASE-NOTES-0.4.8.md) ·
 [0.4.7](docs/RELEASE-NOTES-0.4.7.md) · [0.4.6](docs/RELEASE-NOTES-0.4.6.md) ·
 [0.4.5](docs/RELEASE-NOTES-0.4.5.md) · [0.4.0](docs/RELEASE-NOTES-0.4.0.md) ·
 [0.3.1](docs/RELEASE-NOTES-0.3.1.md) · [0.3.0](docs/RELEASE-NOTES-0.3.0.md) ·
-[0.2.1](docs/RELEASE-NOTES-0.2.1.md) · [all releases](https://github.com/Asukate/mkxp-z-vita/releases)
+[0.2.1](docs/RELEASE-NOTES-0.2.1.md) · [all releases](https://github.com/Asukate/HardRPG/releases)
 
 ## What HardRPG can do
 
@@ -258,7 +259,7 @@ Older versions: [0.7.0](docs/RELEASE-NOTES-0.7.0.md) · [0.6.2](docs/RELEASE-NOT
   See [HardRPG achievements](docs/ACHIEVEMENTS.md) for catalogs and game-script integration.
 - RPG Maker **2000 and 2003** games run on the built-in EasyRPG Player, from the
   same library.
-- RPG Maker **MV and MZ** games (early alpha) run natively on a built-in V8
+- RPG Maker **MV and MZ** games (beta) run natively on a built-in V8
   JavaScript and vitaGL runtime, from the same library, with the in-game menu,
   cheats, controls, on-screen keyboard, crash rescue, fast forward and volume
   boost. Performance drops, loading stalls and untested plugins are still common.
@@ -268,8 +269,8 @@ Older versions: [0.7.0](docs/RELEASE-NOTES-0.7.0.md) · [0.6.2](docs/RELEASE-NOT
 - Games from Steam, itch.io, DLsite or a free download are added the same
   way: copy the game's folder to the Vita as it is, with nothing to convert or
   repack.
-- Some **Pokémon Essentials** fan games (Pokémon Uranium, Pokémon Insurgence)
-  partly work.
+- **Pokémon Essentials** fan games run: Uranium, Infinite Fusion, Insurgence,
+  Reborn, Rejuvenation, Desolation, Xenoverse, Iberia and Nova.
 
 **Library**
 
@@ -368,8 +369,8 @@ Highlight a game, press **Triangle**, then **Game settings**:
 - **Audio and MIDI:** volume boost (up to 400% for games that stay quiet even
   at full Vita volume, such as Hylics), sound, MIDI reverb and chorus.
 - **Performance and speed:** an in-game overlay (FPS, frame timing, or full
-  stats with CPU, memory and battery), fast forward, crash rescue and save
-  backups.
+  stats with CPU, memory and battery), fast forward, crash rescue, save
+  backups and, for XP, VX and VX Ace games, Faster scripts.
 - **Saves:** every backed up version of each save, with its map, leader,
   level and play time; restore one (the save it replaces is kept too), back
   up now, or put back saves missing from the game.
@@ -435,8 +436,7 @@ Sound**.
 
 ## Compatibility
 
-HardRPG runs RPG Maker XP, VX, VX Ace, 2000, 2003, Dante 98, and (in early
-alpha) MV and MZ games. Some games stop with a script error, and very demanding
+HardRPG runs RPG Maker XP, VX, VX Ace, 2000, 2003, Dante 98, and (in beta) MV and MZ games. Some games stop with a script error, and very demanding
 games can run slowly.
 
 **Frame rates:** each RPG Maker version has its own speed limit. XP games run
@@ -471,15 +471,14 @@ run at the PC-98's **56 fps**.
 | OFF, Ib, Yume Nikki, Flow | 2000/2003 | ✅ Yes, through the built-in EasyRPG Player |
 | Peret em Heru: For the Prisoners | Dante 98 | ✅ Yes, natively (OpenDT) |
 | Corpse Party (1996, PC-98 original) | Dante 98 | 🟡 Plays at full speed with sound and saving, later parts untested |
-| Pokémon Uranium, Pokémon Insurgence | XP (Pokémon Essentials) | 🟡 Plays, progression untested |
-| Pokémon Infinite Fusion | XP (Pokémon Essentials) | ⛔ No: needs more memory than the Vita gives the game |
-| Fear & Hunger | MV | 🟡 Plays (early alpha; slowdowns in heavy areas and battles, later parts untested) |
-| Fear & Hunger 2: Termina | MV | 🟡 Plays (early alpha; slow loads and frame drops on busy maps, later parts untested) |
-| The Coffin of Andy and Leyley | MV | 🟡 Plays (early alpha; occasional stalls, later parts untested) |
-| Felvidek | MV | 🟡 Plays (early alpha; movies and maps work, later parts untested) |
-| Trench Face | MV | 🟡 Plays (early alpha; brief stalls on map changes, later parts untested) |
-| Look Outside | MZ | 🟡 Plays (early alpha; later parts untested) |
-| Saihate Station | MZ | 🟡 Plays (early alpha; frame drops in heavy scenes, later parts untested) |
+| Pokémon Reborn, Rejuvenation, Desolation, Xenoverse, Iberia, Nova, Uranium, Insurgence, Infinite Fusion | XP (Pokémon Essentials) | 🟡 Plays, later parts untested |
+| Fear & Hunger | MV | 🟡 Plays (beta; slowdowns in heavy areas and battles, later parts untested) |
+| Fear & Hunger 2: Termina | MV | 🟡 Plays (beta; slow loads and frame drops on busy maps, later parts untested) |
+| The Coffin of Andy and Leyley | MV | 🟡 Plays (beta; occasional stalls, later parts untested) |
+| Felvidek | MV | 🟡 Plays (beta; movies and maps work, later parts untested) |
+| Trench Face | MV | 🟡 Plays (beta; brief stalls on map changes, later parts untested) |
+| Look Outside | MZ | 🟡 Plays (beta; later parts untested) |
+| Saihate Station | MZ | 🟡 Plays (beta; frame drops in heavy scenes, later parts untested) |
 
 A game that is not listed has not been tested yet. Most XP, VX, VX Ace, 2000
 and 2003 games start, so try it. The full
@@ -488,16 +487,14 @@ game that is not on the list? [Tell us](docs/COMPATIBILITY.md#tested-a-game),
 even if it runs fine.
 
 > [!NOTE]
-> **RPG Maker MV and MZ support is in early alpha testing.** Tested games start
+> **RPG Maker MV and MZ support is in beta testing.** Tested games start
 > and play, but none have been played from start to finish yet, and frame drops,
 > loading stalls, memory limits and plugin incompatibilities are still common.
 > Reports and saves from MV/MZ testing are very welcome.
 
 > [!NOTE]
-> **Pokémon Essentials games** are new and only partly supported: Pokémon
-> Uranium and Pokémon Insurgence play, but some maps and battles run below
-> the game's own speed limit; Pokémon Infinite Fusion does not start. Other
-> Essentials fan games have not been tested.
+> **Pokémon Essentials games** are made to run at 40 fps, or 50 in Uranium.
+> Other Essentials games may work too: try them and tell us.
 
 ## Something went wrong?
 
@@ -510,7 +507,7 @@ the game again offers to resume where it was at the last map change or battle
 start. The copy is kept in `ux0:/data/hardrpg/rescue/` and never replaces your
 saves.
 
-To report a problem, [open an issue](https://github.com/Asukate/mkxp-z-vita/issues)
+To report a problem, [open an issue](https://github.com/Asukate/HardRPG/issues)
 and include:
 
 - the game's name and version (and where you got it, such as Steam),
@@ -547,7 +544,7 @@ in the report. Older versions of each save (save backups) are in
 
 **Can a PS Vita play RPG Maker games?**
 Yes, with homebrew (HENkaku or Ensō). HardRPG plays RPG Maker XP, VX, VX Ace,
-2000, 2003, Dante 98, and (in early alpha) MV and MZ games. See [Install](#install).
+2000, 2003, Dante 98, and (in beta) MV and MZ games. See [Install](#install).
 
 **Can I play RPG Maker XP, VX or VX Ace games on the Vita?**
 Yes. HardRPG runs them natively, with a real Ruby interpreter, like the PC
@@ -558,7 +555,7 @@ archive work too.
 Yes, all of them play on HardRPG. See the [popular games table](#compatibility).
 
 **What about RPG Maker MV and MZ games, such as Fear & Hunger, Look Outside or OMORI?**
-MV and MZ support is now available in **early alpha testing** starting in 0.7.0.
+MV and MZ support is now available in **beta testing** starting in 0.7.0.
 HardRPG runs MV and MZ games natively on a built-in V8 JavaScript and vitaGL
 runtime. Several games already start and play (including Fear & Hunger,
 Fear & Hunger 2: Termina, The Coffin of Andy and Leyley, Felvidek, Trench Face,
@@ -574,14 +571,14 @@ you can install.
 
 **How is it different from EasyRPG Player for the Vita?**
 EasyRPG Player plays RPG Maker 2000 and 2003 games only. HardRPG includes
-EasyRPG Player for those, and adds XP, VX, VX Ace, Dante 98 and alpha MV/MZ
+EasyRPG Player for those, and adds XP, VX, VX Ace, Dante 98 and MV/MZ
 games, all in one library with covers, per-game controls, crash rescue and the
 in-game menu. Your 2000 and 2003 games can stay in EasyRPG's folder: add it
 with the folder browser.
 
 **Can I play my Steam RPG Maker games on the Vita?**
 If the game was made with RPG Maker XP, VX, VX Ace, 2000, 2003, MV or MZ, yes
-(with MV and MZ in early alpha testing). Copy its folder from Steam's install
+(with MV and MZ in beta testing). Copy its folder from Steam's install
 folder (`steamapps/common/<game>`) to `ux0:/data/hardrpg/games/`. Copy the
 folder with `Game.ini`, `RPG_RT.ini`, or `index.html` / `www/` in it.
 
@@ -685,7 +682,7 @@ Please [report it](#something-went-wrong), with your save if you can.
 
 ## Screenshots
 
-MV and MZ games (alpha), on a PS Vita running HardRPG 0.7.0:
+MV and MZ games, on a PS Vita running HardRPG 0.7.0:
 
 <table>
   <tr>
@@ -864,7 +861,7 @@ pays for the time and tools that bring more games and engines to the Vita.
 
 <table>
 <tr>
-<td align="center" width="50%"><a href="https://github.com/Asukate/mkxp-z-vita"><img src="docs/images/how-to-star.gif" alt="Pressing Star on the HardRPG GitHub page"></a><br><b>Star:</b> press <b>Star</b> at the top right of this page.</td>
+<td align="center" width="50%"><a href="https://github.com/Asukate/HardRPG"><img src="docs/images/how-to-star.gif" alt="Pressing Star on the HardRPG GitHub page"></a><br><b>Star:</b> press <b>Star</b> at the top right of this page.</td>
 <td align="center" width="50%"><a href="https://github.com/sponsors/Asukate"><img src="docs/images/how-to-sponsor.gif" alt="Pressing Sponsor, then choosing monthly or one-time and a tier"></a><br><b>Sponsor:</b> <a href="https://github.com/sponsors/Asukate">github.com/sponsors/Asukate</a>, monthly or one-time, any amount.</td>
 </tr>
 </table>

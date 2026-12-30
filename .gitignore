@@ -18,3 +18,4 @@ __pycache__/
 *.code-workspace
 *.bak
 .DS_Store
+/tools/packer/encode.so
