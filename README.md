@@ -834,7 +834,7 @@ More games, captured on a PS Vita running HardRPG 0.3.0:
   </tr>
 </table>
 
-<!-- 15ca90970e383a98a3197bb29065ca8ff7080cd96f4965fa4585f6ce3df5d687 -->
+<!-- dfe09304d6a167f7a09574a0e251fc08cb67a002dfd058a2d620662e32b77d07 -->
 
 ## Building
 

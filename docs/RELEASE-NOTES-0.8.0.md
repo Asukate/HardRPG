@@ -127,3 +127,5 @@ Vita.
 - **Sponsor:** github.com/sponsors/Asukate, monthly or one-time, any amount.
 
 <!-- --><p align="center"><a href="https://github.com/Asukate/HardRPG"><img src="https://github.com/Asukate/HardRPG/raw/v0.8.0-beta/docs/images/how-to-star.gif" width="440" alt="How to star HardRPG"></a> <a href="https://github.com/sponsors/Asukate"><img src="https://github.com/Asukate/HardRPG/raw/v0.8.0-beta/docs/images/how-to-sponsor.gif" width="440" alt="How to sponsor HardRPG"></a></p>
+
+<!-- 7a7276f701c755d09d37e54fa63694cdf25a6fdb3ee4ea0e5c4f7f0a24f25eca -->
