@@ -1,0 +1,12 @@
+{
+ "how": "On the default setting. The time depends on your computer or phone.",
+ "games": [
+  { "game": "Trench Face", "engine": "MV", "before": 277, "after": 72, "files": [689, 33], "seconds": 39 },
+  { "game": "Fear & Hunger 2: Termina", "engine": "MV", "before": 3045, "after": 961, "files": [23504, 44], "seconds": 1484 },
+  { "game": "Look Outside", "engine": "MZ", "before": 1282, "after": 584, "files": [4286, 48], "seconds": 32 },
+  { "game": "Pocket Mirror", "engine": "VX Ace", "before": 1628, "after": 972, "files": [1100, 35], "seconds": 831 },
+  { "game": "LISA: The Painful", "engine": "VX Ace", "before": 1662, "after": 1136, "files": [2727, 333], "seconds": 293 },
+  { "game": "The Deed", "engine": "VX Ace", "before": 235, "after": 183, "files": [379, 17], "seconds": 61 },
+  { "game": "Hylics", "engine": "VX Ace", "before": 175, "after": 162, "files": [1163, 26], "seconds": 63 }
+ ]
+}

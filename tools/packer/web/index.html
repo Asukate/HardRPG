@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The page may only load its own files and cannot send anything anywhere. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; media-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Make smaller copies of RPG Maker games for HardRPG on the PS Vita, inside your browser.">
+<title>HardRPG Game Packer</title>
+<link rel="icon" href="emblem.svg">
+<link rel="stylesheet" href="style.css">
+<script src="site.js"></script>
+</head>
+<body>
+<header>
+  <img src="emblem.svg" alt="" width="40" height="40">
+  <img class="word" src="wordmark.svg" alt="HardRPG" height="28">
+  <span class="name">Game Packer</span>
+</header>
+<main>
+  <noscript><p class="note bad">This page needs JavaScript.</p></noscript>
+  <div id="message" role="alert"></div>
+
+  <section id="choose">
+    <h1>Make your games smaller for the Vita</h1>
+    <p class="lead" id="how">Choose a game folder, or a folder with many games. You get smaller copies. Your games stay as they are, and nothing is uploaded.</p>
+    <div id="drop">
+      <button id="pick" class="main">Choose game folder</button>
+      <button id="pickZip">Choose ZIP</button>
+      <span class="hint">or drop folders or ZIPs here</span>
+      <input id="files" type="file" webkitdirectory hidden>
+      <input id="zips" type="file" accept=".zip,application/zip,application/x-zip-compressed" multiple hidden>
+    </div>
+    <p class="hint">For RPG Maker XP, VX, VX Ace, MV and MZ. The small copy needs <b>HardRPG 0.8</b> or newer.</p>
+    <p class="hint" id="support" hidden></p>
+    <video id="film" muted loop playsinline controls preload="metadata" aria-label="How it works, from the packer to the Vita" hidden></video>
+    <h2>Before and after</h2>
+    <ul id="results" class="results"></ul>
+    <p class="hint" id="measured"></p>
+    <h2>Then, on the Vita</h2>
+    <ol class="then">
+      <li id="thenCopy">Copy the new game folder to <code>ux0:/data/hardrpg/games/</code></li>
+      <li>Open HardRPG. The game is in your library.</li>
+    </ol>
+    <p>Already playing this game on the Vita? Copy your saves into the new folder. The page shows you how when it is done.</p>
+  </section>
+
+  <section id="reading" hidden>
+    <h1 id="readTitle">Reading the game</h1>
+    <p id="readCount" class="lead" aria-live="polite"></p>
+    <button id="stopReading">Cancel</button>
+  </section>
+
+  <section id="found" hidden>
+    <h1 id="foundTitle" tabindex="-1"></h1>
+    <p class="lead">Untick what you do not want to pack.</p>
+    <div class="buttons"><button id="tickAll">Tick all</button><button id="tickNone">Tick none</button></div>
+    <ul id="foundList" class="found"></ul>
+    <details id="foundOthers" hidden><summary></summary><ul></ul></details>
+    <div class="go buttons"><button id="addFound" class="main"></button><button id="dropFound">Cancel</button></div>
+  </section>
+
+  <section id="queue" hidden>
+    <h1 id="queueTitle" tabindex="-1"></h1>
+    <div id="overall">
+      <progress id="allProgress" max="1" value="0" aria-label="All games"></progress>
+      <p id="allText" class="lead"></p>
+    </div>
+    <div id="result" hidden>
+      <div class="compareSizes" id="sizes"></div>
+      <p class="hint" id="card"></p>
+    </div>
+    <div id="quality">
+      <h2 id="levelTitle">How to pack</h2>
+      <div class="levels row" role="radiogroup" aria-labelledby="levelTitle">
+        <label class="level"><input type="radio" name="level" value="lossless">
+          <span class="text"><b>No loss</b><small>Every picture and sound stays exactly as it is.</small></span></label>
+        <label class="level"><input type="radio" name="level" value="balanced" checked>
+          <span class="text"><b>Balanced</b> <i class="tag good">Default</i><small>Much smaller. Pictures keep their size, colours and fine detail, sound stays as it is.</small></span></label>
+        <label class="level"><input type="radio" name="level" value="small">
+          <span class="text"><b>Smallest</b> <small>For a very full memory card. Large painted pictures and music lose some quality.</small></span></label>
+      </div>
+      <p class="hint">For all games in the list. A waiting game can have its own choice.</p>
+    </div>
+    <div class="go buttons" id="actions">
+      <button id="start" class="main"></button>
+      <button id="pause" class="main">Pause</button>
+      <button id="cancelAll">Cancel all</button>
+      <button id="add">Add games</button>
+      <button id="addZip">Add ZIPs</button>
+      <button id="place">Save somewhere else</button>
+      <button id="clear">Clear finished</button>
+    </div>
+    <p class="hint" id="need"></p>
+    <ol id="list" class="queue" aria-label="Games"></ol>
+    <div id="after" hidden>
+      <h2>Copy them to the Vita</h2>
+      <ol id="steps"></ol>
+    </div>
+    <p id="live" class="unseen" aria-live="polite"></p>
+  </section>
+
+  <section id="game" hidden>
+    <div class="title">
+      <div><p class="over" id="engine"></p><h1 id="gameName"></h1></div>
+      <button id="toList">Add more games</button>
+    </div>
+    <h2>What takes the space <span id="total"></span></h2>
+    <div id="bar" class="bar"></div>
+    <ul id="legend" class="legend"></ul>
+    <h2 id="gameLevelTitle">How to pack</h2>
+    <div class="levels" role="radiogroup" aria-labelledby="gameLevelTitle">
+      <label class="level"><input type="radio" name="gameLevel" value="lossless">
+        <span class="text"><b>No loss</b><small>Every picture and sound stays exactly as it is.</small></span>
+        <span class="size" id="size-lossless"></span></label>
+      <label class="level"><input type="radio" name="gameLevel" value="balanced" checked>
+        <span class="text"><b>Balanced</b> <i class="tag good">Default</i><small>Much smaller. Pictures keep their size, colours and fine detail, sound stays as it is.</small></span>
+        <span class="size" id="size-balanced"></span></label>
+      <label class="level"><input type="radio" name="gameLevel" value="small">
+        <span class="text"><b>Smallest</b> <small>For a very full memory card. Large painted pictures and music lose some quality. Compare below.</small></span>
+        <span class="size" id="size-small"></span></label>
+    </div>
+    <div class="go">
+      <button id="pack" class="main">Choose where to save</button>
+      <p class="hint" id="needOne"></p>
+    </div>
+    <div id="compare" hidden>
+      <div class="title"><h2>Compare pictures</h2><span class="buttons"><button id="prev" aria-label="Previous picture">‹</button><span id="which"></span><button id="next" aria-label="Next picture">›</button></span></div>
+      <div class="pair">
+        <figure><figcaption>Original <span id="sizeA"></span></figcaption><canvas id="a" tabindex="0" aria-label="Original picture"></canvas></figure>
+        <figure><figcaption>Smallest <span id="sizeB"></span></figcaption><canvas id="b" aria-label="Packed picture"></canvas></figure>
+      </div>
+      <p class="hint" id="pictureName"></p>
+      <p class="hint">Shown pixel for pixel as on the Vita. Drag to look around.</p>
+    </div>
+  </section>
+
+  <footer>
+    <details><summary>What changes in the copy</summary>
+      <ul>
+        <li>Pictures are saved in a smaller format. With “No loss”, every pixel stays the same.</li>
+        <li>Many small files of an MV or MZ game become a few big ones. They need less space on the card and copy faster.</li>
+        <li>Files only Windows needs are left out, such as Game.exe.</li>
+        <li>Sound, videos, fonts and saves stay as they are. Only “Smallest” changes music.</li>
+        <li>Every file of the copy is read again and checked.</li>
+        <li>The copy only works in HardRPG, not on a PC. Keep your original.</li>
+      </ul></details>
+    <details><summary>Good to know</summary>
+      <ul>
+        <li>RAR and 7z files, installers and ZIPs with a password: unpack them first.</li>
+        <li>Phones and browsers other than Chromium make a ZIP, for games up to 4 GB. HardRPG does not play from a ZIP: unpack it on a computer, or on the Vita with VitaShell. The Vita then needs space for both for a short time.</li>
+        <li>On a phone, use an up-to-date browser (on an iPhone at least iOS 16.4) and keep the page open and the screen on.</li>
+        <li>If you close the page, the games that are not finished have to be added again.</li>
+        <li>Some browsers refuse the main Downloads or Documents folder. Choose a folder inside it.</li>
+      </ul></details>
+    <p><a href="LICENSES.txt">Licences</a> · Only pack games you own.</p>
+  </footer>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,93 @@
+// codec.wasm: the picture, data and music encoders (codec.cpp).
+// Copyright (C) 2026 Asukate - GNU General Public License v3.
+export const KINDS = ['original', 'lossless WebP', '16-bit', 'GPU blocks', 'lossy WebP'];
+
+export class Codec {
+  static async load(module) {
+    const c = new Codec();
+    c.module = module;
+    await c.reset();
+    return c;
+  }
+  async reset() {
+    const none = () => 0;
+    const env = { wasi_snapshot_preview1: { fd_close: none, fd_seek: none, fd_write: none, proc_exit() { throw new Error('codec stopped'); } } };
+    this.x = (await WebAssembly.instantiate(this.module, env)).exports;
+    this.x._initialize();
+  }
+  get used() { return this.x.memory.buffer.byteLength; }
+  u8() { return new Uint8Array(this.x.memory.buffer); }
+  view() { return new DataView(this.x.memory.buffer); }
+  put(data) {
+    const p = this.x.hp_alloc(data.length + 1) >>> 0;
+    if (!p) throw new Error('out of memory');
+    this.u8().set(data, p);
+    return p;
+  }
+  take(p, n) { p >>>= 0; const r = this.u8().slice(p, p + n); this.x.hp_free(p); return r; }
+
+  size(data) {
+    if (String.fromCharCode(...data.subarray(0, 4)) === 'HPIC') {
+      const d = new DataView(data.buffer, data.byteOffset);
+      return [d.getUint32(8, true), d.getUint32(12, true)];
+    }
+    const p = this.put(data), o = this.x.hp_alloc(8) >>> 0;
+    const ok = this.x.hp_probe(p, BigInt(data.length), o, o + 4), v = this.view();
+    const r = ok ? [v.getInt32(o, true), v.getInt32(o + 4, true)] : null;
+    this.x.hp_free(p); this.x.hp_free(o);
+    return r;
+  }
+  // mode 0: no loss; 3: smallest. The two limits are what a lossy picture must reach at Vita size.
+  picture(data, mode, webp, stored, shown, drawn) {
+    const p = this.put(data), o = this.x.hp_alloc(128) >>> 0, r = o + 32;
+    let v = this.view();
+    [mode, +webp, stored[0], stored[1]].forEach((n, i) => v.setInt32(o + 4 * i, n, true));
+    [shown, 33, 0.85].forEach((n, i) => v.setFloat32(o + 16 + 4 * i, n, true));
+    v.setInt32(o + 28, +!!drawn, true);
+    const ok = this.x.hp_picture(p, BigInt(data.length), o, r);
+    this.x.hp_free(p);
+    let out = null;
+    if (ok) {
+      v = this.view();
+      const i = n => v.getInt32(r + n, true);
+      out = { size: Number(v.getBigUint64(r + 8, true)), kind: i(16), width: i(20), height: i(24), storedW: i(28), storedH: i(32) };
+      out.data = this.take(i(0), out.size);
+    }
+    this.x.hp_free(o);
+    return out;
+  }
+  out(call) {   // for functions that hand back a buffer they made
+    const o = this.x.hp_alloc(4) >>> 0;
+    this.view().setUint32(o, 0, true);
+    const n = call(o), q = this.view().getUint32(o, true);
+    this.x.hp_free(o);
+    return [n >>> 0, q];
+  }
+  shown(data, w, h) {
+    const p = this.put(data);
+    const [ok, q] = this.out(o => this.x.hp_shown(p, data.length, w, h, o));
+    this.x.hp_free(p);
+    return ok ? this.take(q, w * h * 4) : null;
+  }
+  zstd(data) {
+    const p = this.put(data);
+    const [n, q] = this.out(o => this.x.hp_zstd(p, data.length, o));
+    this.x.hp_free(p);
+    if (!n) throw new Error('compression failed');
+    return this.take(q, n);
+  }
+  unzstd(data, size) {
+    const p = this.put(data), q = this.x.hp_alloc(size + 1) >>> 0;
+    const ok = this.x.hp_unzstd(p, data.length, q, size);
+    this.x.hp_free(p);
+    const r = this.take(q, size);
+    if (!ok) throw new Error('damaged data');
+    return r;
+  }
+  ogg(data) {
+    const p = this.put(data);
+    const [n, q] = this.out(o => this.x.hp_ogg(p, data.length, o));
+    this.x.hp_free(p);
+    return n ? this.take(q, n) : null;
+  }
+}
