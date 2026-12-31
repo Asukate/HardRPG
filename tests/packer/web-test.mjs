@@ -295,6 +295,23 @@ await test('a browser without folder access makes a ZIP', async () => {
     compare(`${work}/pc/Paper Lanterns-balanced`, `${out}/unzipped/Paper Lanterns`);
   } finally { await b.close(); }
 });
+await test('Windows gets a ZIP: its browsers refuse to write Game.ini', async () => {
+  const out = fresh(), b = await browser();
+  b.click = q => b.eval(`document.querySelector(${JSON.stringify(q)}).click()`, true);
+  try {
+    await b.send('Emulation.setUserAgentOverride', { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36' });
+    await b.open(url);
+    await b.raw('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: out });
+    await game(b, xp);
+    await b.click('#pack');
+    await title(b, /^Ready/);
+    await act(b, 'Lantern Keeper', 'zip');
+    for (let i = 0; !existsSync(`${out}/Lantern Keeper.zip`) && i < 100; ++i) await sleep(100);
+    await sleep(500);
+    execFileSync('python3', ['-c', 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; z.extractall(sys.argv[2])', `${out}/Lantern Keeper.zip`, `${out}/unzipped`]);
+    compare(`${work}/pc/Lantern Keeper-balanced`, `${out}/unzipped/Lantern Keeper`);
+  } finally { await b.close(); }
+});
 await test('a small window', async page => {
   const b = await page(fresh(), { width: 360, height: 640 });
   await game(b, mv); await b.click('[name=gameLevel][value=small]'); await b.until('document.getElementById("which").innerText', 120);

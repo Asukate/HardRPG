@@ -42,7 +42,7 @@ export class Queue {
         g.name = this.free(game.name, g);
         Object.assign(g, { engine: game.engine, title: game.title, before: total(game.files), count: game.files.length, cost: Object.fromEntries(LEVELS.map(l => [l, costs(game, l)])) });
         if (game.packed) return this.set(g, 'failed', 'This game is already packed. Choose the original.');
-        if (!this.canWrite && g.before > (await this.store).limit) return this.set(g, 'failed', (await this.store).disk ? 'Larger than 4 GB. Use a Chromium browser on a computer for it.' :
+        if (!this.canWrite && g.before > (await this.store).limit) return this.set(g, 'failed', (await this.store).disk ? 'Larger than 4 GB, which is too much for a ZIP. A Chromium browser on Linux or Mac can pack it into a folder.' :
           `Larger than ${sizeText((await this.store).limit)}, the most this browser can keep in memory. Use a normal window instead of a private one, or a Chromium browser on a computer.`);
         if (this.games.filter(x => x.state !== 'done').length === 1) g.game = game;     // about to be looked at
         this.set(g, 'waiting');

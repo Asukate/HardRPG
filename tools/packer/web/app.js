@@ -12,7 +12,8 @@ const $ = id => document.getElementById(id);
 // iPads call themselves Macintosh, but a Mac has no touch screen.
 const phone = /Android|iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 // A phone gets a ZIP even when it could write folders: one file is easier to send to the Vita.
-const canWrite = !phone && 'showDirectoryPicker' in window;
+// Browsers on Windows refuse to write .ini and .dll files into a folder, and every XP, VX and VX Ace game has a Game.ini (#140).
+const canPick = !phone && 'showDirectoryPicker' in window, canWrite = canPick && !/Windows/.test(navigator.userAgent);
 const store = canWrite ? null : Store.open(phone ? 3e8 : 1e9);
 const cores = navigator.hardwareConcurrency || 4;
 // Half of the processor, so that the computer stays usable. ?workers=N for tests.
@@ -112,7 +113,7 @@ async function bringZips(files, plain = 0) {
 }
 $('pick').onclick = $('add').onclick = async () => {
   say();
-  if (!canWrite) return $('files').click();
+  if (!canPick) return $('files').click();
   try { await bring([await showDirectoryPicker({ id: 'game', mode: 'read' })]); } catch (e) { if (e.name !== 'AbortError') failed(e); }
 };
 $('files').onchange = e => { try { const f = readPicked(e.target.files); if (f.files.length) bring([f]).catch(failed); } catch (x) { failed(x); } e.target.value = ''; };
