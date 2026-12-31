@@ -14,7 +14,7 @@ const phone = /Android|iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintos
 // A phone gets a ZIP even when it could write folders: one file is easier to send to the Vita.
 // Browsers on Windows refuse to write .ini and .dll files into a folder, and every XP, VX and VX Ace game has a Game.ini (#140).
 const canPick = !phone && 'showDirectoryPicker' in window, canWrite = canPick && !/Windows/.test(navigator.userAgent);
-const store = canWrite ? null : Store.open(phone ? 3e8 : 1e9);
+const store = canWrite ? null : Store.open(phone ? 3e8 : 1e9, phone ? 4e9 : Infinity);
 const cores = navigator.hardwareConcurrency || 4;
 // Half of the processor, so that the computer stays usable. ?workers=N for tests.
 const workers = Math.max(1, Number(new URLSearchParams(location.search).get('workers')) || Math.min(phone ? 2 : 8, Math.floor(cores / 2)));
@@ -97,7 +97,7 @@ if (!canWrite) $('thenCopy').replaceChildren('Copy the ZIP to the Vita. In VitaS
 store?.then(async s => {
   if (!s.disk) return support(`In this window only games up to ${size(s.limit)} are possible. Is it a private window? Use a normal one for bigger games.`);
   const free = await s.free();
-  support(free < 4e9 ? `Works here for games up to about ${size(free)}.` : 'Works for games up to 4 GB.');
+  support(free < s.limit && free < 2e10 ? `Works here for games up to about ${size(free)}.` : phone ? 'Works for games up to 4 GB.' : '');
 });
 $('pickZip').onclick = $('addZip').onclick = () => { say(); $('zips').click(); };
 $('zips').onchange = e => { const f = [...e.target.files]; e.target.value = ''; if (f.length) bringZips(f).catch(failed); };

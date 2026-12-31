@@ -3,8 +3,8 @@
 const FOLDER = 'packing';
 
 export class Store {
-  // most: bytes a game may have when everything has to stay in memory
-  static async open(most) {
+  // most: bytes a game may have when everything has to stay in memory; onDisk: the same when there is a disk
+  static async open(most, onDisk = Infinity) {
     const s = Object.assign(new Store(), { disk: false, limit: most, id: 0, waiting: new Map() });
     try {
       const root = await (await navigator.storage.getDirectory()).getDirectoryHandle(FOLDER, { create: true }), name = crypto.randomUUID();
@@ -20,7 +20,7 @@ export class Store {
       const f = await s.create();
       await f.write(new Uint8Array(1)); await f.close(); await f.remove();
       s.disk = true;
-      s.limit = 4e9;   // what a plain ZIP can hold
+      s.limit = onDisk;
     } catch { s.worker?.terminate(); }   // private windows and old browsers
     return s;
   }

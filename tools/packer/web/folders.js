@@ -162,18 +162,25 @@ export class ZipSink {
     const out = [], central = [], now = new Date();
     const date = [(now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1), ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()];
     const short = (...v) => { const b = new Uint8Array(v.length * 2), d = new DataView(b.buffer); v.forEach((n, i) => d.setUint16(i * 2, n, true)); return b; };
+    // Past 4 GB or 65535 files the ZIP64 fields take over; smaller copies stay plain ZIPs.
+    const MAX = this.max || 0xffffffff, long = n => words(n % 2 ** 32, Math.floor(n / 2 ** 32));
     let at = 0, size = 0;
     for (const [path, blob] of this.files) {
+      if (blob.size >= 0xffffffff) throw new Error(`${path}: too large for a ZIP`);
       let crc = 0xffffffff;
       for (let i = 0; i < blob.size; i += 4 << 20) crc = crc32(new Uint8Array(await blob.slice(i, i + (4 << 20)).arrayBuffer()), crc);
       const name = bytesOf(this.name + '/' + path);
       const common = join([short(20, 0x800, 0, ...date), words((crc ^ 0xffffffff) >>> 0, blob.size, blob.size), short(name.length, 0)]);
-      const c = join([words(0x02014b50), short(20), common, short(0, 0, 0), words(0, at), name]);
+      const far = at >= MAX;
+      if (far) common.set(short(45), 0);
+      const c = join([words(0x02014b50), short(far ? 45 : 20), common.slice(0, 24), short(far ? 12 : 0), short(0, 0, 0), words(0, far ? 0xffffffff : at), name, ...(far ? [short(1, 8), long(at)] : [])]);
       out.push(words(0x04034b50), common, name, blob);
       at += 4 + common.length + name.length + blob.size;
       central.push(c); size += c.length;
     }
-    this.zip = new Blob([...out, ...central, words(0x06054b50), short(0, 0, central.length, central.length), words(size, at), short(0)], { type: 'application/zip' });
+    const n = central.length, big = at >= MAX || n >= 0xffff;
+    const end64 = big ? [words(0x06064b50), long(44), short(45, 45), words(0, 0), long(n), long(n), long(size), long(at), words(0x07064b50, 0), long(at + size), words(1)] : [];
+    this.zip = new Blob([...out, ...central, ...end64, words(0x06054b50), short(0, 0, Math.min(n, 0xffff), Math.min(n, 0xffff)), words(size, big ? 0xffffffff : at), short(0)], { type: 'application/zip' });
   }
   async remove() { this.files.clear(); await Promise.all(this.kept.splice(0).map(f => f.remove().catch(() => {}))); }
 }
