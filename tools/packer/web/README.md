@@ -3,6 +3,12 @@
 A static page that packs RPG Maker, WOLF RPG Editor and Dante 98 games for HardRPG inside the browser. Nothing is uploaded: the page's
 Content-Security-Policy only allows its own files.
 
+The footer and `hrpack.py --version` show the Game Packer version. Bump `PACKER_VERSION` in
+`pack.js` and `../hrpack.py` together before publishing changes. The parity test checks both.
+Use major.minor.patch independently of HardRPG and the report's `settings.version` format number.
+For issue reports, copy the version and quality line from **What changed** or reopen a packed ZIP
+or game folder. Old reports without `packer_version` cannot identify the exact build.
+
 - On your own computer: `../start-windows.bat` (nothing to install) or `../start-linux.sh` (Python 3; also for a Mac).
 - Start: `tools/packer/web/serve.sh`, then open <http://localhost:8790/>. Any static host works, also under a sub-path.
 - `rules.js`, `formats.js`: the rules and file formats of `../hrpack.py`. A change there belongs here too;

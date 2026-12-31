@@ -294,6 +294,8 @@ assert (work / 'easy2k_out/Sound/hit.ogg').read_bytes()[:4] == b'OggS' and not (
 import json
 packed_files = [f.stat().st_size for f in (work / 'easy2k_out').rglob('*') if f.is_file()]
 summary = json.loads((work / 'easy2k_out/hardrpg-packed.json').read_bytes())
+assert summary['packer_version'] == H.PACKER_VERSION
+assert H.identify(work / 'easy2k_out').endswith('Game Packer v' + H.PACKER_VERSION)
 assert summary['files_after'] == len(packed_files) and summary['after'] == sum(packed_files)
 assert summary['card_after_64k'] == H.card(packed_files)
 

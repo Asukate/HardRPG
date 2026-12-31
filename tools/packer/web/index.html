@@ -169,6 +169,7 @@
         <li>Many small files of an MV or MZ game become a few big ones. This can save space on the card and speed up copying.</li>
         <li>Files only Windows needs are left out, such as Game.exe.</li>
         <li>Balanced and Smallest can convert supported audio to Vorbis, reduce high sample rates to 44.1 kHz and combine nearly identical channels. Choose Custom and turn off audio compression to keep the original sound.</li>
+        <li>To check which version packed a game, open the packed folder or ZIP here, or look for <code>packer_version</code> in <code>hardrpg-packed.json</code> inside the game folder or its <code>www</code> folder.</li>
         <li>Every file of the copy is read again and checked.</li>
         <li>The copy only works in HardRPG, not on a PC. Keep your original.</li>
       </ul></details>
@@ -180,7 +181,7 @@
         <li>If you close the page, the games that are not finished have to be added again.</li>
         <li>Some browsers refuse the main Downloads or Documents folder. Choose a folder inside it.</li>
       </ul></details>
-    <p><a href="LICENSES.txt">Licences</a> · Only pack games you own.</p>
+    <p><span id="packerVersion"></span> · <a href="LICENSES.txt">Licences</a> · Only pack games you own.</p>
   </footer>
 </main>
 <script type="module" src="app.js"></script>

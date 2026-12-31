@@ -1,14 +1,15 @@
 // The page of the HardRPG Game Packer.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
-import { findGames } from './find.js';
+import { findGames, PACKED, packingDetails } from './find.js';
 import { PARENT, droppedFolder, folderTree, pickedTree, readPicked } from './folders.js';
-import { Pool, estimate, mixEstimate } from './pack.js';
+import { PACKER_VERSION, Pool, estimate, mixEstimate } from './pack.js';
 import { Queue, total } from './queue.js';
 import { LEVELS, NotAGame, kindOf } from './rules.js';
 import { Store } from './store.js';
 import { readZip } from './zip.js';
 
 const $ = id => document.getElementById(id);
+if ($('packerVersion')) $('packerVersion').textContent = 'Game Packer v' + PACKER_VERSION;
 // iPads call themselves Macintosh, but a Mac has no touch screen.
 const phone = /Android|iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 // A phone gets a ZIP even when it could write folders: one file is easier to send to the Vita.
@@ -224,6 +225,15 @@ async function take(games, others, plain = 0) {
     if (!queue.games.includes(added[0])) return;
     if (added[0].state === 'waiting') look(added[0]); else home();
   } else home();
+  if (!games.length && !plain && others.length === 1 && others[0].why.startsWith(PACKED)) {
+    const details = others[0].why.slice(PACKED.length);
+    $('message').replaceChildren(el('div', { className: 'note' },
+      'This copy is already packed for HardRPG. Include this line when reporting a problem.',
+      el('p', { className: 'packingDetails' }, details),
+      'To pack it again, choose the original game. ', el('button', { onclick: () => say() }, 'OK')));
+    $('message').scrollIntoView({ block: 'center' });
+    return;
+  }
   if (notes.length) tell(games.length ? 'Not added:' : notes.length > 1 ? 'No game was found:' : 'Not added.', notes);
 }
 function tell(text, notes) {
@@ -662,7 +672,8 @@ function moved(g, by) {
 }
 function report(r) {
   const line = (cls, ...cells) => el('tr', { className: cls }, ...cells.map(c => el('td', {}, c))), kinds = [...new Set(r.kinds.map(k => k.kind))];
-  return el('div', {}, el('p', { className: 'hint' }, `On a memory card with 64 KB blocks: ${size(r.card_before_64k)} before, ${size(r.card_after_64k)} after. ` +
+  return el('div', {}, el('p', { className: 'packingDetails' }, packingDetails(r)),
+  el('p', { className: 'hint' }, `On a memory card with 64 KB blocks: ${size(r.card_before_64k)} before, ${size(r.card_after_64k)} after. ` +
     `Took ${r.seconds < 60 ? Math.round(r.seconds) + ' seconds' : time(r.seconds)}. Packed data checked before saving.` +
     (r.skipped ? ` ${many(r.skipped, 'picture was', 'pictures were')} too large for this browser and stayed as they are.` : '')),
   el('table', {}, el('tr', {}, ...['', 'Files', 'Before', 'After'].map(t => el('th', {}, t))), ...kinds.flatMap(k => r.kinds.filter(x => x.kind === k)

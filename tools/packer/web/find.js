@@ -3,12 +3,36 @@
 import { PC98_DISK_EXTS, Pc98Fat } from './formats.js';
 
 const DEEP = 4, OURS = 'hardrpg packed';
-const PACKED = 'already packed for HardRPG', NOTHING = 'no supported RPG game in it';
+export const PACKED = 'already packed for HardRPG · ';
+const NOTHING = 'no supported RPG game in it';
 
-// 'game', a reason why it cannot be packed, or null when the folder says nothing by itself. Looks at names and the ini only.
+// Only show known settings from an imported report. Never infer its version from the current app.
+export function packingDetails(report) {
+  const version = report?.packer_version;
+  const known = typeof version === 'string' && /^[0-9]{1,6}(?:\.[0-9]{1,6}){2}$/.test(version);
+  const quality = new Map([['keep', 'No loss'], ['lossless', 'No loss'], ['balanced', 'Balanced'], ['small', 'Smallest']]);
+  const pictures = quality.get(report?.settings?.pictures), sound = quality.get(report?.settings?.sound);
+  return [known ? 'Game Packer v' + version : 'Game Packer version unknown',
+    pictures && 'Pictures ' + pictures, sound && 'Audio ' + sound].filter(Boolean).join(' · ');
+}
+
+// 'game', a reason why it cannot be packed, or null when the folder says nothing by itself. Reads only metadata for packed copies.
 export async function identify(t) {
   const names = [...t.files.keys()], www = t.dirs.has('www') ? await t.dirs.get('www').open() : null;
-  for (const d of [t, www]) if (d?.files.has('hardrpg.pak') || d?.files.has('hardrpg-packed.json')) return PACKED;
+  let packed = false;
+  for (const d of [t, www]) {
+    const entry = d?.files.get('hardrpg-packed.json');
+    if (entry || d?.files.has('hardrpg.pak')) packed = true;
+    // Check the declared size before inflating a ZIP entry and the actual file for folder handles.
+    const limit = 8 << 20;
+    if (!entry || entry.size > limit) continue;
+    try {
+      const file = await entry.file();
+      if (file.size > limit) continue;
+      return PACKED + packingDetails(JSON.parse(await file.text()));
+    } catch { /* An unreadable report still marks a packed game. */ }
+  }
+  if (packed) return PACKED + packingDetails(null);
   for (const d of [www, t]) {
     if (!d?.files.has('index.html')) continue;
     const js = d.dirs.has('js'), data = d.dirs.has('data');

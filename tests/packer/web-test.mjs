@@ -54,7 +54,7 @@ for (const [path, name] of [[mv, 'Paper Lanterns'], [xp, 'Lantern Keeper']]) for
     assert.equal(await state(b, name), 'Skipped');
     assert.equal(tree(`${out}/HardRPG packed`), was);
     await b.drop(`${out}/HardRPG packed/${name}`);
-    await message(b, /already packed/);
+    await message(b, /already packed[\s\S]*Game Packer v\d+\.\d+\.\d+.*Pictures No loss.*Audio No loss/);
   });
 
 await test('eight games: the folder, the list, one after the other', async page => {

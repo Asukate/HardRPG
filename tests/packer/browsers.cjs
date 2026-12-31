@@ -139,6 +139,11 @@ with zipfile.ZipFile(sys.argv[1]) as z:
  assert len(y)>35000 and sum(v*v for v in y)/len(y)<1e-6
 `,type+'-mix.zip',fakeKey);
     await open();
+    await add(type + '-mix');
+    await p.waitForSelector('#message .packingDetails');
+    assert.equal(await p.innerText('#message .packingDetails'),
+      (await p.innerText('#packerVersion')) + ' · Pictures No loss · Audio Smallest');
+    await open();
     log('custom estimates, queued settings, private key state and anti-aliasing OK');
     log('encrypted samples and empty comparisons OK');
     // Synthetic drag payload with both a directory handle and a ZIP. Both

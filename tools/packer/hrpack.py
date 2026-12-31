@@ -29,7 +29,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import engines_extra as E
 
-VERSION = 1
+VERSION = 1  # Settings format
+PACKER_VERSION = '1.0.0'
 PICTURES = {'.png', '.png_', '.rpgmvp', '.jpg', '.jpeg', '.bmp', '.webp'}
 SOUNDS = {'.ogg', '.ogg_', '.rpgmvo', '.wav', '.mp3', '.mp3_'}
 ALL_SOUNDS = SOUNDS | {'.mid', '.midi', '.wma', '.m4a', '.m4a_', '.rpgmvm'}
@@ -1206,7 +1207,8 @@ def pack(p, target):
     gone = collections.Counter()
     for f in drop:
         gone[f[3]] += f[1]
-    report = {'settings': {**settings, 'game': g.root.name}, 'engine': g.engine, 'screen': g.screen, 'seconds': round(seconds, 1),
+    report = {'packer_version': PACKER_VERSION, 'made_with': 'HardRPG Game Packer (native)',
+              'settings': {**settings, 'game': g.root.name}, 'engine': g.engine, 'screen': g.screen, 'seconds': round(seconds, 1),
               'before': sum(before), 'after': sum(after), 'files_before': len(before), 'files_after': len(after),
               'card_before_64k': card(before), 'card_after_64k': card(after),
               'kinds': [{'kind': k, 'how': h, 'files': v[0], 'before': v[1], 'after': v[2]} for (k, h), v in sorted(by.items())],
@@ -1257,7 +1259,16 @@ def identify(d):
     files, dirs = look(d)
     www = look(dirs['www']) if 'www' in dirs else ({}, {})
     if any(n in f for f in (files, www[0]) for n in ('hardrpg.pak', 'hardrpg-packed.json')):
-        return 'already packed for HardRPG'
+        for folder in (files, www[0]):
+            path = folder.get('hardrpg-packed.json')
+            try:
+                if path and path.is_file() and path.stat().st_size <= 8 << 20:
+                    version = json.loads(path.read_bytes()).get('packer_version')
+                    if isinstance(version, str) and re.fullmatch(r'[0-9]{1,6}(?:\.[0-9]{1,6}){2}', version):
+                        return f'already packed for HardRPG with Game Packer v{version}'
+            except (OSError, ValueError, AttributeError, RecursionError):
+                pass
+        return 'already packed for HardRPG (packer version unknown)'
     for f, s in (www, (files, dirs)):
         if 'index.html' not in f:
             continue
@@ -1386,6 +1397,7 @@ def pack_many(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--version', action='version', version=f'HardRPG Game Packer v{PACKER_VERSION}')
     ap.add_argument('game', type=Path)
     ap.add_argument('folders', type=Path, nargs='*', metavar='NEW_FOLDER')
     ap.add_argument('--many', action='store_true')
