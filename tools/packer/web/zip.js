@@ -12,11 +12,19 @@ const damaged = why => Object.assign(new Error(`The ZIP is damaged or was not do
 const cannot = why => Object.assign(new Error(why), { name: 'ZipError' });
 
 function names(utf8) {
-  const strict = [new TextDecoder('utf-8', { fatal: true }), new TextDecoder('shift_jis', { fatal: true })], loose = new TextDecoder('windows-1252');
-  return raw => { for (const d of utf8 ? strict.slice(0, 1) : strict) try { return d.decode(raw); } catch { /* the next one */ } return loose.decode(raw); };
+  const strict = [new TextDecoder('utf-8', { fatal: true })], loose = new TextDecoder('windows-1252');
+  if (!utf8) try { strict.push(new TextDecoder('shift_jis', { fatal: true })); } catch { /* limited browser */ }
+  return raw => { for (const d of strict) try { return d.decode(raw); } catch { /* the next one */ } return loose.decode(raw); };
 }
 const marked = names(true), unmarked = names(false);
 
+let inflate;
+function canInflate() {
+  if (inflate === undefined) {
+    try { new DecompressionStream('deflate-raw'); inflate = true; } catch { inflate = false; }
+  }
+  return inflate;
+}
 async function directory(file) {
   const tail = Math.min(file.size, 65557), d = await view(file, file.size - tail, tail);
   let i = tail - 22;
@@ -28,16 +36,21 @@ async function directory(file) {
     if (e.byteLength < 56 || e.getUint32(0, true) !== 0x06064b50) throw damaged();
     count = big(e, 32); size = big(e, 40); at = big(e, 48);
   }
-  if (at + size > file.size) throw damaged();
+  if (!Number.isSafeInteger(at + size) || at + size > file.size || count > size / 46) throw damaged();
   return { count, d: await view(file, at, size) };
 }
 
 // The files of a ZIP in the form readPicked gives them. A large packed file has stream() as well, so that it never has to be in memory.
-export async function readZip(file) {
+export async function readZip(file, signal) {
+  signal?.throwIfAborted();
   const start = await view(file, 0, 4);
   if (start.byteLength < 4 || start.getUint16(0, true) !== 0x4b50) throw cannot('This is not a ZIP. RAR and 7z files have to be unpacked first.');
   const { count, d } = await directory(file), files = [], seen = new Set();
   for (let i = 0, at = 0; i < count; ++i) {
+    if (signal && !(i % 2048)) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 0));
+      signal.throwIfAborted();
+    }
     if (at + 46 > d.byteLength || d.getUint32(at, true) !== 0x02014b50) throw damaged();
     const flags = d.getUint16(at + 8, true), method = d.getUint16(at + 10, true), crc = d.getUint32(at + 16, true), clock = d.getUint16(at + 12, true), day = d.getUint16(at + 14, true);
     let packed = d.getUint32(at + 20, true), size = d.getUint32(at + 24, true), offset = d.getUint32(at + 42, true);
@@ -51,10 +64,13 @@ export async function readZip(file) {
       if (offset === 0xffffffff) offset = big(d, p);
     }
     at = next;
-    if (path.endsWith('/') || path.startsWith('__MACOSX/') || seen.has(path)) continue;
-    if (path.startsWith('/') || path.split('/').some(p => p === '..' || p === '.' || !p)) throw cannot(`The ZIP has a file with a name that cannot be used: ${path}`);
+    if (path.endsWith('/') || path.startsWith('__MACOSX/')) continue;
+    if (seen.has(path)) throw cannot('Duplicate ZIP entry ' + path + '. Rebuild the ZIP from a single clean copy.');
+    if (method === 8 && !canInflate()) throw cannot('This browser cannot decompress this ZIP. Unpack it first and choose the folder.');
+    if (path.includes('\0') || path.startsWith('/') || path.split('/').some(p => p === '..' || p === '.' || !p)) throw cannot(`The ZIP has a file with a name that cannot be used: ${path}`);
     if (flags & 1) throw cannot('This ZIP has a password. Unpack it first, then make a ZIP without one.');
     if (method && method !== 8) throw cannot('This ZIP was packed in a way browsers cannot read. Unpack it first, then make a normal ZIP.');
+    if (!Number.isSafeInteger(offset + packed) || offset + packed > file.size || !Number.isSafeInteger(size)) throw damaged(path);
     seen.add(path);
     let good = false, from = 0;   // each file is checked once: broken downloads are common
     const begins = h => {
@@ -135,7 +151,7 @@ export async function heads(files, size, use, count = 6) {
     if (raw.length < all) return plain(f);   // a longer header than the list of files says
     if (!method) return raw.slice(0, size);
     const s = new DecompressionStream('deflate-raw'), w = s.writable.getWriter(), r = s.readable.getReader(), out = [];
-    w.write(raw).then(() => all === packed && w.close()).catch(() => {});
+    w.write(raw).then(() => w.close()).catch(() => {});
     let have = 0;
     try {
       while (have < Math.min(size, f.size)) { const { value, done } = await r.read(); if (done) break; out.push(value); have += value.length; }

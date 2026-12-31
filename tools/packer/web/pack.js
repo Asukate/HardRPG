@@ -1,6 +1,6 @@
 // Runs the workers: estimate, pack, and the check of the finished copy.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
-import { ContainerWriter, RgssWriter, byName, bytesOf, containerIndex, fnv, rgssMembers } from './formats.js';
+import { VOLUME, ContainerWriter, DxaWriter, dxaMembers, RgssWriter, byName, bytesOf, containerIndex, fnv, rgssMembers, sha } from './formats.js';
 import { BIG, suffix } from './rules.js';
 
 
@@ -8,17 +8,28 @@ export class Pool {
   // ahead: bytes that may be worked on at the same time
   static async start(count, ahead = 192 << 20) {
     const p = new Pool();
-    const module = await WebAssembly.compile(await (await fetch(new URL('codec.wasm', import.meta.url))).arrayBuffer());
+    let module;
+    try {
+      const response = await fetch(new URL('codec.wasm', import.meta.url));
+      if (!response.ok) throw new Error(response.status);
+      module = await WebAssembly.compile(await response.arrayBuffer());
+    } catch { throw new Error('Could not load the packer codec. Check the connection and WebAssembly support, then reload.'); }
     Object.assign(p, { ahead, held: 0, rested: 0, idle: [], queue: [], waiting: new Map(), id: 0, count, workers: [] });
-    await Promise.all(Array.from({ length: count }, () => new Promise((ok, bad) => {
-      const w = new Worker(new URL('worker.js', import.meta.url), { type: 'module' });
-      p.workers.push(w);
-      w.onerror = e => { bad(new Error(e.message || 'a worker did not start')); p.stop(new Error(e.message || 'a worker stopped')); };
-      w.onmessage = ({ data }) => {
-        if (data.id === 0) { w.onmessage = m => p.answer(w, m.data); p.idle.push(w); return data.error ? bad(new Error(data.error.message)) : ok(); }
-      };
-      w.postMessage({ id: 0, type: 'start', module, most: ahead * 8 / 3 });
-    })));
+    try {
+      await Promise.all(Array.from({ length: count }, () => new Promise((ok, bad) => {
+        const w = new Worker(new URL('worker.js', import.meta.url), { type: 'module' });
+        p.workers.push(w);
+        w.onerror = w.onmessageerror = e => { bad(new Error(e.message || 'a worker did not start')); p.stop(new Error(e.message || 'a worker stopped')); };
+        w.onmessage = ({ data }) => {
+          if (data.id === 0) { w.onmessage = m => p.answer(w, m.data); p.idle.push(w); return data.error ? bad(new Error(data.error.message)) : ok(); }
+        };
+        w.postMessage({ id: 0, type: 'start', module, most: ahead * 8 / 3 });
+      })));
+    } catch (e) {
+      p.stop(e);
+      if (count > 1) return Pool.start(1, ahead);
+      throw new Error('Could not start a packing worker. Allow workers or try another browser. ' + e.message);
+    }
     return p;
   }
   run(job) {
@@ -29,14 +40,22 @@ export class Pool {
     });
   }
   // Pause: what is being converted is finished, nothing new begins, and the clock stands still.
-  pause() { this.held ||= performance.now(); }
-  resume() { if (this.held) this.rested += performance.now() - this.held; this.held = 0; this.next(); }
+  pause() {
+    if (this.held) return;
+    this.held = performance.now();
+    this.paused = new Promise(resolve => { this.unblock = resolve; });
+  }
+  async checkpoint() {
+    if (this.held) await this.paused;
+    if (this.stopped) throw this.stopped;
+  }
+  resume() { if (this.held) this.rested += performance.now() - this.held; this.held = 0; this.unblock?.(); this.next(); }
   now() { return (this.held || performance.now()) - this.rested; }
   next() {
     while (!this.held && this.idle.length && this.queue.length) {
       const { job, ok, bad } = this.queue.shift(), id = ++this.id;
       this.waiting.set(id, { ok, bad });
-      this.idle.pop().postMessage({ ...job, id });
+      try { this.idle.pop().postMessage({ ...job, id }); } catch (e) { this.stop(e); }
     }
   }
   answer(w, { id, result, error }) {
@@ -48,6 +67,7 @@ export class Pool {
   }
   stop(why) {
     this.stopped ||= why;
+    this.unblock?.();
     this.workers.forEach(w => w.terminate());
     for (const x of [...this.queue, ...this.waiting.values()]) x.bad(this.stopped);
     this.queue = []; this.waiting.clear();
@@ -70,31 +90,103 @@ async function ordered(items, { count, ahead }, run, use) {
     bytes -= f.size;
   }
 }
-async function parallel(items, count, run) {
-  let i = 0;
-  await Promise.all(Array.from({ length: count }, async () => { while (i < items.length) await run(items[i++]); }));
+// Keep the bytes in flight bounded. On failure wait for writers to settle
+// before the queue tries to remove a partial copy.
+async function parallel(items, count, run, budget = Infinity, weight = () => 0) {
+  let batch = [], bytes = 0;
+  const flush = async () => {
+    const results = await Promise.allSettled(batch.map(run));
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) throw failed.reason;
+    batch = []; bytes = 0;
+  };
+  for (const item of items) {
+    const n = weight(item);
+    if (batch.length && (batch.length >= count || bytes + n > budget)) await flush();
+    batch.push(item); bytes += n;
+  }
+  if (batch.length) await flush();
 }
 
 async function findZoomed(game, pool) {
   if (game.zoomed || !game.isWeb) return;
-  game.zoomed = await pool.run({ type: 'zoom', files: game.shown < 0.96 ? await Promise.all(game.events.map(f => f.file())) : [] });
+  const zoomed = new Set();
+  if (game.shown < 0.96) await parallel(game.events, pool.count, async f => {
+    const names = await pool.run({ type: 'zoom', files: [await f.file()] });
+    for (const name of names) zoomed.add(name);
+  }, pool.ahead, f => f.size);
+  game.zoomed = zoomed;
+}
+
+// Large unchanged files are copied in chunks. Retain only each chunk's digest
+// and length so the readback checks content even for a streaming ZIP member.
+export async function copyLarge(f, out, signal, pool) {
+  const chunks = [];
+  async function* pieces() {
+    if (f.stream) {
+      // DecompressionStream may produce many tiny buffers. Group them before
+      // hashing and crossing the storage worker boundary.
+      let parts = [], bytes = 0;
+      for await (const part of f.stream()) {
+        signal?.throwIfAborted();
+        parts.push(part); bytes += part.length;
+        if (bytes >= 4 << 20) {
+          yield new Uint8Array(await new Blob(parts).arrayBuffer());
+          parts = []; bytes = 0;
+        }
+      }
+      if (bytes) yield new Uint8Array(await new Blob(parts).arrayBuffer());
+      return;
+    }
+    const file = await f.file();
+    for (let i = 0; i < file.size; i += 4 << 20)
+      yield new Uint8Array(await file.slice(i, i + (4 << 20)).arrayBuffer());
+  }
+  let size = 0;
+  for await (const part of pieces()) {
+    signal?.throwIfAborted();
+    await pool?.checkpoint?.();
+    chunks.push([part.length, await sha(part)]);
+    size += part.length;
+    await out.write(part);
+  }
+  if (size !== f.size) throw new Error(f.path + ' changed while packing.');
+  return chunks;
+}
+export async function verifyLarge(file, chunks, signal) {
+  let at = 0;
+  for (const [size, digest] of chunks) {
+    signal?.throwIfAborted();
+    if (await sha(await file.slice(at, at + size).arrayBuffer()) !== digest) return false;
+    at += size;
+  }
+  return at === file.size;
 }
 
 // Converts a random sample, larger files more often, so that the mean saving is right on average.
-export async function estimate(game, pool, level, count = 24) {
+export async function estimate(game, pool, level, count = 24, previews = true) {
   if (level !== 'lossless') await findZoomed(game, pool);
   let seed = 1;
   const random = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
   const inside = new Set(game.inside), groups = { picture: [], music: [], data: [], rest: [] };
   for (const f of game.items) {
     const t = game.task(f, level);
-    groups[t.picture ? 'picture' : t.music && t.small ? 'music' : inside.has(f) && !t.raw ? 'data' : 'rest'].push(f);
+    groups[f.size > BIG ? 'rest' : t.picture ? 'picture' : t.music ? 'music' : inside.has(f) && !t.raw ? 'data' : 'rest'].push(f);
   }
-  let after = 0, ms = 0;
+  let after = 0, ms = 0, volumeBytes = 0;
   const samples = [];
+  let audio = { bytes: 0, contained: 0, seconds: 0 };
+  let lockedPictures = false;
   for (const [name, g] of Object.entries(groups)) {
     const total = g.reduce((n, f) => n + f.size, 0);
-    if (name === 'rest' || !total) { after += total; continue; }
+    const contained = g.reduce((n, f) => inside.has(f) ? n + f.size : n, 0);
+    if (name === 'music' && level === 'lossless') {
+      audio = { bytes: total, contained, seconds: 0 };
+      after += total;
+      volumeBytes += contained;
+      continue;
+    }
+    if (name === 'rest' || !total) { after += total; volumeBytes += contained; continue; }
     const pick = new Map();
     for (let i = Math.min(name === 'picture' ? count : count / 3, g.length * 4); i > 0; --i) {
       let at = random() * total, j = 0;
@@ -102,26 +194,50 @@ export async function estimate(game, pool, level, count = 24) {
       pick.set(g[j], (pick.get(g[j]) || 0) + 1);
     }
     let n = 0, ratio = 0, cost = 0;
-    await Promise.all([...pick].map(async ([f, times]) => {
+    await parallel([...pick], pool.count, async ([f, times]) => {
       const r = await pool.run({ ...game.task(f, level), file: await f.file(), container: inside.has(f) });
+      if (r.lockedPicture) lockedPictures = true;
       n += times;
       ratio += times * (r.data ? r.data.length : r.size) / Math.max(1, f.size);
       cost += times * r.ms / Math.max(1, f.size);
-      samples.push({ f, how: r.how, kind: name, data: r.data });
-    }));
+      if (previews && name === 'picture' && level !== 'lossless' && !r.same && r.data && r.data.length <= (pool.ahead >> 4) && samples.length < 6)
+        samples.push({ f, how: r.how, kind: name, data: r.data });
+    }, pool.ahead, ([f]) => f.size);
+    if (name === 'music') audio = { bytes: total * ratio / n, contained: contained * ratio / n, seconds: total * cost / n / 1000 / pool.count };
     after += total * ratio / n;
+    volumeBytes += contained * ratio / n;
     ms += total * cost / n;
   }
-  return { after, seconds: ms / 1000 / pool.count, samples };
+  const seconds = ms / 1000 / pool.count;
+  return { after, seconds, audio, volumeBytes, samples, lockedPictures, filesAfter: outputCount(game, volumeBytes) };
+}
+
+// Reuse the measured parts of each preset. Changing a checkbox never reads
+// the game again or starts another encoder.
+export function mixEstimate(game, estimates, custom) {
+  const base = estimates[custom.pictures], sound = estimates[custom.sound].audio;
+  const bytes = base.volumeBytes - base.audio.contained + sound.contained;
+  return { after: base.after - base.audio.bytes + sound.bytes, filesAfter: outputCount(game, bytes),
+    seconds: base.seconds - base.audio.seconds + sound.seconds };
+}
+
+function outputCount(game, volumeBytes) {
+  const inside = game.inside.length;
+  // Count files on the card, including the report and each rebuilt archive.
+  // The container adds one index plus volumes. Deduplication and padding can
+  // change the final volume count, especially near a split.
+  const volumes = inside ? Math.floor((volumeBytes + 16 + 4 * inside) / VOLUME) + 1 : 0;
+  return game.loose.length + game.archives.length + 1 + (inside ? 1 + volumes : 0);
 }
 
 // Work is counted in bytes; pictures and music take far longer than plain copies.
-const costOf = (game, f, level) => { const t = game.task(f, level); return f.size * (t.picture || (t.small && t.music) ? 1 : 0.05) + 2000; };
+const costOf = (game, f, level) => { const t = game.task(f, level); return f.size * (t.picture || t.audioMode ? 1 : 0.05) + 2000; };
 export const costs = (game, level) => game.items.reduce((n, f) => n + costOf(game, f, level), 0);
 
-export async function pack(game, pool, sink, level, onProgress = () => {}) {
+export async function pack(game, pool, sink, level, onProgress = () => {}, signal) {
   const started = pool.now(), results = new Map(), written = new Map(), known = new Map(), skipped = [];
   await findZoomed(game, pool);
+  signal?.throwIfAborted();
   const cost = f => costOf(game, f, level), total = costs(game, level);
   let done = 0, files = 0;
   const finished = (f, r) => {
@@ -132,20 +248,26 @@ export async function pack(game, pool, sink, level, onProgress = () => {}) {
   };
   const convert = async (f, container) => pool.run({ ...game.task(f, level), file: await f.file(), container });
 
+  const outPath = (f, r) => {
+    if (!r?.newExt) return f.path;
+    const e = suffix(f.path);
+    return e ? f.path.slice(0, -e.length) + r.newExt : f.path + r.newExt;
+  };
   await parallel(game.loose, pool.count + 2, async f => {
     const r = f.size > BIG ? { kind: game.task(f, level).kind, how: 'original', same: true, size: f.size } : await convert(f, false);
-    const out = await sink.create(f.path);
-    if (r.data) await out.write(r.data);
+    const dstPath = outPath(f, r), out = await sink.create(dstPath);
+    if (f.size > BIG) r.chunks = await copyLarge(f, out, signal, pool);
+    else if (r.data) await out.write(r.data);
     else if (f.stream) for await (const part of f.stream()) await out.write(part);
     else await out.copy(await f.file());
     await out.close();
-    written.set(f.path, r.size);
+    written.set(dstPath, r.size);
     finished(f, { ...r, data: null });
-  });
+  }, pool.ahead, f => f.size);
 
   // Files of the same size may be copies of each other: those are compared before they are converted.
   const convertOnce = (list, container) => {
-    const rule = f => { const t = game.task(f, level); return [f.size, suffix(f.path), t.plain, t.shrink ? t.shrink.known : '-'].join('|'); };
+    const rule = f => { const t = game.task(f, level); return [f.size, suffix(f.path), t.plain, t.isSfx, t.shrink ? t.shrink.known : '-'].join('|'); };
     const count = new Map();
     for (const f of list) count.set(rule(f), (count.get(rule(f)) || 0) + 1);
     let before = Promise.resolve();
@@ -156,11 +278,16 @@ export async function pack(game, pool, sink, level, onProgress = () => {}) {
       let next, p;
       before = new Promise(r => { next = r; });
       try {
-        const key = rule(f) + await pool.run({ type: 'hash', file: await f.file(), crypt: game.task(f, level).crypt });
+        const t = game.task(f, level);
+        const key = rule(f) + await pool.run({ type: 'hash', file: await f.file(), crypt: t.crypt, wolf: t.wolf });
         await turn;
         p = known.get(key);
-        if (!p) known.set(key, p = convert(f, container));
-        else p = p.then(r => ({ ...r, data: null }));
+        if (!p) {
+          p = convert(f, container);
+          const metadata = p.then(r => ({ ...r, data: null }));
+          metadata.catch(() => {});
+          known.set(key, metadata);
+        }
       } finally { next(); }
       return p;
     };
@@ -173,9 +300,11 @@ export async function pack(game, pool, sink, level, onProgress = () => {}) {
   const inside = [...game.inside].sort((a, b) => byName(a.path, b.path));
   for (const a of game.archives) {
     await a.check?.();
-    const out = await create(a.path), w = new RgssWriter(out, a.version, a.members);
+    const out = await create(a.path);
+    const w = a.kind === 'wolf' ? new DxaWriter(out, a.members) : new RgssWriter(out, a.version, a.members);
     await w.start();
-    await ordered(a.items, pool, a.version === 3 ? convertOnce(a.items, false) : f => convert(f, false), async (f, r) => {
+    const dedup = a.kind === 'wolf' || a.version === 3;
+    await ordered(a.items, pool, dedup ? convertOnce(a.items, false) : f => convert(f, false), async (f, r) => {
       await w.add(r.data || new Uint8Array(0), r.sha);
       finished(f, { ...r, data: null });
     });
@@ -201,8 +330,8 @@ export async function pack(game, pool, sink, level, onProgress = () => {}) {
   // Read the finished copy back: every file must hold what was made of it.
   const checks = [], bad = [];
   for (const f of game.loose) checks.push(async () => {
-    const file = await sink.get(f.path), r = results.get(f);
-    if (r.sha ? await pool.run({ type: 'check', file }) !== r.sha : file.size !== f.size) bad.push(f.path);
+    const r = results.get(f), file = await sink.get(outPath(f, r));
+    if (r.chunks ? !await verifyLarge(file, r.chunks, signal) : await pool.run({ type: 'check', file }) !== r.sha) bad.push(f.path);
   });
   if (inside.length) {
     const rows = await containerIndex(new Blob([index])), volumes = new Map();
@@ -214,15 +343,28 @@ export async function pack(game, pool, sink, level, onProgress = () => {}) {
     });
   }
   for (const a of game.archives) {
-    const blob = await sink.get(a.path), now = await rgssMembers(blob);
-    if (now.members.length !== a.members.length) bad.push(a.path);
-    a.items.forEach((f, i) => checks.push(async () => {
-      const m = now.members[i];
-      if (m?.name !== f.path || await pool.run({ type: 'check', file: blob.slice(m.offset, m.offset + m.size), crypt: m.key }) !== results.get(f).sha) bad.push(f.path);
-    }));
+    const blob = await sink.get(a.path);
+    if (a.kind === 'wolf') {
+      const now = await dxaMembers(blob);
+      if (!now || now.members.length !== a.members.length) { bad.push(a.path); continue; }
+      const byNameMap = new Map(now.members.map(m => [m.name, m]));
+      a.items.forEach(f => checks.push(async () => {
+        const m = byNameMap.get(f.path);
+        if (!m || await pool.run({ type: 'check', file: blob.slice(m.offset, m.offset + m.storedSize), wolf: { size: m.size, fkey: m.fkey, press: m.press, huff: m.huff } }) !== results.get(f).sha) bad.push(f.path);
+      }));
+    } else {
+      const now = await rgssMembers(blob);
+      if (now.members.length !== a.members.length) bad.push(a.path);
+      a.items.forEach((f, i) => checks.push(async () => {
+        const m = now.members[i];
+        if (m?.name !== f.path || await pool.run({ type: 'check', file: blob.slice(m.offset, m.offset + m.size), crypt: m.key }) !== results.get(f).sha) bad.push(f.path);
+      }));
+    }
   }
   let checked = 0;
-  await parallel(checks, pool.count * 2, async c => { await c(); onProgress({ phase: 'check', part: ++checked / checks.length, files: checked, of: checks.length }); });
+  const weights = [...game.loose, ...inside, ...game.archives.flatMap(a => a.items)].map(f => f.size);
+  let checkIndex = 0;
+  await parallel(checks, pool.count * 2, async c => { signal?.throwIfAborted(); await c(); onProgress({ phase: 'check', part: ++checked / checks.length, files: checked, of: checks.length }); }, pool.ahead, () => weights[checkIndex++]);
   if (bad.length) throw new Error(`${bad.length} files did not come out right: ${bad.slice(0, 5).join(', ')}`);
 
   const by = new Map(), gone = {};
@@ -233,13 +375,25 @@ export async function pack(game, pool, sink, level, onProgress = () => {}) {
   for (const f of game.drop) gone[f.why] = (gone[f.why] || 0) + f.size;
   const sum = v => v.reduce((a, b) => a + b, 0), card = v => sum(v.map(n => Math.ceil(n / 65536) * 65536));
   const before = game.files.map(f => f.size), after = [...written.values()];
-  const report = { settings: { version: 1, game: game.name, pictures: level, sound: level === 'small' ? 'small' : 'keep', full_size: level === 'lossless' },
-    made_with: 'HardRPG Game Packer (web)', engine: game.isWeb ? 'MV/MZ' : 'RGSS', screen: game.isWeb ? game.screen : null,
+  const { pictures, sound } = level === 'custom' ? game.custom : { pictures: level, sound: level };
+  const report = { settings: { version: 1, game: game.name, pictures, sound: sound === 'lossless' ? 'keep' : sound, full_size: pictures === 'lossless' },
+    made_with: 'HardRPG Game Packer (web)', engine: game.isWeb ? 'MV/MZ' : game.isRgss ? 'RGSS' : game.engine, screen: game.isWeb ? game.screen : null,
     seconds: Math.round((pool.now() - started) / 100) / 10, before: sum(before), after: sum(after), files_before: before.length, files_after: after.length,
     card_before_64k: card(before), card_after_64k: card(after), kinds: [...by.values()].sort((a, b) => byName(a.kind + a.how, b.kind + b.how)),
     left_out: gone, left_out_files: game.drop.map(f => f.path) };
   const f = await sink.create(game.prefix + 'hardrpg-packed.json');
-  await f.write(bytesOf(JSON.stringify(report, null, 1)));
+  // Include the report itself. Its length changes only when a byte count
+  // gains a digit, or when crossing a 64 KiB allocation boundary.
+  report.files_after++;
+  const payload = report.after, allocated = report.card_after_64k;
+  let manifest;
+  for (;;) {
+    manifest = bytesOf(JSON.stringify(report, null, 1));
+    if (report.after === payload + manifest.length) break;
+    report.after = payload + manifest.length;
+    report.card_after_64k = allocated + card([manifest.length]);
+  }
+  await f.write(manifest);
   await f.close();
   if (index) {
     const pak = game.prefix + 'hardrpg.pak', out = await sink.create(pak);
@@ -248,6 +402,9 @@ export async function pack(game, pool, sink, level, onProgress = () => {}) {
     const back = new Uint8Array(await (await sink.get(pak)).arrayBuffer());
     if (back.length !== index.length || back.some((b, i) => b !== index[i])) throw new Error('hardrpg.pak did not come out right');
   }
-  await sink.finish();
+  if (await sha(await (await sink.get(game.prefix + 'hardrpg-packed.json')).arrayBuffer()) !== await sha(manifest))
+    throw new Error('The packing report did not come out right.');
+  await sink.finish(signal, onProgress, pool);
+  signal?.throwIfAborted();
   return { ...report, skipped };
 }

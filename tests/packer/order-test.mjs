@@ -19,3 +19,27 @@ const r = await pack(game, pool, sink, false);
 assert.equal(new Blob(disk.get('hardrpg.p00')).size, files[0].size + 16 + 4 * 3);   // written once, then the three sizes
 assert.equal(r.files_before, 3);
 console.log('equal files: ok');
+
+// WOLF archives also receive duplicates without a second copy of the body.
+import { DxaWriter, dxaMembers } from '../../tools/packer/web/formats.js';
+const bytes = s => new TextEncoder().encode(s);
+const parts = [];
+const writer = new DxaWriter({
+  async write(data) { parts.push(data.slice()); },
+  async writeAt(at, data) { parts[0].set(data, at); },
+}, ['face/a.png', 'face/b.png', 'other/c.png'].map(name => ({ raw: bytes(name) })));
+await writer.start();
+const first = bytes('shared body');
+await writer.add(first, sha(first));
+await writer.add(bytes('another'), sha(bytes('another')));
+await writer.add(new Uint8Array(), sha(first));
+await writer.finish();
+const archive = new Blob(parts);
+const { members } = await dxaMembers(archive);
+assert.equal(members.length, 3);
+for (const entry of members) {
+  const expected = entry.name === 'face/b.png' ? 'another' : 'shared body';
+  assert.equal(entry.size, expected.length);
+  assert.equal(await archive.slice(entry.offset, entry.offset + entry.storedSize).text(), expected);
+}
+console.log('WOLF duplicate lengths: ok');

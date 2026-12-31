@@ -84,10 +84,11 @@ export class Codec {
     if (!ok) throw new Error('damaged data');
     return r;
   }
-  ogg(data) {
+  audio(data, mode, isSfx = false) {
     const p = this.put(data);
-    const [n, q] = this.out(o => this.x.hp_ogg(p, data.length, o));
+    const [n, q] = this.out(o => this.x.hp_audio(p, data.length, mode, +!!isSfx, o));
     this.x.hp_free(p);
     return n ? this.take(q, n) : null;
   }
+  ogg(data) { return this.audio(data, 3, false); }
 }

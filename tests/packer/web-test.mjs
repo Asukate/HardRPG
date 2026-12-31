@@ -50,7 +50,7 @@ for (const [path, name] of [[mv, 'Paper Lanterns'], [xp, 'Lantern Keeper']]) for
     const was = tree(`${out}/HardRPG packed`);
     await b.click('#clear'); await b.drop(path);
     await message(b, /already has a copy/);
-    await b.click('#keepAll');
+    await b.click('#skipAll');
     assert.equal(await state(b, name), 'Skipped');
     assert.equal(tree(`${out}/HardRPG packed`), was);
     await b.drop(`${out}/HardRPG packed/${name}`);
@@ -62,7 +62,7 @@ await test('eight games: the folder, the list, one after the other', async page 
   await library(b);
   assert.equal(await b.text('foundTitle'), '7 games found');
   const left = await b.eval(`document.getElementById('foundOthers').textContent`);
-  for (const t of ['5 folders left out', 'Half Moon: not complete: the data folder is missing', 'Tin Soldier: RPG Maker 2000 or 2003', 'Glass Wing: not possible: its files are inside resources/app.asar', 'Music: no RPG Maker', 'Holiday photos: no RPG Maker']) assert(left.includes(t), t);
+  for (const t of ['5 folders left out', 'Half Moon: not complete: the data folder is missing', 'Tin Soldier: not complete: RPG_RT.lmt is missing', 'Glass Wing: not possible: its files are inside resources/app.asar', 'Music: no supported RPG game', 'Holiday photos: no supported RPG game']) assert(left.includes(t), t);
   await b.click('#tickNone'); assert.equal(await b.eval(`document.getElementById('addFound').disabled`), true);
   await b.click('#tickAll'); await b.click('#addFound');
   await is(b, 'Broken Compass', 'Failed'); await is(b, 'Paper Lanterns 2', 'Waiting');
@@ -78,19 +78,23 @@ await test('eight games: the folder, the list, one after the other', async page 
   assert.equal(await state(b, 'Broken Compass'), 'Failed');
   assert.match(await b.text('card'), /6 games packed, 1 failed/);
   assert.deepEqual(b.log, []);
-  // Everything again: asked once for all, then replaced; a folder that is no packed copy is left alone.
+  // Everything again: keep every existing folder, even an unrelated one.
   const { rmSync: rm, writeFileSync } = await import('node:fs');
   rm(`${out}/HardRPG packed/Night Ferry/hardrpg-packed.json`); writeFileSync(`${out}/HardRPG packed/Night Ferry/mine.txt`, 'mine');
+  writeFileSync(out + '/HardRPG packed/Tide Clock/Save01.rvdata2', 'save');
+  const original = tree(out + '/HardRPG packed');
   await b.click('#clear'); await library(b); await b.click('#addFound');
-  await b.until(`document.querySelectorAll('.s-asks').length === 5 && ${row('Night Ferry', '.state')}.innerText === 'Skipped'`);
-  await message(b, /copies of 5 of these games/);
-  await b.click('#replaceAll');
+  await b.until(`document.querySelectorAll('.s-asks').length === 6`);
+  await message(b, /copies of 6 of these games/);
+  await b.click('#bothAll');
   await title(b, /^Ready/);
   assert.equal(readFileSync(`${out}/HardRPG packed/Night Ferry/mine.txt`, 'utf8'), 'mine');
-  compare(`${work}/pc/many-small/Tide Clock`, `${out}/HardRPG packed/Tide Clock`);
+  const after = new Set(tree(out + '/HardRPG packed').split('\n'));
+  for (const line of original.split('\n')) assert(after.has(line), line);
+  compare(work + '/pc/many-small/Tide Clock', out + '/HardRPG packed/Tide Clock 2');
   // The finished games are still listed after the page is loaded again.
   await b.eval('location.reload()').catch(() => {}); await sleep(500);
-  await b.until(`document.querySelectorAll('.s-done').length === 5`);
+  await b.until(`document.querySelectorAll('.s-done').length === 6`);
 });
 await test('order, pause, cancel one, add while it works, try again, cancel all', async page => {
   const out = fresh(), b = await page(out);
@@ -178,7 +182,10 @@ for (const [name, ua] of Object.entries(PHONES)) await test(`${name}: ZIP in, ZI
   // Remove gives the room back.
   const stored = `(async () => { let n = 0; const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('packing'); for await (const x of d.values()) for await (const f of x.values()) ++n; return n; })()`;
   assert(await b.eval(stored) > 5);
-  await b.click('#clear'); await b.until(`${stored}.then(n => n === 0)`);
+  await b.click('#clear');
+  assert.equal(await b.eval("document.querySelectorAll('[data-do=zip]').length"), 2);
+  for (const n of ['Paper Lanterns', 'Lantern Keeper']) { await act(b, n, 'remove'); await act(b, n, 'remove'); }
+  await b.until(`${stored}.then(n => n === 0)`);
   assert.deepEqual(b.log, []);
 });
 await test('without room on the disk: in memory, with the limit said', async page => {
@@ -190,7 +197,7 @@ await test('without room on the disk: in memory, with the limit said', async pag
 });
 await test('ZIPs of every kind, and those that cannot be read', async page => {
   const b = await page(fresh(), { phone: PHONES.android });
-  for (const [file, why] of [['password', /password/], ['short', /damaged or was not downloaded/], ['rar', /not a ZIP/], ['outside', /cannot be used/], ['bzip2', /packed in a way/], ['empty', /empty/], ['nogame', /no RPG Maker/]]) {
+  for (const [file, why] of [['password', /password/], ['short', /damaged or was not downloaded/], ['rar', /not a ZIP/], ['outside', /cannot be used/], ['bzip2', /packed in a way/], ['empty', /empty/], ['nogame', /no supported RPG game/]]) {
     await b.choose('#zips', `${zips}/${file}.zip`); await message(b, why); await b.eval(`document.querySelector('#message button')?.click()`);
   }
   await b.choose('#zips', `${zips}/zip64.zip`, `${zips}/japanese.zip`, `${zips}/broken.zip`);
@@ -222,7 +229,7 @@ await test('Cancel leaves nothing behind', async page => {
   await act(b, 'Paper Lanterns', 'retry');
   await title(b, /^Ready/);
 });
-await test('a copy interrupted by closing the browser is offered for deletion', async page => {
+await test('a copy interrupted by closing the browser is preserved', async page => {
   const out = fresh();
   let b = await page(out);
   await game(b, mv); await b.click('[name=gameLevel][value=small]'); await b.click('#pack');
@@ -234,9 +241,10 @@ await test('a copy interrupted by closing the browser is offered for deletion', 
   await game(b, mv); await b.click('#pack');
   await message(b, /already has a copy/);
   assert.match(await b.eval(row('Paper Lanterns') + '.innerText'), /unfinished copy/);
-  await b.click('#replaceAll');
+  await b.click('#bothAll');
   await title(b, /^Ready/);
-  assert(!existsSync(`${out}/HardRPG packed/Paper Lanterns/NOT FINISHED.txt`));
+  assert(existsSync(out + '/HardRPG packed/Paper Lanterns/NOT FINISHED.txt'));
+  assert(existsSync(out + '/HardRPG packed/Paper Lanterns 2/www/hardrpg.pak'));
 });
 await test('no permission to write', async page => {
   const out = fresh(), b = await page(out, { writable: '' });
@@ -248,7 +256,7 @@ await test('no permission to write', async page => {
 await test('not a game, a file, the game as the place to save', async page => {
   const b = await page(fresh());
   await b.drop(`${work}/games/Holiday photos`);
-  await message(b, /no RPG Maker/);
+  await message(b, /no supported RPG game/);
   await b.drop(`${mv}/Game.exe`);
   await message(b, /That is a file/);
   await game(b, mv);

@@ -12,7 +12,7 @@ const jobs = {
     if (!(data instanceof Blob)) return put(f, data, position);
     for (let i = 0; i < data.size; i += 4 << 20) put(f, new Uint8Array(await data.slice(i, i + (4 << 20)).arrayBuffer()), position + i);
   },
-  close({ n }) { const f = open.get(n); open.delete(n); f.flush(); f.close(); },
+  close({ n }) { const f = open.get(n); try { f.flush(); } finally { f.close(); open.delete(n); } },
   async remove({ n }) { open.get(n)?.close(); open.delete(n); await dir.removeEntry(n); },
 };
 onmessage = async ({ data }) => {

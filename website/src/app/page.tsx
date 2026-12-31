@@ -15,7 +15,7 @@ export default function Home() {
       <section className="hero">
         <h1>Play your RPG Maker games on PS Vita</h1>
         <p>Copy your games to the Vita, open HardRPG and pick one. It is free.</p>
-        <div className="actions"><a className="button ruby" href={to("/install/")}>Install HardRPG</a><a className="button" href={to("/packer/")}>Make a game smaller</a><a className="button" href={to("/games/")}>See which games run</a></div>
+        <div className="actions"><a className="button ruby" href={to("/install/")}>Install HardRPG</a><a className="button" href={to("/packer/")}>Pack a game</a><a className="button" href={to("/games/")}>See which games run</a></div>
         <Film name="tour" poster="tour.webp" width={1200} height={542} label="The HardRPG library on a PS Vita, then several games running" />
         <p className="caption">Plays games made with RPG Maker XP, VX, VX Ace, 2000, 2003, Dante 98, MV and MZ. Newest version: {version}.</p>
       </section>
@@ -30,7 +30,7 @@ export default function Home() {
         <a href={to("/pokemon/")}><img src={to("/shots/pokemon-infinite-fusion.webp")} alt="Pokémon Infinite Fusion running on a PS Vita" width={725} height={544} loading="lazy" decoding="async" /></a>
       </section>
       <section className="packer-link">
-        <div><h2>Memory card full?</h2><p>The Game Packer makes a smaller copy of a game, in your browser. Nothing is uploaded.</p><a className="button" href={to("/packer/")}>Open the Game Packer</a></div>
+        <div><h2>Memory card full?</h2><p>See how much space you could save before you pack a game in your browser. Nothing is uploaded.</p><a className="button" href={to("/packer/")}>Open the Game Packer</a></div>
         <p className="shrink"><span>Look Outside</span><i aria-hidden="true" /><b>{(example.before / 1000).toFixed(2)} GB</b><i aria-hidden="true" style={{ width: `${100 * example.after / example.before}%` }} /><b>{example.after} MB after packing</b></p>
       </section>
       <section>

@@ -1,7 +1,9 @@
 // Finds the games in a folder. The same rules as find_games in ../hrpack.py.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
+import { PC98_DISK_EXTS, Pc98Fat } from './formats.js';
+
 const DEEP = 4, OURS = 'hardrpg packed';
-const PACKED = 'already packed for HardRPG', NOTHING = 'no RPG Maker XP, VX, VX Ace, MV or MZ game in it';
+const PACKED = 'already packed for HardRPG', NOTHING = 'no supported RPG game in it';
 
 // 'game', a reason why it cannot be packed, or null when the folder says nothing by itself. Looks at names and the ini only.
 export async function identify(t) {
@@ -15,8 +17,17 @@ export async function identify(t) {
     if (part && ['rpg_core.js', 'rmmz_core.js', 'system.json'].some(n => part.files.has(n))) return `not complete: the ${js ? 'data' : 'js'} folder is missing`;
   }
   const data = t.dirs.has('data') ? await t.dirs.get('data').open() : null;
-  if (names.includes('rpg_rt.ldb')) return 'RPG Maker 2000 or 2003, which cannot be packed';
-  if (names.some(n => n.endsWith('.wolf')) || data?.dirs.has('basicdata') || [...data?.files.keys() || []].some(n => n.endsWith('.wolf'))) return 'WOLF RPG Editor, which cannot be packed';
+  if (names.some(n => n.endsWith('.wolf')) || data?.dirs.has('basicdata') || [...data?.files.keys() || []].some(n => n.endsWith('.wolf'))) return 'game';
+  if (names.includes('rpg_rt.ldb')) return names.includes('rpg_rt.lmt') ? 'game' : 'not complete: RPG_RT.lmt is missing';
+  if (['player.dat', 'mapchip.dat', 'palet.dat'].every(n => names.includes(n))) return 'game';
+  if (t.dirs.has('dat_rpg') && t.dirs.has('dat_map') && (await t.dirs.get('dat_rpg').open()).files.has('player.dat')) return 'game';
+  for (const n of names) {
+    const ext = n.includes('.') ? n.slice(n.lastIndexOf('.')) : '';
+    if (PC98_DISK_EXTS.has(ext)) {
+      const fat = await Pc98Fat.open(await t.files.get(n).file());
+      if (fat && await fat.findDante()) return 'game';
+    }
+  }
   for (const n of names.filter(n => n.endsWith('.ini'))) {
     const raw = new Uint8Array(await (await t.files.get(n).file()).slice(0, 4096).arrayBuffer()).filter(b => b);
     const s = new TextDecoder('latin1').decode(raw).toLowerCase(), rgss = s.includes('[game]') && (s.includes('rgss') || s.includes('scripts='));
@@ -43,7 +54,8 @@ export async function findGames(tree, onLook = () => {}, signal) {
     if (depth === DEEP) return 0;
     let n = 0;
     const empty = [];
-    for (const [low, d] of [...t.dirs].sort((a, b) => a[0] < b[0] ? -1 : 1)) {
+    for (const [name, d] of [...(t.children || t.dirs)].sort((a, b) => a[0] < b[0] ? -1 : 1)) {
+      const low = name.toLowerCase();
       if (low === OURS || low.startsWith('.') || low === 'node_modules') continue;
       const p = `${path}/${d.name}`, before = games.length + others.length;
       await walk(await d.open(), p, depth + 1);

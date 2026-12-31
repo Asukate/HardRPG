@@ -17,7 +17,12 @@ export class Store {
       s.dir = await root.getDirectoryHandle(name, { create: true });
       s.worker = new Worker(new URL('store-worker.js', import.meta.url), { type: 'module' });
       s.worker.onmessage = ({ data }) => { const [ok, bad] = s.waiting.get(data.id); s.waiting.delete(data.id); data.error ? bad(Object.assign(new Error(data.error.message), { name: data.error.name })) : ok(data.result); };
-      s.worker.onerror = e => { for (const [, bad] of s.waiting.values()) bad(new Error(e.message || 'the storage stopped')); s.waiting.clear(); };
+      s.worker.onerror = s.worker.onmessageerror = e => {
+        s.failure = new Error('Browser storage stopped. Try again to restart it. ' + (e.message || ''));
+        s.worker.terminate();
+        for (const [, bad] of s.waiting.values()) bad(s.failure);
+        s.waiting.clear();
+      };
       await s.call('start', { dir: s.dir });
       const f = await s.create();
       await f.write(new Uint8Array(1)); await f.close(); await f.remove();
@@ -26,8 +31,22 @@ export class Store {
     } catch { s.worker?.terminate(); }   // private windows and old browsers
     return s;
   }
-  call(what, more) { return new Promise((ok, bad) => { this.waiting.set(++this.id, [ok, bad]); this.worker.postMessage({ id: this.id, what, ...more }); }); }
-  async free() { const e = await navigator.storage.estimate().catch(() => ({})); return this.disk && e.quota ? e.quota - e.usage : Infinity; }
+  call(what, more) {
+    if (this.failure) return Promise.reject(this.failure);
+    return new Promise((ok, bad) => {
+      const id = ++this.id;
+      this.waiting.set(id, [ok, bad]);
+      try { this.worker.postMessage({ id, what, ...more }); }
+      catch (e) { this.waiting.delete(id); bad(e); }
+    });
+  }
+  async free() {
+    try {
+      const { quota, usage } = await navigator.storage.estimate();
+      if (this.disk && Number.isFinite(quota - usage)) return Math.max(0, quota - usage);
+    } catch { /* no estimate available */ }
+    return Infinity;
+  }
   async create() {
     const n = String(++this.id);
     let at = 0;

@@ -31,7 +31,7 @@ export default function PokemonPage() {
             </a></li>
           ))}
         </ul>
-        <p className="counts">These games have their own speed: 40 fps for most of them, 50 for Uranium. Is your game too big for the memory card? The <a href={to("/packer/")}>Game Packer</a> makes it smaller.</p>
+        <p className="counts">These games have their own speed: 40 fps for most of them, 50 for Uranium. Is your game too big for the memory card? The <a href={to("/packer/")}>Game Packer</a> shows how much space you could save.</p>
       </section>
       <section>
         <h2 className="sources-title">Where to get them</h2>

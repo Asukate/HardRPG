@@ -6,7 +6,7 @@
 <!-- The page may only load its own files and cannot send anything anywhere. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; media-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="color-scheme" content="dark">
-<meta name="description" content="Make smaller copies of RPG Maker games for HardRPG on the PS Vita, inside your browser.">
+<meta name="description" content="Pack RPG Maker games for HardRPG on the PS Vita, inside your browser.">
 <title>HardRPG Game Packer</title>
 <link rel="icon" href="emblem.svg">
 <link rel="stylesheet" href="style.css">
@@ -20,19 +20,20 @@
 </header>
 <main>
   <noscript><p class="note bad">This page needs JavaScript.</p></noscript>
+  <p id="loading" role="status">Loading the packer…</p>
   <div id="message" role="alert"></div>
 
   <section id="choose">
-    <h1>Make your games smaller for the Vita</h1>
-    <p class="lead" id="how">Choose a game folder, or a folder with many games. You get smaller copies, and MV and MZ games also need less memory on the Vita. Your games stay as they are, and nothing is uploaded.</p>
+    <h1>Pack your games for the Vita</h1>
+    <p class="lead" id="how">Choose a game folder, or a folder with many games. Check the estimated sizes before packing. Packed MV and MZ games can also use less memory on the Vita. Your games stay as they are, and nothing is uploaded.</p>
     <div id="drop">
-      <button id="pick" class="main">Choose game folder</button>
-      <button id="pickZip">Choose ZIP</button>
+      <button disabled id="pick" class="main">Choose game folder</button>
+      <button disabled id="pickZip">Choose ZIP</button>
       <span class="hint">or drop folders or ZIPs here</span>
       <input id="files" type="file" webkitdirectory hidden>
       <input id="zips" type="file" accept=".zip,application/zip,application/x-zip-compressed" multiple hidden>
     </div>
-    <p class="hint">For RPG Maker XP, VX, VX Ace, MV and MZ. The small copy needs <b>HardRPG 0.8</b> or newer.</p>
+    <p class="hint">For RPG Maker XP, VX, VX Ace, MV, MZ, 2000/2003, WOLF RPG Editor and Dante 98. The packed copy needs <b>HardRPG 0.8</b> or newer.</p>
     <p class="hint" id="support" hidden></p>
     <video id="film" muted loop playsinline controls preload="metadata" aria-label="How it works, from the packer to the Vita" hidden></video>
     <h2>Before and after</h2>
@@ -73,15 +74,16 @@
     </div>
     <div id="quality">
       <h2 id="levelTitle">How to pack</h2>
+      <p class="hint">Savings vary by game. Even when the size barely changes, packing MV and MZ games can mean fewer files to copy.</p>
       <div class="levels row" role="radiogroup" aria-labelledby="levelTitle">
         <label class="level"><input type="radio" name="level" value="lossless">
-          <span class="text"><b>No loss</b><small>Every picture and sound stays exactly as it is. Saves space, but no memory.</small></span></label>
+          <span class="text"><b>No loss</b><small>Keeps picture and sound quality unchanged.</small></span></label>
         <label class="level"><input type="radio" name="level" value="balanced" checked>
-          <span class="text"><b>Balanced</b> <i class="tag good">Default</i><small>Much smaller. Pictures keep their size, colours and fine detail, sound stays as it is.</small></span></label>
+          <span class="text"><b>Balanced</b> <i class="tag good">Default</i><small>Prioritizes detail when compressing pictures and audio. You may see or hear some changes.</small></span></label>
         <label class="level"><input type="radio" name="level" value="small">
-          <span class="text"><b>Smallest</b> <small>For a very full memory card. Large painted pictures and music lose some quality.</small></span></label>
+          <span class="text"><b>Smallest</b> <small>Uses stronger compression. Pictures, music and sound effects may lose quality.</small></span></label>
       </div>
-      <p class="hint">For all games in the list. A waiting game can have its own choice.</p>
+      <p class="hint">Estimated sizes for waiting games, before ZIP overhead. Open a game to customize pictures and audio separately.</p>
     </div>
     <div class="go buttons" id="actions">
       <button id="start" class="main"></button>
@@ -89,6 +91,7 @@
       <button id="cancelAll">Cancel all</button>
       <button id="add">Add games</button>
       <button id="addZip">Add ZIPs</button>
+      <button id="useZip" hidden>Use ZIP output</button>
       <button id="place">Save somewhere else</button>
       <button id="clear">Clear finished</button>
     </div>
@@ -109,17 +112,40 @@
     <h2>What takes the space <span id="total"></span></h2>
     <div id="bar" class="bar"></div>
     <ul id="legend" class="legend"></ul>
+    <div id="keyBox" class="keyBox" hidden>
+      <p id="keyPrompt" class="hint">Some pictures and sounds are encrypted and <code>System.json</code> has no readable key. Enter your 32-character hex key to process them, or leave it blank to keep them unchanged. The key stays in this tab.</p>
+      <div class="keyRow">
+        <input id="keyInput" aria-labelledby="keyPrompt" type="text" autocapitalize="off" maxlength="40" autocomplete="off" spellcheck="false" placeholder="32-character hex encryption key">
+        <button id="keyApply" type="button">Apply key</button>
+      </div>
+      <p id="keyStatus" class="hint" hidden></p>
+    </div>
     <h2 id="gameLevelTitle">How to pack</h2>
+    <p class="hint" id="savingHint">Savings depend on the game. The estimates use a sample of its files.</p>
+    <p class="hint" id="encryptedHint" hidden></p>
     <div class="levels" role="radiogroup" aria-labelledby="gameLevelTitle">
       <label class="level"><input type="radio" name="gameLevel" value="lossless">
-        <span class="text"><b>No loss</b><small>Every picture and sound stays exactly as it is.</small></span>
+        <span class="text"><b>No loss</b><small>Keeps picture and sound quality unchanged.</small></span>
         <span class="size" id="size-lossless"></span></label>
       <label class="level"><input type="radio" name="gameLevel" value="balanced" checked>
-        <span class="text"><b>Balanced</b> <i class="tag good">Default</i><small>Much smaller. Pictures keep their size, colours and fine detail, sound stays as it is.</small></span>
+        <span class="text"><b>Balanced</b> <i class="tag good">Default</i><small>Prioritizes detail when compressing pictures and audio. You may see or hear some changes.</small></span>
         <span class="size" id="size-balanced"></span></label>
       <label class="level"><input type="radio" name="gameLevel" value="small">
-        <span class="text"><b>Smallest</b> <small>For a very full memory card. Large painted pictures and music lose some quality. Compare below.</small></span>
+        <span class="text"><b>Smallest</b> <small>Uses stronger compression. Pictures, music and sound effects may lose quality.</small></span>
         <span class="size" id="size-small"></span></label>
+      <label class="level"><input type="radio" name="gameLevel" value="custom" aria-controls="customOptions">
+        <span class="text"><b>Custom</b><small id="customSummary">Choose picture and audio quality separately.</small></span>
+        <span class="size" id="size-custom" aria-live="polite"></span></label>
+    </div>
+    <div id="customOptions" hidden>
+      <fieldset><legend>Pictures</legend>
+        <label><input type="checkbox" id="picturesCompress"> Compress pictures</label>
+        <label><input type="checkbox" id="picturesStrong"> Stronger compression</label>
+      </fieldset>
+      <fieldset><legend>Music and sound effects</legend>
+        <label><input type="checkbox" id="soundCompress"> Compress audio</label>
+        <label><input type="checkbox" id="soundStrong"> Stronger compression</label>
+      </fieldset>
     </div>
     <div class="go">
       <button id="pack" class="main">Choose where to save</button>
@@ -129,20 +155,20 @@
       <div class="title"><h2>Compare pictures</h2><span class="buttons"><button id="prev" aria-label="Previous picture">‹</button><span id="which"></span><button id="next" aria-label="Next picture">›</button></span></div>
       <div class="pair">
         <figure><figcaption>Original <span id="sizeA"></span></figcaption><canvas id="a" tabindex="0" aria-label="Original picture"></canvas></figure>
-        <figure><figcaption>Smallest <span id="sizeB"></span></figcaption><canvas id="b" aria-label="Packed picture"></canvas></figure>
+        <figure><figcaption><span id="previewLevel"></span> <span id="sizeB"></span></figcaption><canvas id="b" aria-label="Packed picture"></canvas></figure>
       </div>
       <p class="hint" id="pictureName"></p>
-      <p class="hint">Shown pixel for pixel as on the Vita. Drag to look around.</p>
+      <p class="hint" id="dragHint">Shown pixel for pixel as on the Vita. Drag to look around.</p>
     </div>
   </section>
 
   <footer>
     <details><summary>What changes in the copy</summary>
       <ul>
-        <li>Pictures are saved in a smaller format. With “No loss”, every pixel stays the same.</li>
-        <li>Many small files of an MV or MZ game become a few big ones. They need less space on the card and copy faster.</li>
+        <li>Pictures are compressed when possible. With “No loss”, every pixel stays the same.</li>
+        <li>Many small files of an MV or MZ game become a few big ones. This can save space on the card and speed up copying.</li>
         <li>Files only Windows needs are left out, such as Game.exe.</li>
-        <li>Sound, videos, fonts and saves stay as they are. Only “Smallest” changes music.</li>
+        <li>Balanced and Smallest can convert supported audio to Vorbis, reduce high sample rates to 44.1 kHz and combine nearly identical channels. Choose Custom and turn off audio compression to keep the original sound.</li>
         <li>Every file of the copy is read again and checked.</li>
         <li>The copy only works in HardRPG, not on a PC. Keep your original.</li>
       </ul></details>

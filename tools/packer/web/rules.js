@@ -1,11 +1,11 @@
 // What a game is and what may be done to each of its files: the rules of tools/packer/hrpack.py.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
-import { mvOpen, rgssCrypt, rgssMembers } from './formats.js';
+import { PC98_DISK_EXTS, PC98_DOS_JUNK, Pc98Fat, dxaMembers, isEncrypted, mvKeyMatches, mvOpen, rgssCrypt, rgssMembers } from './formats.js';
 import { heads } from './zip.js';
 
 export const PICTURES = new Set(['.png', '.png_', '.rpgmvp', '.jpg', '.jpeg', '.bmp', '.webp']);
-const SOUNDS = new Set(['.ogg', '.ogg_', '.rpgmvo']);
-const ALL_SOUNDS = new Set([...SOUNDS, '.wav', '.mp3', '.mp3_', '.mid', '.midi', '.wma', '.m4a', '.m4a_', '.rpgmvm']);
+const SOUNDS = new Set(['.ogg', '.ogg_', '.rpgmvo', '.wav', '.mp3', '.mp3_']);
+const ALL_SOUNDS = new Set([...SOUNDS, '.mid', '.midi', '.wma', '.m4a', '.m4a_', '.rpgmvm']);
 // Opened by other libraries than the runtimes' own file layer: these need a real file.
 const BY_PATH = new Set('.ttf .otf .ttc .woff .woff2 .webm .mp4 .ogv .avi .wmv .mpg .mpeg .mkv .mov .m4v'.split(' '));
 export const BIG = 256 * 2 ** 20;
@@ -17,8 +17,8 @@ const SHEETS = ['tilesets', 'autotiles', 'characters', 'system', 'animations', '
 // Pictures the game only draws may go to the Vita's graphics chip as GPU blocks (encode.cpp); scripts read or copy these.
 const READ = ['characters', 'system', 'face', 'icon', 'windowskins'];
 const KIND = {};
-for (const [kind, list] of Object.entries({ sound: 'wav mp3 mid wma m4a', video: 'webm mp4 ogv', data: 'json rvdata2 rxdata rvdata js txt',
-  fonts: 'ttf otf', 'Windows files': 'exe dll' })) for (const e of list.split(' ')) KIND['.' + e] = kind;
+for (const [kind, list] of Object.entries({ sound: 'wav mp3 mid wma m4a', video: 'webm mp4 ogv', data: 'json rvdata2 rxdata rvdata js txt lmu ldb lmt mps dat',
+  picture: 'xyz', fonts: 'ttf otf', 'Windows files': 'exe dll' })) for (const e of list.split(' ')) KIND['.' + e] = kind;
 
 export const baseName = p => p.slice(p.lastIndexOf('/') + 1);
 export function suffix(p) {
@@ -30,13 +30,15 @@ export function kindOf(rel) {
   return PICTURES.has(e) ? 'picture' : SOUNDS.has(e) ? 'sound' : KIND[e] || 'other';
 }
 export const isMusic = rel => SOUNDS.has(suffix(rel));
+export const isSfxPath = rel => ['se', 'sound', 'me'].some(d => ('/' + rel.toLowerCase().replaceAll('\\', '/')).includes('/' + d + '/'));
 
 // A saved game or its settings, by the names the engines and games use.
 export function isSave(rel) {
   const parts = rel.toLowerCase().split('/'), name = parts.at(-1), top = parts[0] === 'www' ? parts.slice(1) : parts;
-  return /^(save.*\.r[xv]data2?|.*\.(rpgsave|rmmzsave))$/.test(name) ||
-    (top.length === 1 && /^[^.]*save[^.]*(\.(r[xv]data2?|dat|sav|bak))?$/.test(top[0])) ||
+  return /^(save.*\.r[xv]data2?|save\d+\.lsd|.*\.(rpgsave|rmmzsave|sav))$/.test(name) ||
+    (top.length === 1 && /^[^.]*save[^.]*(\.(r[xv]data2?|dat|sav|bak|lsd))?$/.test(top[0])) ||
     (top.length > 1 && /^(saves?(files?|_.*)?|userdata)$/.test(top[0])) ||
+    (top.length > 2 && top[0] === 'data' && top[1] === 'save') ||
     (top.length === 2 && /^backups?$/.test(top[0]) && /\.r[xv]data2?$/.test(top[1]));
 }
 // The short texts in a Ruby data file, in lower case, up to their first dot.
@@ -63,7 +65,7 @@ async function readJson(f) {
 export class Game {
   // files: [{path, size, file()}]; name: the folder's name
   // onRead(files done, of): may throw to stop
-  static async open(name, files, onRead = () => {}) {
+  static async open(name, files, onRead = () => {}, signal) {
     const g = new Game();
     g.name = g.title = name;
     g.files = files;
@@ -77,18 +79,62 @@ export class Game {
       return have.has(at(l, 'index.html')) && dirs.has(at(l, 'js')) && dirs.has(at(l, 'data'));
     });
     g.isWeb = page !== undefined;
+    g.danteDisk = null;
     let home = page;
     if (!g.isWeb) {
-      for (const f of files.filter(f => suffix(f.path) === '.ini' && f.path.split('/').length <= 2).sort((a, b) => a.path.split('/').length - b.path.split('/').length)) {
-        const raw = new Uint8Array(await (await f.file()).slice(0, 4096).arrayBuffer()).filter(b => b);
-        const t = new TextDecoder('latin1').decode(raw).toLowerCase();
-        if (baseName(f.path).toLowerCase() !== 'game.ini' && !(t.includes('[game]') && (t.includes('rgss') || t.includes('scripts=')))) continue;
-        home = f.path.includes('/') ? f.path.slice(0, f.path.indexOf('/')) : '';
-        g.engine = /rgss3|rvdata2/.test(t) ? 'VX Ace' : /rgss2|rvdata/.test(t) ? 'VX' : 'XP';
-        break;
+      const bases = ['', ...tops];
+      // 1. WolfRPG (checked before RGSS because WolfRPG games also ship a Game.ini)
+      const wolfHome = bases.find(d => {
+        const l = d.toLowerCase(), pref = l ? l + '/' : '';
+        return [...have.keys()].some(p => p.startsWith(pref) && p.endsWith('.wolf') && p.slice(pref.length).split('/').length <= 2) ||
+          dirs.has(at(l, 'data/basicdata'));
+      });
+      // 2. EasyRPG (2000/2003)
+      const easyHome = wolfHome === undefined ? bases.find(d => {
+        const l = d.toLowerCase();
+        return have.has(at(l, 'rpg_rt.ldb')) && have.has(at(l, 'rpg_rt.lmt'));
+      }) : undefined;
+      if (wolfHome !== undefined) {
+        home = wolfHome; g.engine = 'WolfRPG';
+      } else if (easyHome !== undefined) {
+        home = easyHome; g.engine = '2000/2003';
+      } else {
+        // 3. RGSS (XP / VX / VX Ace)
+        for (const f of files.filter(f => suffix(f.path) === '.ini' && f.path.split('/').length <= 2).sort((a, b) => a.path.split('/').length - b.path.split('/').length)) {
+          const raw = new Uint8Array(await (await f.file()).slice(0, 4096).arrayBuffer()).filter(b => b);
+          const t = new TextDecoder('latin1').decode(raw).toLowerCase();
+          if (baseName(f.path).toLowerCase() !== 'game.ini' && !(t.includes('[game]') && (t.includes('rgss') || t.includes('scripts=')))) continue;
+          home = f.path.includes('/') ? f.path.slice(0, f.path.indexOf('/')) : '';
+          g.engine = /rgss3|rvdata2/.test(t) ? 'VX Ace' : /rgss2|rvdata/.test(t) ? 'VX' : 'XP';
+          break;
+        }
+      }
+      // 4. OpenDT (Dante 98 loose folder or PC-98 FAT disk image)
+      if (home === undefined) {
+        const danteLoose = bases.find(d => {
+          const l = d.toLowerCase();
+          return (have.has(at(l, 'player.dat')) && have.has(at(l, 'mapchip.dat')) && have.has(at(l, 'palet.dat'))) ||
+            (have.has(at(l, 'dat_rpg/player.dat')) && dirs.has(at(l, 'dat_map')));
+        });
+        if (danteLoose !== undefined) {
+          home = danteLoose; g.engine = 'Dante 98';
+        } else {
+          const disks = files.filter(f => PC98_DISK_EXTS.has(suffix(f.path)) && f.path.split('/').length <= 2)
+            .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+          for (const df of disks) {
+            const blob = await df.file(), fat = await Pc98Fat.open(blob);
+            const found = fat && await fat.findDante();
+            if (found) {
+              home = ''; g.engine = 'Dante 98';
+              g.danteDisk = { file: df, fat, ...found };
+              break;
+            }
+          }
+        }
       }
       if (home === undefined) throw new NotAGame();
     }
+    g.isRgss = ['XP', 'VX', 'VX Ace'].includes(g.engine);
     g.prefix = home ? home + '/' : '';
     if (files.some(f => ['hardrpg.pak', 'hardrpg-packed.json'].includes(f.path.slice(g.prefix.length).toLowerCase()))) g.packed = true;
     g.shown = 1; g.decoded = new Set();
@@ -106,13 +152,35 @@ export class Game {
       g.shown = Math.min(1, 960 / g.screen[0], 544 / g.screen[1]);
       g.events = files.filter(f => f.path.startsWith(g.prefix + 'data/') && /^(Map\d+|CommonEvents|Troops)\.json$/.test(f.path.slice(g.prefix.length + 5)));
       g.view = Math.min(960 / g.screen[0], 544 / g.screen[1]);
+      g.needsKey = !g.key && files.some(f => ['.rpgmvp', '.rpgmvo', '.png_', '.ogg_'].includes(suffix(f.path)));
     } else {
-      g.key = null;
-      g.screen = g.engine === 'XP' ? [640, 480] : [544, 416];
+      g.key = null; g.needsKey = false;
+      g.screen = g.engine === 'XP' ? [640, 480] : g.engine === '2000/2003' ? [320, 240] : g.engine === 'Dante 98' ? [640, 400] : [544, 416];
       g.view = Math.min(960 / g.screen[0], 544 / g.screen[1]);
     }
-    await g.sort(onRead);
+    for (const f of files) {
+      const local = f.path.toLowerCase();
+      if (local === 'not finished.txt' || (local.startsWith(g.prefix.toLowerCase()) && /^hardrpg\.p\d+$/i.test(local.slice(g.prefix.length))))
+        throw new Error(f.path + ' is reserved for packing. Rename it or select the original game.');
+    }
+    await g.sort(onRead, signal);
     return g;
+  }
+
+  // Validates and applies a user-provided 32-hex encryption key for encrypted MV/MZ games without readable System.json.
+  async applyKey(hex) {
+    const clean = String(hex || '').trim().replace(/\s+/g, '');
+    if (!clean) { this.key = null; return { ok: true, cleared: true }; }
+    if (!/^[0-9a-fA-F]{32}$/.test(clean)) return { ok: false, error: 'Key must be 32 hexadecimal characters (0-9, a-f).' };
+    const candidate = Uint8Array.from(clean.match(/../g), h => parseInt(h, 16));
+    const sample = this.files.find(f => ['.rpgmvp', '.rpgmvo', '.png_', '.ogg_'].includes(suffix(f.path)));
+    if (sample) {
+      const raw = new Uint8Array(await (await sample.file()).slice(0, 32).arrayBuffer());
+      if (isEncrypted(raw) && !mvKeyMatches(raw, candidate))
+        return { ok: false, error: `That key does not match ${sample.path}.` };
+    }
+    this.key = candidate;
+    return { ok: true };
   }
 
   // Pictures that an animated PNG plugin is told to open: it decodes them itself, still ones too, and stops at anything but a PNG.
@@ -158,12 +226,20 @@ export class Game {
       }
       const m = /^(.*)\.(m4a|rpgmvm|m4a_)$/i.exec(rel);
       if (m && ['.ogg', '.rpgmvo', '.ogg_'].some(e => this.have.has((m[1] + e).toLowerCase()))) return 'second copy of the sound';
-    } else if (/\.rgss(ad|2a|3a)\.(old|bak|orig)$/i.test(name)) return 'old archive';
+    } else if (this.isRgss && /\.rgss(ad|2a|3a)\.(old|bak|orig)$/i.test(name)) return 'old archive';
+    else if (this.engine === '2000/2003' && ['rpg_rt.exe', 'harmony.dll', 'oldharmony.dll', 'ultimate_rt_eb.dll'].includes(low)) return 'Windows player';
+    else if (this.engine === 'WolfRPG' && /\.(exe|dll|msi|bak)$/i.test(low)) return 'Windows player';
+    else if (this.engine === 'Dante 98') {
+      if (this.danteDisk) return 'PC emulator / disk image';
+      if (low !== 'rpg.exe' && /\.(exe|dll|pdf|chm)$/i.test(low)) return 'PC emulator / docs';
+      if (PC98_DOS_JUNK.has(low)) return 'MS-DOS system file';
+    }
     return null;
   }
 
   // Files only the runtime's own file layer reads; the launcher and the players read the rest. null: goes by the first bytes, see soundInContainer.
   inContainer(f) {
+    if (!this.isWeb && !this.isRgss) return false;
     if (!f.path.startsWith(this.prefix)) return false;
     const local = f.path.slice(this.prefix.length), p = local.toLowerCase().split('/'), e = suffix(local), stem = p.at(-1).split('.')[0];
     if (p.length < 2 || isSave(local) || BY_PATH.has(e) || (p.length === 2 && ['.exe', '.dll', '.ini', '.bat', '.so'].includes(e)) || f.size >= BIG) return false;
@@ -212,9 +288,19 @@ export class Game {
   }
 
   // items: what gets packed, {path, size, file(), from?: {archive, member}}; drop: what is left out
-  async sort(onRead) {
+  async sort(onRead, signal) {
     this.loose = []; this.inside = []; this.archives = []; this.drop = [];
     this.byPath = new Map(this.files.map(f => [f.path, f]));
+    if (this.danteDisk) {
+      const { fat, cluster } = this.danteDisk;
+      for (const f of this.files) this.drop.push({ ...f, why: this.dropped(f.path) || 'PC emulator / disk image' });
+      const extracted = await fat.walkFiles(cluster);
+      this.loose = extracted.map(e => ({ path: e.path, size: e.size, fat: { fat, cluster: e.cluster },
+        file: async () => new Blob([e.size ? await fat.readChain(e.cluster, e.size) : new Uint8Array(0)]) }));
+      this.items = [...this.loose];
+      onRead(this.files.length, this.files.length);
+      return;
+    }
     // Linux can hold Tilesets.rxdata next to tilesets.rxdata; Windows and the Vita have one file for both: the newest.
     const names = new Map();
     for (const f of this.files) names.set(f.path.toLowerCase(), [...names.get(f.path.toLowerCase()) || [], f]);
@@ -226,17 +312,26 @@ export class Game {
     }
     const rest = [];
     for (const f of this.files) {
+      signal?.throwIfAborted();
       const why = this.dropped(f.path) || (older.has(f) ? 'older file of the same name' : null) || (await this.twin(f) ? 'second copy beside www' : null);
       if (why) this.drop.push({ ...f, why });
-      else if (!this.isWeb && /\.rgss(ad|2a|3a)$/i.test(f.path)) {
+      else if (this.isRgss && /\.rgss(ad|2a|3a)$/i.test(f.path)) {
         const blob = await (f.unchecked || f.file)();   // packing checks it: reading all of it here takes minutes on a phone
         let a;
         try { a = await rgssMembers(blob, f.unchecked ? 1 << 20 : undefined); } catch (e) { throw new Error(`${f.path}: ${e.message}`); }
-        this.archives.push({ path: f.path, size: f.size, check: f.unchecked && f.file, version: a.version, members: a.members, items: a.members.map(m => ({
+        this.archives.push({ kind: 'rgss', path: f.path, size: f.size, check: f.unchecked && f.file, version: a.version, members: a.members, items: a.members.map(m => ({
           path: m.name, size: m.size, member: m, file: async () => blob.slice(m.offset, m.offset + m.size) })) });
+      } else if (this.engine === 'WolfRPG' && suffix(f.path) === '.wolf') {
+        const blob = await (f.unchecked || f.file)();
+        const a = await dxaMembers(blob);
+        if (a?.members.length) {
+          this.archives.push({ kind: 'wolf', path: f.path, size: f.size, check: f.unchecked && f.file, members: a.members, items: a.members.map(m => ({
+            path: m.name, size: m.size, wolf: m, file: async () => blob.slice(m.offset, m.offset + m.storedSize) })) });
+        } else rest.push(f);
       } else rest.push(f);
     }
-    this.music = await this.systemMusic();
+    signal?.throwIfAborted();
+    this.music = (this.isWeb || this.isRgss) ? await this.systemMusic() : new Set();
     const s = this.isWeb && await readJson(this.have.get((this.prefix + 'data/System.json').toLowerCase()));
     this.titles = new Set(s ? ['title1Name', 'title2Name'].map(k => String(s[k] || '').toLowerCase().split('.')[0]) : []);
     const goes = new Map(rest.map(f => [f, this.inContainer(f)])), sounds = rest.filter(f => goes.get(f) === null);
@@ -247,21 +342,36 @@ export class Game {
     this.items = [...this.loose, ...this.inside, ...this.archives.flatMap(a => a.items)];
   }
 
+  audioAllowed(ext) {
+    if (!SOUNDS.has(ext)) return false;
+    if (this.isWeb && (ext === '.mp3' || ext === '.mp3_')) return false;
+    return true;
+  }
+
   // What a worker needs to know to convert one file.
   task(f, level) {
-    const small = level === 'small';
+    const sound = level === 'custom' ? this.custom.sound : level;
+    if (level === 'custom') level = this.custom.pictures;
+    const small = level === 'small', ext = suffix(f.path);
     const low = f.path.toLowerCase(), folders = low.split('/').slice(0, -1), stem = baseName(f.path).split('.')[0];
     // Read by the launcher, or by the Essentials natives straight from the PNG.
-    const plain = low.includes('/titles') || low.startsWith('icon/') || low.includes('/icon/') || (!this.isWeb && low.includes('/tilesets/')) ||
+    const plain = low.includes('/titles') || low.startsWith('icon/') || low.includes('/icon/') || (this.isRgss && low.includes('/tilesets/')) ||
       this.decoded.has(baseName(low).replace(/\.[^.]*$/, ''));
     let shrink = null;
     if (small && this.isWeb && this.shown < 0.96 && !folders.some(d => SHEETS.some(s => d.includes(s))) && !this.zoomed?.has(stem.toLowerCase()) &&
         !/^[$!]/.test(stem) && !/sheet|_\d+x\d+$|\[\d+[x,-]\d+\]/i.test(stem))
       shrink = { shown: this.shown, screen: this.screen,
         known: folders.some(d => ['pictures', 'parallaxes', 'battlebacks1', 'battlebacks2', 'titles1', 'titles2'].includes(d)) };
-    return { type: 'convert', kind: kindOf(f.path), picture: PICTURES.has(suffix(f.path)), raw: !this.isWeb || ALL_SOUNDS.has(suffix(f.path)), music: isMusic(f.path), small, plain, shrink,
+    const audioMode = this.audioAllowed(ext) ? MODES[sound] : 0;
+    const isEasy = this.engine === '2000/2003';
+    const baseNoExt = ext ? f.path.slice(0, -ext.length) : f.path;
+    const canRenameOgg = isEasy && ext !== '.ogg' && !this.have.has((baseNoExt + '.ogg').toLowerCase());
+    const canRenamePng = isEasy && ext === '.bmp' && !this.have.has((baseNoExt + '.png').toLowerCase());
+    return { type: 'convert', engine: this.engine, kind: kindOf(f.path), picture: PICTURES.has(ext), raw: !this.isWeb || ALL_SOUNDS.has(ext),
+      music: this.audioAllowed(ext), audioMode, isSfx: isSfxPath(f.path), small, plain, shrink, canRenameOgg, canRenamePng,
       mode: plain ? 0 : MODES[level], drawn: this.isWeb && folders.includes('img') && !folders.some(d => READ.some(s => d.includes(s))),
-      gameKey: this.key, shown: this.shown, crypt: f.member ? f.member.key : null };
+      gameKey: this.key, shown: this.shown, crypt: f.member ? f.member.key : null,
+      wolf: f.wolf ? { size: f.wolf.size, fkey: f.wolf.fkey, press: f.wolf.press, huff: f.wolf.huff } : null };
   }
 }
 

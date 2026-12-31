@@ -130,7 +130,7 @@ a { color: #ff8d9d; } a.main { color: #fff; }
   .word { height: 22px; } .name { font-size: 18px; padding-left: 8px; }
   .pair, .levels.row { grid-template-columns: 1fr; }
   .line { flex-wrap: wrap; gap: 6px 12px; } .who { flex-basis: 100%; } .sizes { flex: 1; text-align: left; }
-  .level { flex-wrap: wrap; } .size { width: 100%; text-align: left; padding-left: 34px; } .size small { display: inline; }
+  .level { flex-wrap: wrap; } .size { width: 100%; text-align: left; padding-left: 34px; } .size small { display: inline; } .level .size { white-space: normal; }
 }
 
 /* As a part of the HardRPG site */
@@ -149,3 +149,22 @@ a { color: #ff8d9d; } a.main { color: #fff; }
 .site .level { border: 1px solid var(--line); }
 .site .level:has(:checked) { border-color: var(--ruby); background: #2a0a11; }
 @media (max-width: 760px) { .site main { padding: 16px 16px 30px; } }
+
+.keyBox { background: var(--row); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin-top: 14px; }
+.keyBox .hint { margin: 0; }
+.keyRow { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.keyRow input { flex: 1 1 260px; min-height: 44px; padding: 8px 12px; border-radius: 8px; border: 1px solid #45454c; background: #101012; color: #fff; font: 15px monospace; }
+.keyRow input:focus-visible { outline: 2px solid var(--ruby); outline-offset: 1px; }
+.estimate { margin-top: 6px; color: #fff; font-weight: 700; }
+.estimates { margin: 6px 0; overflow-wrap: anywhere; }
+.tools select, .tools button { max-width: 100%; white-space: normal; }
+
+.level .size .fileCount, .level .size .customFiles { display: block; margin-top: 3px; }
+
+#customOptions { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
+#customOptions fieldset { flex: 1 1 245px; min-width: 0; border: 1px solid var(--line); }
+#customOptions legend { font-weight: bold; }
+#customOptions label { display: flex; align-items: center; gap: 8px; min-height: 40px; }
+#customOptions input { accent-color: var(--ruby); width: 18px; height: 18px; }
+#customOptions label:has(:disabled) { color: var(--muted); }
+#keyInput { -webkit-text-security: disc; }

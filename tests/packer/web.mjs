@@ -24,9 +24,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     await b.drop(game);
     await b.until('!document.getElementById("game").hidden || document.getElementById("message").innerText', 300);
     console.log('read', (Date.now() - t) / 1000, 's', await b.text('message'));
-    await b.until('/%/.test(document.getElementById("size-small").innerText)', 600);
+    await b.until('document.querySelector("#size-small .fileCount") !== null', 600);
     console.log('estimates', (Date.now() - t) / 1000, 's:', JSON.stringify(await b.text('size-lossless')), JSON.stringify(await b.text('size-small')));
-    if (small) { await b.click('[value=small]'); await sleep(1500); }
+    if (small) { await b.click('[name=gameLevel][value=small]'); await sleep(1500); }
     await shot('game');
     t = Date.now();
     await b.click('#pack');

@@ -1,6 +1,6 @@
 # Game Packer page
 
-A static page that packs RPG Maker games for HardRPG inside the browser. Nothing is uploaded: the page's
+A static page that packs RPG Maker, WOLF RPG Editor and Dante 98 games for HardRPG inside the browser. Nothing is uploaded: the page's
 Content-Security-Policy only allows its own files.
 
 - On your own computer: `../start-windows.bat` (nothing to install) or `../start-linux.sh` (Python 3; also for a Mac).
@@ -12,6 +12,64 @@ Content-Security-Policy only allows its own files.
 - `find.js`: finds the games in a folder and names what cannot be packed; the same rules as `hrpack.py --many`.
 - `folders.js`: folders (Chromium on a computer) or a ZIP (phones and other browsers).
 - `zip.js`: reads a game out of a ZIP, one file at a time. `store.js`, `store-worker.js`: keep the finished copy on the disk, in the
-  browser's own storage, until it is saved.
+  browser's own storage, until explicitly removed or the page closes.
 - `codec.wasm`: built by `build-wasm.sh` from `codec.cpp` and `../encode.cpp`. Use libwebp
   1.3.2 or newer (this one has 1.5.0): older decoders have a known flaw (CVE-2023-4863).
+
+## Safety and estimates
+
+When a destination exists, **Keep both** writes a numbered sibling. **Skip** leaves the job out.
+Cancellation cleans up only paths created by this job. A previous copy, including its saves, stays in place.
+An interrupted copy can be recognized by its marker. Check its contents before manually removing it.
+
+**Save ZIP** requests a download. Browser download links give the page no reliable completion signal.
+A finished ZIP therefore stays available until the user confirms **Remove ZIP** or closes the page.
+Clear finished skips ZIPs. If storage fills up, check that the download completed before removing it.
+
+The queue estimates one game at a time while idle. Each row shows three sample-based sizes.
+The totals include waiting games and honor individual quality overrides. The estimates exclude
+ZIP overhead. The actual archive size is shown on the download link. Starting a pack takes priority
+over unfinished estimates.
+
+File counts refer to the game folder after extraction. Each estimate includes loose files,
+rebuilt archives, the report and, when used, the index and estimated number of data volumes.
+The volume count can change with compression, alignment and duplicate files. Finished rows
+show the actual counts from the report.
+
+If a sampled picture has an RPG Maker encryption header and the game supplies no readable key,
+the page explains why that picture stays unchanged. Other pictures can still appear in the comparison.
+
+Custom combines separate picture and sound settings for one game. The estimates reuse
+the sampled audio and picture sizes from the three presets. Uncheck audio compression
+to keep the original audio. Manual keys belong to one queued game in memory only.
+
+Dante disk images become loose files for OpenDT. The page estimates their footprint
+on a card with 64 KiB allocation units. The ZIP size and installed footprint can differ.
+
+## Browser regressions
+
+Use Node 22 or later, Python 3 and Playwright with Chromium, Firefox and WebKit installed.
+Set CHROMIUM to a Chromium executable if it is outside /usr/bin. Install Playwright in a local
+test directory if needed and point NODE_PATH at its node_modules. The browser tests use temporary
+profiles and generated games only.
+
+Run these from the repository root with the dependencies described in tests/packer/web.sh.
+
+```sh
+# Chromium folder tests and all three engines against the PC baseline
+CROSS_BROWSER=1 bash tests/packer/web.sh
+
+# Also exercise a 257 MiB compressed input and a real ZIP64 download
+# with a member larger than 4 GiB. Allow at least 12 GiB of scratch space.
+CROSS_BROWSER=1 LARGE=1 bash tests/packer/web.sh
+```
+
+For just the cross-engine smoke tests, start tools/packer/web/serve.sh in another terminal,
+then run the following with a local scratch directory.
+
+```sh
+node tests/packer/browsers.cjs http://127.0.0.1:8790/ "$(mktemp -d)"
+```
+
+The last optional argument selects chromium, firefox or webkit. A Playwright WebKit run does
+not validate download handling in Safari on an iPhone. Check actual hardware separately.

@@ -22,9 +22,9 @@ for s in "${sources[@]}"; do
     i=$((i + 1))
     printf '%q ' zig cc "${flags[@]}" -c "$s" -o "$work/$i.o"; echo
 done | xargs -P 4 -d '\n' -n 1 bash -c
-names=(hp_alloc hp_free hp_probe hp_picture hp_decode hp_shown hp_rgss hp_zstd hp_unzstd hp_ogg)
+names=(hp_alloc hp_free hp_probe hp_picture hp_decode hp_shown hp_rgss hp_zstd hp_unzstd hp_ogg hp_audio)
 zig c++ "${flags[@]}" -std=c++17 -fno-exceptions -fno-rtti -mexec-model=reactor -Ibackends/mvmz/runtime/src \
-    -isystem backends/mvmz/runtime/third_party/stb tools/packer/web/codec.cpp "$work"/*.o \
+    -Ideps/dr_libs -isystem backends/mvmz/runtime/third_party/stb tools/packer/web/codec.cpp "$work"/*.o \
     "${names[@]/#/-Wl,--export=}" -Wl,-z,stack-size=1048576 -s -o "$work/codec.wasm"
 mv "$work/codec.wasm" tools/packer/web/codec.wasm
 ls -l tools/packer/web/codec.wasm

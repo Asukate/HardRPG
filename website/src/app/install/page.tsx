@@ -34,7 +34,7 @@ export default function InstallPage() {
           <DocSection id="games" title="4. Copy your games">
             <p>Connect the Vita again, as in step 2. On the Vita&rsquo;s drive, open <code>data</code>, <code>hardrpg</code>, <code>games</code>. Copy the whole folder of each game in there.</p>
             <Picture name="explorer-games" width={1280} height={520} alt="Windows Explorer: a folder of games on the left, data, hardrpg, games on the Vita on the right" />
-            <p>Got a ZIP? Unpack it first. Big game or a full memory card? The <a className="text-link" href={to("/packer/")}>Game Packer</a> makes a smaller copy that also transfers faster.</p>
+            <p>Got a ZIP? Unpack it first. Big game or a full memory card? The <a className="text-link" href={to("/packer/")}>Game Packer</a> can save space and make games faster to copy.</p>
           </DocSection>
           <DocSection id="play" title="5. Play">
             <p>Open HardRPG and your games are there, with their covers. Press Cross on one, then Cross again to play.</p>

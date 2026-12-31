@@ -5,14 +5,14 @@ import { Pool, costs, pack } from './pack.js';
 import { Game, LEVELS } from './rules.js';
 
 export const total = files => files.reduce((n, f) => n + f.size, 0);
-const sizeText = n => n >= 1e9 ? n / 1e9 + ' GB' : n / 1e6 + ' MB';
+const sizeText = n => n >= 1e9 ? +(n / 1e9).toFixed(2) + ' GB' : +(n / 1e6).toFixed(2) + ' MB';
 const diskTrouble = e => e.name === 'QuotaExceededError' || e.name === 'AbortError';   // Chrome reports a write without space as AbortError too
 
 // States: reading, waiting, asks (a copy exists), packing, done, failed, skipped.
 export class Queue {
   // store: where ZIPs are made (store.js), for a browser that cannot write folders
-  constructor({ workers, ahead, canWrite, store, explain, onChange }) {
-    Object.assign(this, { workers, ahead, canWrite, store, explain, onChange, games: [], level: 'balanced', chosen: null, running: false, paused: false, why: '',
+  constructor({ workers, ahead, canWrite, store, openStore, explain, onChange }) {
+    Object.assign(this, { workers, ahead, canWrite, store, openStore, explain, onChange, games: [], level: 'balanced', chosen: null, running: false, paused: false, why: '',
       current: null, speed: {}, past: {}, id: 0, wake: [], reads: Promise.resolve() });
   }
   levelOf(g) { return g.level || this.level; }
@@ -26,43 +26,59 @@ export class Queue {
   // source: {name, handle} or {name, files}
   async add(source) {
     if (source.handle) for (const g of this.games) if (g.handle && !['done', 'skipped'].includes(g.state) && await g.handle.isSameEntry(source.handle)) return null;
-    const g = { id: ++this.id, folder: source.name, name: source.name, handle: source.handle, files: source.files, level: null, state: 'reading', note: '', found: 0 };
+    const g = { id: ++this.id, folder: source.name, name: source.name, handle: source.handle, dir: source.dir, picked: source.picked, files: source.files, level: null, state: 'reading', note: '', found: 0 };
     this.games.push(g);
-    this.changed(g);
     this.read(g);
     return g;
   }
   read(g) {
     g.looked = null;
+    g.custom ||= { pictures: 'balanced', sound: 'lossless' };
+    g.estimates = {};
+    g.fileCounts = {};
+    g.estimateError = false;
+    const reader = g.reader = new AbortController();
     this.set(g, 'reading');
     return g.reading = this.reads = this.reads.then(async () => {
-      if (g.state !== 'reading') return;
+      if (reader.signal.aborted || g.state !== 'reading') return;
       try {
         const game = await this.open(g);
+        if (reader.signal.aborted || g.state !== 'reading') return;
         g.name = this.free(game.name, g);
         Object.assign(g, { engine: game.engine, title: game.title, before: total(game.files), count: game.files.length, cost: Object.fromEntries(LEVELS.map(l => [l, costs(game, l)])) });
         if (game.packed) return this.set(g, 'failed', 'This game is already packed. Choose the original.');
-        if (!this.canWrite && g.before > (await this.store).limit) return this.set(g, 'failed', (await this.store).disk ? 'Larger than 4 GB, the most a phone can pack. Use a computer for it.' :
-          `Larger than ${sizeText((await this.store).limit)}, the most this browser can keep in memory. Use a normal window instead of a private one, or a Chromium browser on a computer.`);
+        const storage = !this.canWrite && await this.store;
+        if (reader.signal.aborted) return;
+        if (storage && g.before > storage.limit) return this.set(g, 'failed', storage.disk ? 'Larger than 4 GB, the most a phone can pack. Use a computer for it.' :
+          `Larger than ${sizeText(storage.limit)}, the most this browser can keep in memory. Use a normal window instead of a private one, or a Chromium browser on a computer.`);
+        if (reader.signal.aborted || g.state !== 'reading') return;
         if (this.games.filter(x => x.state !== 'done').length === 1) g.game = game;     // about to be looked at
         this.set(g, 'waiting');
         if (this.chosen) await this.look(g);
-      } catch (e) { if (g.state === 'reading') this.set(g, 'failed', this.explain(e, 'read')); }
+      } catch (e) { if (!reader.signal.aborted && g.state === 'reading') this.set(g, 'failed', this.explain(e, 'read')); }
     });
   }
-  async open(g) {
+  async open(g, signal = g.state === 'reading' ? g.reader.signal : g.stop?.signal) {
     const first = g.state === 'reading';
     let shown = 0;
-    const files = g.files || await readFolder(g.handle, n => { g.found = n; this.onChange(g); }, g.stop?.signal);
+    const files = g.files || await readFolder(g.dir || g.handle, n => { g.found = n; this.onChange(g); }, signal);
+    signal?.throwIfAborted();
     const game = await Game.open(g.folder, files, (n, of) => {
       if (first && g.state !== 'reading') throw new DOMException('stopped', 'AbortError');
-      g.stop?.signal.throwIfAborted();
+      signal?.throwIfAborted();
       if (n < of && Date.now() - shown < 100) return;
       shown = Date.now();
       g.looked = [n, of];
       this.onChange(g);
-    });
+    }, signal);
+    if (g.manualKey && game.needsKey) game.key = g.manualKey.slice();
+    if (game.danteDisk) {
+      const card = list => list.reduce((n, f) => n + Math.ceil(f.size / 65536) * 65536, 0);
+      g.cardHint = `With 64 KiB allocation units, the source takes about ${sizeText(card(game.files))} and the extracted copy takes about ${sizeText(card(game.loose) + 65536)}. Small files can use more card space.`;
+      if (/^game$/i.test(game.name)) game.title = game.danteDisk.file.path.split('/').pop().replace(/\.[^.]+$/, '');
+    }
     if (/^(www|game)$/i.test(game.name)) game.name = game.title.replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ').replace(/[. ]+$/, '').trim() || game.name;
+    game.custom = g.custom;
     return game;
   }
   // Two games may have folders of the same name.
@@ -75,25 +91,43 @@ export class Queue {
 
   // Is there already a copy where this one would go?
   async look(g) {
-    if (!this.canWrite || g.state !== 'waiting' || g.replace) return;
+    if (!this.canWrite || g.state !== 'waiting' || g.keepBoth) return;
     const was = await FolderSink.look(this.chosen, g.name);
     if (g.state !== 'waiting' || !was) return;
-    if (was === 'other') return this.set(g, 'skipped', `“${PARENT}” already has a folder named “${g.name}” that is not a packed copy. Move it away, then try again.`);
-    this.set(g, 'asks', was === 'unfinished' ? 'An unfinished copy from an earlier try is there.' : 'A packed copy of this game is already there.');
+    this.set(g, 'asks', (was === 'unfinished' ? 'An unfinished copy' : 'A folder with this name') +
+      ' is already there. Keep both to write a new numbered folder. Nothing will be replaced.');
   }
-  answer(g, replace) {
+  answer(g, keepBoth) {
     if (g.state !== 'asks') return;
-    g.replace = replace;
-    this.set(g, replace ? 'waiting' : 'skipped', replace ? '' : 'The copy that was there stays.');
+    g.keepBoth = keepBoth;
+    this.set(g, keepBoth ? 'waiting' : 'skipped', keepBoth ? '' : 'The copy that was there stays.');
   }
 
   // Returns the name of the game the folder lies in, when it cannot be used.
   async saveTo(chosen) {
     for (const g of this.games) if (g.handle && await FolderSink.within(g.handle, chosen)) return g.folder;
+    // Standard directory inputs don't expose handles. Check matching path
+    // components against a real input file before accepting the destination.
+    for (const g of this.games) if (g.picked && g.files) {
+      for (const f of g.files) {
+        const parts = [g.folder, ...f.path.split('/')];
+        const leaf = parts.pop(), at = parts.lastIndexOf(chosen.name);
+        if (at < 0) continue;
+        let dir = chosen;
+        try {
+          for (const part of parts.slice(at + 1)) dir = await dir.getDirectoryHandle(part);
+          const file = await (await dir.getFileHandle(leaf)).getFile();
+          if (file.size === f.size && file.lastModified === (await f.file()).lastModified) return g.folder;
+        } catch (e) {
+          if (e.name !== 'NotFoundError' && e.name !== 'TypeMismatchError') throw e;
+        }
+        break;
+      }
+    }
     this.chosen = chosen;
     for (const g of this.games) {
       if (g.state === 'asks') this.set(g, 'waiting');
-      if (g.state === 'waiting') { g.replace = false; await this.look(g); }
+      if (g.state === 'waiting') { g.keepBoth = false; await this.look(g); }
     }
     return null;
   }
@@ -128,31 +162,48 @@ export class Queue {
     const level = this.levelOf(g), past = this.past[level] ||= { work: 0, seconds: 0 };
     let sink = null;
     try {
-      if (!this.canWrite && !await this.room(g.before)) return this.hold(g, 'The finished ZIPs fill the room this browser has. Save them, then continue.');
+      if (!this.canWrite) {
+        if ((await this.store).failure) this.store = this.openStore();
+        const store = await this.store;
+        if (g.before > store.limit) throw new Error('This game exceeds the storage limit in this window.');
+        const need = Math.min(g.before, g.estimates?.[level] ?? g.before);
+        const room = await this.room(need);
+        g.stop.signal.throwIfAborted();
+        if (!room) return this.hold(g, 'Not enough space for the next ZIP. Save and remove finished ZIPs or free disk space, then continue.');
+      }
       const game = g.game || await this.open(g);
       g.game = null;
       g.stop.signal.throwIfAborted();
       const cost = costs(game, level);
       g.cost[level] = cost;
-      sink = this.canWrite ? await FolderSink.open(this.chosen, g.name, g.handle, g.replace) : new ZipSink(g.name, await this.store);
+      if (this.canWrite) {
+        const sources = this.games.map(x => x.handle).filter(Boolean);
+        const reserved = new Set(this.games.filter(x => x !== g && x.state !== 'skipped' && x.engine).map(x => x.name.toLowerCase()));
+        sink = await FolderSink.open(this.chosen, g.name, sources, g.keepBoth, reserved);
+        g.name = sink.name;
+      } else {
+        sink = new ZipSink(g.name, await this.store);
+      }
+      g.stop.signal.throwIfAborted();
       this.pool = await Pool.start(this.workers, this.ahead);
-      if (g.stop.signal.aborted) this.pool.stop(new Error('stopped'));
+      g.stop.signal.throwIfAborted();
       if (this.paused) this.pool.pause();
       const r = await pack(game, this.pool, sink, level, p => {
         Object.assign(g, { part: p.part, phase: p.phase, done: p.files, of: p.of });
         if (p.phase === 'pack') { g.seconds = p.seconds; if (p.seconds > 3) this.speed[level] = (past.work + p.part * cost) / (past.seconds + p.seconds); }
         this.onChange(g);
-      });
+      }, g.stop.signal);
       past.work += cost; past.seconds += g.seconds;
       const { left_out_files, ...report } = r;
-      Object.assign(g, { report: { ...report, skipped: r.skipped.length }, after: r.after, before: r.before, replace: false, files: null });
+      Object.assign(g, { report: { ...report, skipped: r.skipped.length }, after: r.after, before: r.before, keepBoth: false, files: null, dir: null });
       if (sink.zip) Object.assign(g, { sink, zip: URL.createObjectURL(sink.zip), zipSize: sink.zip.size });
+      g.manualKey = null;
       this.set(g, 'done');
     } catch (e) {
       this.pool?.stop(e);
       const stopped = g.stop.signal.aborted, gone = !sink || await sink.remove().then(() => true, () => false);
-      const rest = !sink || !this.canWrite ? '' : gone ? ' The unfinished copy was deleted.' : ` Delete the unfinished copy in “${PARENT}” yourself.`;
-      if (sink && g.replace && gone) g.replace = false;
+      const rest = !sink || !this.canWrite ? '' : gone ? ' The unfinished copy was deleted.' : ` Inspect the unfinished copy in “${PARENT}” yourself.`;
+      g.keepBoth = false;
       if (stopped) return this.set(g, 'skipped', 'Cancelled.' + rest);
       if (diskTrouble(e) && !this.canWrite) return this.hold(g, 'There is no room left for the copy. Free some space on this device, or save and remove finished games, then continue.');
       if (diskTrouble(e)) return this.hold(g, 'The disk is full or was removed. Free some space or choose another place, then continue.' + rest);
@@ -176,20 +227,25 @@ export class Queue {
 
   cancel(g) {
     if (g.state === 'packing') { g.stop.abort(); this.pool?.stop(new Error('stopped')); this.changed(g); }
-    else if (['waiting', 'asks', 'reading'].includes(g.state)) this.set(g, 'skipped', 'Cancelled.');
+    else if (['waiting', 'asks', 'reading'].includes(g.state)) {
+      g.reader?.abort();
+      this.set(g, 'skipped', 'Cancelled.');
+    }
   }
   cancelAll() {
     for (const g of [...this.games].reverse()) this.cancel(g);
     if (this.paused) this.resume();
   }
   retry(g) {
-    Object.assign(g, { replace: false, game: null, stop: null });
+    Object.assign(g, { keepBoth: false, game: null, stop: null });
     this.games.push(...this.games.splice(this.games.indexOf(g), 1));
     this.read(g);
   }
   remove(g) {
-    if (g.state === 'packing') return;
+    if (g.state === 'packing' || !this.games.includes(g)) return;
+    g.reader?.abort();
     this.release(g);
+    g.manualKey = null;
     g.state = 'removed'; g.game = g.files = null;
     this.games.splice(this.games.indexOf(g), 1);
     this.changed(null);
@@ -210,12 +266,12 @@ export class Queue {
     g.sink.remove();
     g.zip = g.sink = null;
   }
-  // ZIPs stay until they are saved and the room is needed.
+  // Only explicit removal releases a download. A click cannot confirm a save.
   async room(need) {
-    const store = await this.store, held = () => this.games.reduce((n, g) => n + (g.zip ? g.zipSize : 0), 0);
-    const fits = async () => store.disk ? await store.free() >= need : held() + need <= store.limit;
-    for (const g of this.games) if (g.zip && g.saved && !await fits()) this.release(g);
-    return !held() || await fits();
+    const store = await this.store;
+    if (store.disk) return await store.free() >= need;
+    const held = this.games.reduce((n, g) => n + (g.zip ? g.zipSize : 0), 0);
+    return held + need <= store.limit;
   }
 
   // Part of all the work, and the seconds left when the speed of every level still to come was measured.
@@ -224,7 +280,11 @@ export class Queue {
     for (const g of this.games) {
       if (g.old || ['failed', 'skipped', 'asks'].includes(g.state)) continue;
       if (!g.cost) { left = null; continue; }
-      const l = this.levelOf(g), c = g.cost[l], d = g.state === 'done' ? c : g.state === 'packing' ? (g.phase === 'check' ? 1 : g.part || 0) * c : 0;
+      const l = this.levelOf(g), c = g.cost[l] ?? g.cost.balanced;
+      // Leave room on the overall bar for verification and ZIP creation.
+      const convert = this.canWrite ? 0.9 : 0.8, part = g.part || 0;
+      const fraction = g.phase === 'zip' ? 0.9 + 0.1 * part : g.phase === 'check' ? convert + 0.1 * part : convert * part;
+      const d = g.state === 'done' ? c : g.state === 'packing' ? fraction * c : 0;
       all += c; done += d;
       if (c > d && left !== null) left = this.speed[l] ? left + (c - d) / this.speed[l] : null;
     }

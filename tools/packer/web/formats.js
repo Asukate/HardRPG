@@ -19,7 +19,8 @@ export async function ask(handle, what, ...more) {
   asked.add(call);
   try { return await h[what](...more); } finally { asked.delete(call); }
 }
-export function words(...v) {
+export function words(...v) { return wordArray(v); }
+function wordArray(v) {
   const b = new Uint8Array(v.length * 4), d = new DataView(b.buffer);
   v.forEach((n, i) => d.setUint32(i * 4, n, true));
   return b;
@@ -48,6 +49,458 @@ export function mvClose(data, header, key) {
   const out = join([header, data]);
   for (let i = 0; i < 16; ++i) out[16 + i] ^= key[i];
   return out;
+}
+export function mvKeyMatches(sample, key) {
+  if (!isEncrypted(sample) || sample.length < 32 || !key || key.length !== 16) return false;
+  const d = sample.slice(16, 32);
+  for (let i = 0; i < 16; ++i) d[i] ^= key[i];
+  return (d[0] === 0x89 && d[1] === 0x50 && d[2] === 0x4e && d[3] === 0x47 && d[4] === 0x0d && d[5] === 0x0a && d[6] === 0x1a && d[7] === 0x0a) ||
+    (d[0] === 0xff && d[1] === 0xd8 && d[2] === 0xff) ||
+    (starts(d, 'RIFF') && starts(d.subarray(8), 'WEBP')) ||
+    starts(d, 'OggS') || starts(d, 'ID3') || starts(d.subarray(4), 'ftyp');
+}
+
+// ---- EasyRPG: lossless 8-bit/4-bit paletted BMP -> 8-bit indexed PNG (preserving palette index 0) ----
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; ++i) {
+    let c = i;
+    for (let k = 0; k < 8; ++k) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+export function crc32(data) {
+  let c = 0xffffffff;
+  for (let i = 0; i < data.length; ++i) c = CRC_TABLE[(c ^ data[i]) & 255] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function pngChunk(tag, body) {
+  const out = new Uint8Array(12 + body.length), dv = new DataView(out.buffer);
+  dv.setUint32(0, body.length, false);
+  for (let i = 0; i < 4; ++i) out[4 + i] = tag.charCodeAt(i);
+  out.set(body, 8);
+  dv.setUint32(8 + body.length, crc32(out.subarray(4, 8 + body.length)), false);
+  return out;
+}
+export async function bmpToIndexedPng(data) {
+  if (typeof CompressionStream === 'undefined' || data.length < 54 || data[0] !== 0x42 || data[1] !== 0x4d) return null;
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const pixelOff = dv.getUint32(10, true), dibSize = dv.getUint32(14, true);
+  if (dibSize < 40 || 14 + dibSize > data.length) return null;
+  const w = dv.getInt32(18, true), hRaw = dv.getInt32(22, true);
+  const planes = dv.getUint16(26, true), bpp = dv.getUint16(28, true), comp = dv.getUint32(30, true);
+  const colorsUsed = dv.getUint32(46, true);
+  if (w <= 0 || hRaw === 0 || planes !== 1 || (bpp !== 4 && bpp !== 8) || comp !== 0) return null;
+  const topDown = hRaw < 0, h = Math.abs(hRaw);
+  if (w > 16384 || h > 16384) return null;
+  const ncolors = (colorsUsed > 0 && colorsUsed <= (1 << bpp)) ? colorsUsed : (1 << bpp);
+  const palOff = 14 + dibSize;
+  if (palOff + ncolors * 4 > data.length) return null;
+  const plte = new Uint8Array(ncolors * 3);
+  for (let i = 0; i < ncolors; ++i) {
+    plte[i * 3] = data[palOff + i * 4 + 2];
+    plte[i * 3 + 1] = data[palOff + i * 4 + 1];
+    plte[i * 3 + 2] = data[palOff + i * 4];
+  }
+  const stride = Math.floor((w * bpp + 31) / 32) * 4;
+  if (pixelOff + stride * h > data.length) return null;
+  const scan = new Uint8Array(h * (w + 1));
+  for (let y = 0; y < h; ++y) {
+    const sy = topDown ? y : (h - 1 - y), ro = pixelOff + sy * stride, dst = y * (w + 1);
+    scan[dst] = 0;
+    if (bpp === 8) scan.set(data.subarray(ro, ro + w), dst + 1);
+    else for (let x = 0; x < w; ++x) {
+      const b = data[ro + (x >> 1)];
+      scan[dst + 1 + x] = (x & 1) === 0 ? (b >> 4) : (b & 15);
+    }
+  }
+  const cs = new CompressionStream('deflate'), wr = cs.writable.getWriter();
+  wr.write(scan); wr.close();
+  const idat = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+  const ihdr = new Uint8Array(13), idv = new DataView(ihdr.buffer);
+  idv.setUint32(0, w, false); idv.setUint32(4, h, false); ihdr[8] = 8; ihdr[9] = 3;
+  const out = join([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr), pngChunk('PLTE', plte), pngChunk('IDAT', idat), pngChunk('IEND', new Uint8Array(0))]);
+  return out.length < data.length ? out : null;
+}
+
+// ---- OpenDT (PC-98 FAT12/FAT16 disk reader, matching src/native_launcher/pc98_fat.h) ----
+export const PC98_DISK_EXTS = new Set(['.hdi', '.nhd', '.hdd', '.thd', '.fdi', '.hdm']);
+export const PC98_DOS_JUNK = new Set(['io.sys', 'msdos.sys', 'command.com', 'dblspace.bin', 'drvspace.bin',
+  'autoexec.bat', 'config.sys', 'himem.sys', 'emm386.exe', 'xmz.sys', 'xmzenv.bat', 'msdos.bak', 'config.bak', 'autoexec.bak']);
+export class Pc98Fat {
+  static async open(blob) {
+    const head = new Uint8Array(await blob.slice(0, Math.min(blob.size, 2 << 20)).arrayBuffer());
+    const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+    for (let at = 0; at + 512 <= head.length; at += 256) {
+      const b0 = head[at];
+      if (b0 !== 0xeb && b0 !== 0xe9) continue;
+      const bps = dv.getUint16(at + 11, true), spc = head[at + 13], res = dv.getUint16(at + 14, true), nfats = head[at + 16];
+      const nroot = dv.getUint16(at + 17, true), media = head[at + 21], spf = dv.getUint16(at + 22, true);
+      const total = dv.getUint16(at + 19, true) || dv.getUint32(at + 32, true);
+      if (![256, 512, 1024, 2048].includes(bps) || !spc || (spc & (spc - 1)) || spc > 64 || !res || res > 64 || !nfats || nfats > 2) continue;
+      if (!nroot || nroot > 4096 || (nroot * 32) % bps || !spf || spf > 256 || media < 0xf0) continue;
+      const first = res + nfats * spf + (nroot * 32) / bps;
+      if (total <= first) continue;
+      const fatOff = at + res * bps, fat = new Uint8Array(await blob.slice(fatOff, fatOff + spf * bps).arrayBuffer());
+      if (fat.length < spf * bps || fat[0] < 0xf0 || fat[1] !== 0xff) continue;
+      const f = new Pc98Fat();
+      Object.assign(f, { blob, bps, spc, cbytes: spc * bps, nroot, fat, rootOff: fatOff + nfats * spf * bps,
+        dataOff: fatOff + nfats * spf * bps + nroot * 32, clusters: Math.floor((total - first) / spc), fat16: Math.floor((total - first) / spc) >= 4085 });
+      return f;
+    }
+    return null;
+  }
+  next(c) {
+    if (this.fat16) return c * 2 + 1 < this.fat.length ? (this.fat[c * 2] | (this.fat[c * 2 + 1] << 8)) : 0xffff;
+    const i = (c * 3) >> 1;
+    if (i + 1 >= this.fat.length) return 0xfff;
+    const v = this.fat[i] | (this.fat[i + 1] << 8);
+    return (c & 1) ? (v >> 4) : (v & 0xfff);
+  }
+  async readChain(c, limit) {
+    const end = this.fat16 ? 0xfff8 : 0xff8, parts = [];
+    let got = 0, guard = this.clusters + 2;
+    while (c >= 2 && c < end && got < limit && guard-- > 0) {
+      if (c >= this.clusters + 2) return null;
+      const n = Math.min(this.cbytes, limit - got), off = this.dataOff + (c - 2) * this.cbytes;
+      const chunk = new Uint8Array(await this.blob.slice(off, off + n).arrayBuffer());
+      if (chunk.length !== n) return null;
+      parts.push(chunk); got += n; c = this.next(c);
+    }
+    if (limit !== 0xffffffff && got !== limit) return null;
+    return join(parts);
+  }
+  static part(e, off, len) {
+    let s = '';
+    for (let i = 0; i < len; ++i) {
+      let c = e[off + i];
+      if (i === 0 && c === 0x05) c = 0xe5;
+      if (c >= 0x21 && c < 0x7f && ![0x25, 0x2f, 0x5c, 0x3a].includes(c)) s += String.fromCharCode(c);
+      else if (c !== 0x20) s += '%' + c.toString(16).toUpperCase().padStart(2, '0');
+      else s += ' ';
+    }
+    return s.replace(/ +$/, '');
+  }
+  async list(cluster = 0) {
+    const raw = cluster === 0 ? new Uint8Array(await this.blob.slice(this.rootOff, this.rootOff + this.nroot * 32).arrayBuffer())
+      : await this.readChain(cluster, 0xffffffff);
+    if (!raw) return [];
+    const out = [], dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    for (let i = 0; i + 32 <= raw.length; i += 32) {
+      if (raw[i] === 0) break;
+      if (raw[i] === 0xe5 || raw[i + 11] === 0x0f || (raw[i + 11] & 8)) continue;
+      let name = Pc98Fat.part(raw, i, 8);
+      const ext = Pc98Fat.part(raw, i + 8, 3);
+      if (ext) name += '.' + ext;
+      if (!name || name === '.' || name === '..') continue;
+      out.push({ name, dir: !!(raw[i + 11] & 0x10), cluster: dv.getUint16(i + 26, true), size: dv.getUint32(i + 28, true) });
+    }
+    return out;
+  }
+  async findDante() {
+    const todo = [{ cluster: 0, path: '', depth: 0 }];
+    for (let i = 0; i < todo.length && i < 256; ++i) {
+      const { cluster, path, depth } = todo[i], entries = await this.list(cluster);
+      const by = new Map(entries.map(e => [e.name.toLowerCase(), e]));
+      let eng = 0;
+      if (by.get('dat_rpg')?.dir && by.get('dat_map')?.dir) {
+        if ((await this.list(by.get('dat_rpg').cluster)).some(e => !e.dir && e.name.toLowerCase() === 'player.dat')) eng = 2;
+      } else if (['player.dat', 'mapchip.dat', 'palet.dat'].every(k => by.has(k) && !by.get(k).dir)) eng = 1;
+      if (eng) return { folder: path, cluster, engine: eng };
+      if (depth < 3) for (const e of entries) if (e.dir && e.cluster) todo.push({ cluster: e.cluster, path: path ? `${path}/${e.name}` : e.name, depth: depth + 1 });
+    }
+    return null;
+  }
+  async walkFiles(cluster, prefix = '') {
+    const out = [];
+    for (const e of await this.list(cluster)) {
+      if (!prefix && PC98_DOS_JUNK.has(e.name.toLowerCase())) continue;
+      const rel = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.dir && e.cluster) out.push(...await this.walkFiles(e.cluster, rel));
+      else if (!e.dir) out.push({ path: rel, size: e.size, cluster: e.cluster });
+    }
+    return out;
+  }
+}
+
+// ---- WOLF RPG Editor: DXArchive v8 (.wolf) reader & writer (matching tools/packer/engines_extra.py) ----
+const DXA_DEFAULT_KEY = bytesOf('DXBDXARC'), DXA_SENTINEL64 = 0xffffffffffffffffn;
+const DXA_KNOWN_KEYS = [
+  bytesOf('WLFRPrO!p(;s5((8P@((UFWlu$#5(='),
+  new Uint8Array([0x0f, 0x53, 0xe1, 0x3e, 0x8e, 0xb5, 0x41, 0x91, 0x52, 0x16, 0x55, 0xae, 0x34, 0xc9,
+    0x8f, 0x79, 0x59, 0x2f, 0x59, 0x6b, 0x95, 0x19, 0x9b, 0x1b, 0x35, 0x9a, 0x2f, 0xde,
+    0xc9, 0x7c, 0x12, 0x96, 0xc3, 0x14, 0xb5, 0x0f, 0x53, 0xe1, 0x3e, 0x8e]),
+  new Uint8Array([0x31, 0xf9, 0x01, 0x36, 0xa3, 0xe3, 0x8d, 0x3c, 0x7b, 0xc3, 0x7d, 0x25, 0xad, 0x63,
+    0x28, 0x19, 0x1b, 0xf7, 0x8e, 0x6c, 0xc4, 0xe5, 0xe2, 0x76, 0x82, 0xea, 0x4f, 0xed,
+    0x61, 0xda, 0xe0, 0x44, 0x5b, 0xb6, 0x46, 0x3b, 0x06, 0xd5, 0xce, 0xb6, 0x78, 0x58, 0xd0, 0x7c, 0x82]),
+  bytesOf("nGui9('&1=@3#a"),
+  bytesOf('Ph=X3^]o2A(,1=@3#a'),
+];
+function dxaKeyCreate(source) {
+  const src = source.length < 4 ? join([source, DXA_DEFAULT_KEY]) : source;
+  const even = new Uint8Array((src.length + 1) >> 1), odd = new Uint8Array(src.length >> 1);
+  for (let i = 0; i < src.length; ++i) (i & 1 ? odd : even)[i >> 1] = src[i];
+  const c0 = crc32(even), c1 = crc32(odd);
+  return new Uint8Array([c0 & 255, (c0 >>> 8) & 255, (c0 >>> 16) & 255, (c0 >>> 24) & 255, c1 & 255, (c1 >>> 8) & 255, (c1 >>> 16) & 255]);
+}
+export function dxaXorCycle(data, key, startPos) {
+  if (!key || !data.length) return data;
+  const out = new Uint8Array(data.length);
+  let pos = Number(BigInt(startPos) % 7n);
+  for (let i = 0; i < data.length; ++i) { out[i] = data[i] ^ key[pos]; if (++pos === 7) pos = 0; }
+  return out;
+}
+function dxaUpperBytes(name) {
+  const out = new Uint8Array(name.length);
+  for (let i = 0; i < name.length;) {
+    const b = name[i];
+    if ((b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc)) { out[i] = b; if (i + 1 < name.length) out[i + 1] = name[i + 1]; i += 2; }
+    else { out[i] = (b >= 97 && b <= 122) ? b - 32 : b; ++i; }
+  }
+  return out;
+}
+function dxaBitsRead(d, pos, n) {
+  let v = 0n;
+  for (let i = 0; i < n; ++i) {
+    const bp = pos + i, b = (bp >> 3) < d.length ? d[bp >> 3] : 0;
+    v = (v << 1n) | BigInt((b >> (7 - (bp & 7))) & 1);
+  }
+  return [v, pos + n];
+}
+function dxaHuffmanSize(d) { const [sb, p1] = dxaBitsRead(d, 0, 6); return Number(dxaBitsRead(d, p1, Number(sb) + 1)[0]); }
+export function dxaHuffmanDecode(d) {
+  let [sb, pos] = dxaBitsRead(d, 0, 6), orig; [orig, pos] = dxaBitsRead(d, pos, Number(sb) + 1);
+  const origSize = Number(orig);
+  let pb; [pb, pos] = dxaBitsRead(d, pos, 6); [, pos] = dxaBitsRead(d, pos, Number(pb) + 1);
+  const nw = new Int32Array(511), cl = new Int32Array(511).fill(-1), cr = new Int32Array(511).fill(-1), pa = new Int32Array(511).fill(-1);
+  let prev = 0;
+  for (let i = 0; i < 256; ++i) {
+    let db, minus, diff;
+    [db, pos] = dxaBitsRead(d, pos, 3); const bits = (Number(db) + 1) * 2;
+    [minus, pos] = dxaBitsRead(d, pos, 1); [diff, pos] = dxaBitsRead(d, pos, bits);
+    prev = (minus === 1n ? (prev - Number(diff)) : (prev + Number(diff))) & 0xffff;
+    nw[i] = prev;
+  }
+  let dataNum = 256, nodeNum = 256;
+  while (dataNum > 1) {
+    let m1 = -1, m2 = -1, idx = 0, seen = 0;
+    while (seen < dataNum) {
+      if (pa[idx] === -1) {
+        ++seen;
+        if (m1 === -1 || nw[m1] > nw[idx]) { m2 = m1; m1 = idx; }
+        else if (m2 === -1 || nw[m2] > nw[idx]) m2 = idx;
+      }
+      ++idx;
+    }
+    nw[nodeNum] = nw[m1] + nw[m2]; cl[nodeNum] = m1; cr[nodeNum] = m2; pa[m1] = pa[m2] = nodeNum;
+    ++nodeNum; --dataNum;
+  }
+  const out = new Uint8Array(origSize);
+  let bp = (pos + 7) >> 3, cur = bp < d.length ? d[bp] : 0, bc = 0;
+  for (let n = 0; n < origSize; ++n) {
+    let node = 510;
+    while (node > 255) {
+      if (bc === 8) { ++bp; cur = bp < d.length ? d[bp] : 0; bc = 0; }
+      const bit = cur & 1; cur >>= 1; ++bc;
+      node = bit ? cr[node] : cl[node];
+    }
+    out[n] = node;
+  }
+  return out;
+}
+export function dxaLzDecode(d) {
+  const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+  const destSize = dv.getUint32(0, true); let srcLeft = dv.getUint32(4, true) - 9;
+  const keycode = d[8], out = new Uint8Array(destSize);
+  let sp = 9, dp = 0;
+  while (srcLeft > 0) {
+    const b = d[sp];
+    if (b !== keycode) { out[dp++] = b; ++sp; --srcLeft; continue; }
+    if (d[sp + 1] === keycode) { out[dp++] = keycode; sp += 2; srcLeft -= 2; continue; }
+    let code = d[sp + 1]; if (code > keycode) --code;
+    sp += 2; srcLeft -= 2;
+    let conbo = code >> 3;
+    if (code & 4) { conbo |= d[sp++] << 5; --srcLeft; }
+    conbo += 4;
+    const isz = code & 3;
+    let idx;
+    if (isz === 0) { idx = d[sp++]; --srcLeft; }
+    else if (isz === 1) { idx = d[sp] | (d[sp + 1] << 8); sp += 2; srcLeft -= 2; }
+    else { idx = d[sp] | (d[sp + 1] << 8) | (d[sp + 2] << 16); sp += 3; srcLeft -= 3; }
+    ++idx;
+    if (idx < conbo) {
+      let num = idx;
+      while (conbo > num) { out.copyWithin(dp, dp - num, dp); dp += num; conbo -= num; num += num; }
+      if (conbo) { out.copyWithin(dp, dp - num, dp - num + conbo); dp += conbo; }
+    } else {
+      for (let i = 0; i < conbo; ++i) out[dp + i] = out[dp - idx + i];
+      dp += conbo;
+    }
+  }
+  return out;
+}
+export function dxaDecodeMember(raw, uncompSize, fkey, press, huff) {
+  let data = fkey ? dxaXorCycle(raw, fkey, uncompSize) : raw;
+  if (huff !== null) {
+    const preHuff = press !== null ? press : uncompSize;
+    const headDec = dxaHuffmanDecode(data.subarray(0, huff));
+    const midNeed = preHuff - headDec.length;
+    if (midNeed > 0) {
+      const half = headDec.length >> 1;
+      data = join([headDec.subarray(0, half), data.subarray(huff, huff + midNeed), headDec.subarray(half)]);
+    } else data = headDec;
+  }
+  if (press !== null) data = dxaLzDecode(data);
+  return data;
+}
+export async function dxaMembers(blob) {
+  if (blob.size < 64) return null;
+  const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer()), hdv = new DataView(head.buffer);
+  if (head[0] !== 0x44 || head[1] !== 0x58 || hdv.getUint16(2, true) !== 8) return null;
+  const headSize = hdv.getUint32(4, true), dataStart = Number(hdv.getBigUint64(8, true));
+  const nameStart = Number(hdv.getBigUint64(16, true)), fileStart = Number(hdv.getBigUint64(24, true)), dirStart = Number(hdv.getBigUint64(32, true));
+  const flags = hdv.getUint32(44, true), noKey = !!(flags & 1), noHeadPress = !!(flags & 2);
+  if (nameStart > 2 ** 48 || nameStart >= blob.size) return null;
+  const rawTable = new Uint8Array(await (noHeadPress ? blob.slice(nameStart, nameStart + headSize) : blob.slice(nameStart)).arrayBuffer());
+  if (!rawTable.length || (noHeadPress && rawTable.length < headSize)) return null;
+  const plausible = b => {
+    if (dirStart + 32 > b.length) return false;
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    const fnum = Number(dv.getBigUint64(dirStart + 16, true)), faddr = Number(dv.getBigUint64(dirStart + 24, true));
+    if (fnum > 200000 || fileStart + faddr + fnum * 72 > b.length) return false;
+    if (fnum === 0) return b.length <= 128;
+    const first = fileStart + faddr, na = Number(dv.getBigUint64(first, true)), attrs = Number(dv.getBigUint64(first + 8, true));
+    if (na + 4 > b.length || attrs >= 0x10000) return false;
+    return dv.getUint16(na, true) <= b.length / 4;
+  };
+  const tryKey = ks => {
+    const dec = ks ? dxaXorCycle(rawTable, dxaKeyCreate(ks.subarray(0, 63)), 0) : rawTable;
+    let b = dec;
+    if (!noHeadPress) {
+      try {
+        const hsz = dxaHuffmanSize(dec);
+        if (hsz <= 9 || hsz > headSize * 4 + 4096) return null;
+        const lz = dxaHuffmanDecode(dec);
+        if (lz.length < 9 || new DataView(lz.buffer, lz.byteOffset).getUint32(0, true) !== headSize) return null;
+        b = dxaLzDecode(lz);
+      } catch { return null; }
+    }
+    return b.length >= headSize && plausible(b) ? b : null;
+  };
+  let blobTbl = null, usedKs = null;
+  if (noKey) blobTbl = tryKey(null);
+  else for (const ks of DXA_KNOWN_KEYS) { const b = tryKey(ks); if (b) { blobTbl = b; usedKs = ks.subarray(0, 63); break; } }
+  if (!blobTbl) return null;
+  const dv = new DataView(blobTbl.buffer, blobTbl.byteOffset, blobTbl.byteLength);
+  let sjis = null; try { sjis = new TextDecoder('shift-jis'); } catch { sjis = utf8; }
+  const readName = addr => {
+    const pn = dv.getUint16(addr, true);
+    if (!pn) return [new Uint8Array(0), new Uint8Array(0)];
+    let ue = addr + 4; while (ue < blobTbl.length && blobTbl[ue] !== 0) ++ue;
+    const os = addr + 4 + pn * 4; let oe = os; while (oe < blobTbl.length && blobTbl[oe] !== 0) ++oe;
+    return [blobTbl.subarray(addr + 4, ue), blobTbl.subarray(os, oe)];
+  };
+  const members = [];
+  const walk = (dirOff, prefRaw, ancs) => {
+    const fnum = Number(dv.getBigUint64(dirStart + dirOff + 16, true)), faddr = Number(dv.getBigUint64(dirStart + dirOff + 24, true));
+    for (let i = 0; i < fnum; ++i) {
+      const fh = fileStart + faddr + i * 72;
+      const na = Number(dv.getBigUint64(fh, true)), attrs = Number(dv.getBigUint64(fh + 8, true));
+      const daddr = Number(dv.getBigUint64(fh + 40, true)), dsize = Number(dv.getBigUint64(fh + 48, true));
+      const pr64 = dv.getBigUint64(fh + 56, true), hf64 = dv.getBigUint64(fh + 64, true);
+      const [upper, orig] = readName(na);
+      const rawPath = prefRaw.length ? join([prefRaw, new Uint8Array([47]), orig]) : orig.slice();
+      if (attrs & 0x10) {
+        if (!walk(daddr, rawPath, [upper, ...ancs])) return false;
+      } else {
+        const press = pr64 === DXA_SENTINEL64 ? null : Number(pr64);
+        const huff = hf64 === DXA_SENTINEL64 ? null : Number(hf64);
+        const preHuff = press !== null ? press : dsize;
+        const storedSize = huff !== null ? huff + Math.max(0, preHuff - 24576) : preHuff;
+        if (dataStart + daddr + storedSize > blob.size) return false;
+        const fkey = noKey ? null : dxaKeyCreate(join([usedKs, upper, ...ancs]));
+        members.push({ raw: rawPath, name: sjis.decode(rawPath), offset: dataStart + daddr, size: dsize, storedSize, fkey, press, huff });
+      }
+    }
+    return true;
+  };
+  return walk(0, new Uint8Array(0), []) ? { members } : null;
+}
+function u64Bytes(v) { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(v), true); return b; }
+function dxaEncodeName(name) {
+  if (!name.length) return new Uint8Array(4);
+  const up = dxaUpperBytes(name), pn = Math.floor((name.length + 4) / 4), pad = pn * 4;
+  const out = new Uint8Array(4 + pad * 2);
+  new DataView(out.buffer).setUint16(0, pn, true);
+  out.set(up, 4); out.set(name, 4 + pad);
+  return out;
+}
+export class DxaWriter {
+  constructor(file, members) { Object.assign(this, { file, members, i: 0, seen: new Map(), cursor: 0 }); }
+  async start() {
+    const root = { name: new Uint8Array(0), dirs: [], files: [], parent: null };
+    const eq = (a, b) => a.length === b.length && a.every((c, i) => c === b[i]);
+    for (let idx = 0; idx < this.members.length; ++idx) {
+      const raw = this.members[idx].raw, parts = [];
+      let s = 0;
+      for (let i = 0; i <= raw.length; ++i) if (i === raw.length || raw[i] === 47) { parts.push(raw.subarray(s, i)); s = i + 1; }
+      let node = root;
+      for (let p = 0; p < parts.length - 1; ++p) {
+        let ch = node.dirs.find(d => eq(d.name, parts[p]));
+        if (!ch) { ch = { name: parts[p], dirs: [], files: [], parent: node }; node.dirs.push(ch); }
+        node = ch;
+      }
+      node.files.push({ name: parts.at(-1), idx });
+    }
+    const dirList = [root];
+    for (let i = 0; i < dirList.length; ++i) dirList.push(...dirList[i].dirs);
+    dirList.forEach((d, i) => { d.id = i; });
+    const nameParts = [], fileParts = []; let nameLen = 0, fileLen = 0;
+    this.ftOff = new Array(this.members.length);
+    for (const d of dirList) {
+      d.faddr = fileLen; d.fnum = d.dirs.length + d.files.length;
+      for (const c of d.dirs) {
+        const enc = dxaEncodeName(c.name), na = nameLen; nameParts.push(enc); nameLen += enc.length;
+        fileParts.push(join([u64Bytes(na), u64Bytes(0x10), new Uint8Array(24), u64Bytes(c.id * 32), u64Bytes(0), u64Bytes(DXA_SENTINEL64), u64Bytes(DXA_SENTINEL64)]));
+        fileLen += 72;
+      }
+      for (const f of d.files) {
+        const enc = dxaEncodeName(f.name), na = nameLen; nameParts.push(enc); nameLen += enc.length;
+        this.ftOff[f.idx] = fileLen;
+        fileParts.push(join([u64Bytes(na), u64Bytes(0), new Uint8Array(24), u64Bytes(0), u64Bytes(0), u64Bytes(DXA_SENTINEL64), u64Bytes(DXA_SENTINEL64)]));
+        fileLen += 72;
+      }
+    }
+    const dirParts = dirList.map(d => join([u64Bytes(0), u64Bytes(d.parent ? d.parent.id * 32 : DXA_SENTINEL64), u64Bytes(d.fnum), u64Bytes(d.faddr)]));
+    this.nameTbl = join(nameParts); this.fileTbl = join(fileParts); this.dirTbl = join(dirParts);
+    this.headSize = this.nameTbl.length + this.fileTbl.length + this.dirTbl.length;
+    this.dataStart = 64 + this.headSize;
+    await this.file.write(new Uint8Array(this.dataStart));
+  }
+  async add(data, digest) {
+    const idx = this.i++;
+    // A duplicate is passed by digest alone. Both its address and its
+    // stored length belong to the first copy, even across directories.
+    if (!this.seen.has(digest)) {
+      this.seen.set(digest, [this.cursor, data.length]);
+      this.cursor += data.length;
+      await this.file.write(data);
+    }
+    const [offset, length] = this.seen.get(digest);
+    const dv = new DataView(this.fileTbl.buffer, this.fileTbl.byteOffset);
+    dv.setBigUint64(this.ftOff[idx] + 40, BigInt(offset), true);
+    dv.setBigUint64(this.ftOff[idx] + 48, BigInt(length), true);
+  }
+  async finish() {
+    const head = new Uint8Array(64), dv = new DataView(head.buffer);
+    head[0] = 0x44; head[1] = 0x58; dv.setUint16(2, 8, true); dv.setUint32(4, this.headSize, true);
+    dv.setBigUint64(8, BigInt(this.dataStart), true); dv.setBigUint64(16, 64n, true);
+    dv.setBigUint64(24, BigInt(this.nameTbl.length), true); dv.setBigUint64(32, BigInt(this.nameTbl.length + this.fileTbl.length), true);
+    dv.setUint32(44, 3, true); // FLAG_NO_KEY | FLAG_NO_HEAD_PRESS
+    await this.file.writeAt(0, join([head, this.nameTbl, this.fileTbl, this.dirTbl]));
+  }
 }
 
 // ---- RGSS archives ----
@@ -222,7 +675,7 @@ export class ContainerWriter {
   async finish(loose = []) {
     const names = [], table = [], order = (a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
     const halves = h => [Number(h & 0xffffffffn), Number(h >> 32n)], others = loose.filter(l => l[1] !== l[2]).map(([p, ...r]) => [fnv(p), ...r]).sort(order);
-    const sizesAt = await this.append(join([bytesOf('HPSZ0001'), words(this.rows.size, others.length), words(...[...this.rows].sort(order).map(([, r]) => r[3])),
+    const sizesAt = await this.append(join([bytesOf('HPSZ0001'), words(this.rows.size, others.length), wordArray([...this.rows].sort(order).map(([, r]) => r[3])),
       ...others.map(([h, ...r]) => words(...halves(h), ...r))]));
     await this.out.close();
     let at = 0;
