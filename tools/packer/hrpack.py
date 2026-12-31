@@ -13,22 +13,26 @@ every file was checked; run the same command again to go on after an interruptio
                        and colour (default)
              small     as small as possible; large painted pictures look visibly softer
              (same, fast: 16-bit pixels, GPU blocks; for comparisons)
-  --sound    keep      sound stays as it is (default)
-             small     Ogg music above 128 kbit/s is encoded again at about 96 kbit/s
+  --sound    auto      matches --pictures: lossless keeps audio, balanced/small compress OGG/WAV/MP3 (default)
+             keep      sound stays as it is
+             balanced  OGG/WAV/MP3 encoded to Vita-tuned Vorbis (~112 kbps music / ~96 kbps SFX, <=44.1 kHz, mono-folded)
+             small     smaller Vorbis (~88 kbps music / ~64 kbps SFX, <=44.1 kHz, mono-folded)
+  --key      HEX32     optional 32-hex MV/MZ encryption key when System.json is missing or encrypted
   --many               one game after the other; a game that fails does not stop the rest, a copy that is already
                        there is skipped (--replace packs it again), a full disk stops, and the same command goes on
   --full-size          do not store large MV/MZ pictures at the size the Vita shows
 
-Needs Python 3.9+, tools/packer/build.sh once (libwebp, libzstd), the zstandard module, and ffmpeg for
---sound small. Copyright (C) 2026 Asukate - GNU General Public License v3."""
+Needs Python 3.9+, tools/packer/build.sh once (libwebp, libzstd, libvorbis), and the zstandard module.
+Copyright (C) 2026 Asukate - GNU General Public License v3."""
 import argparse, collections, ctypes as C, errno, fnmatch, functools, hashlib, json, math, os, random, re, shutil, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import engines_extra as E
 
 VERSION = 1
 PICTURES = {'.png', '.png_', '.rpgmvp', '.jpg', '.jpeg', '.bmp', '.webp'}
-SOUNDS = {'.ogg', '.ogg_', '.rpgmvo'}
-ALL_SOUNDS = SOUNDS | {'.wav', '.mp3', '.mp3_', '.mid', '.midi', '.wma', '.m4a', '.m4a_', '.rpgmvm'}
+SOUNDS = {'.ogg', '.ogg_', '.rpgmvo', '.wav', '.mp3', '.mp3_'}
+ALL_SOUNDS = SOUNDS | {'.mid', '.midi', '.wma', '.m4a', '.m4a_', '.rpgmvm'}
 # Opened by other libraries than the runtimes' own file layer: these need a real file.
 BY_PATH = {'.ttf', '.otf', '.ttc', '.woff', '.woff2', '.webm', '.mp4', '.ogv', '.avi', '.wmv', '.mpg', '.mpeg', '.mkv', '.mov', '.m4v'}
 BIG = 256 << 20
@@ -68,7 +72,22 @@ def lib():
         LIB = C.CDLL(str(path))
         LIB.hp_free.argtypes = [C.c_void_p]
         LIB.hp_rgss.argtypes = [C.c_void_p, C.c_uint64, C.c_uint32]
+        LIB.hp_audio.argtypes = [C.c_char_p, C.c_uint32, C.c_int32, C.c_int32, C.POINTER(C.c_void_p)]
+        LIB.hp_audio.restype = C.c_uint32
     return LIB
+
+
+def audio_convert(data, mode, is_sfx=False):
+    """Compresses OGG/WAV/MP3 via native C++ hp_audio (encode.so). Returns new Ogg Vorbis bytes or None."""
+    if not data or mode == 0 or len(data) > 0x7fffffff:
+        return None
+    out_p = C.c_void_p()
+    n = lib().hp_audio(data, len(data), int(mode), int(bool(is_sfx)), C.byref(out_p))
+    if not n:
+        return None
+    out = C.string_at(out_p, n)
+    lib().hp_free(out_p)
+    return out
 
 
 def rgss_crypt(data, key):
@@ -100,13 +119,28 @@ def tint(original, packed):
     return lib().hp_tint(original, C.c_uint64(len(original)), packed, C.c_uint64(len(packed)))
 
 
-def mv_key(www):
+def mv_key(www, override_hex=None):
+    if override_hex:
+        h = override_hex.strip().replace(' ', '')
+        if not re.fullmatch(r'[0-9a-fA-F]{32}', h):
+            raise ValueError('--key must be 32 hexadecimal characters')
+        return bytes.fromhex(h)
     try:
         text = (www / 'data/System.json').read_text('utf-8-sig', 'replace')
     except OSError:
         return None
     m = re.search(r'"encryptionKey"\s*:\s*"([0-9a-fA-F]{32})"', text)
     return bytes.fromhex(m[1]) if m else None
+
+
+def mv_key_matches(sample: bytes, key: bytes) -> bool:
+    """Checks that XORing bytes 16..31 of an RPGMV-header file yields a valid image or Ogg/MP3/M4A header."""
+    if sample[:5] != b'RPGMV' or len(sample) < 32:
+        return False
+    dec = bytes(a ^ b for a, b in zip(sample[16:32], key))
+    return (dec[:8] == b'\x89PNG\r\n\x1a\n' or dec[:3] == b'\xff\xd8\xff' or
+            (dec[:4] == b'RIFF' and dec[8:12] == b'WEBP') or dec[:4] == b'OggS' or
+            dec[:3] == b'ID3' or dec[4:8] == b'ftyp')
 
 
 def mv_open(data, key):
@@ -365,25 +399,14 @@ def ogg_info(data):
     return (rate, samples, samples / rate) if rate and samples > 0 else None
 
 
-def smaller_ogg(data):
-    """Same length, rate and loop tags, or None when it is not worth it or does not come out the same."""
-    info = ogg_info(data)
-    if not info or info[2] < 5 or len(data) * 8 / info[2] < 128000:
-        return None
-    with tempfile.TemporaryDirectory(prefix='hrpack-') as t:
-        a, b = Path(t, 'a.ogg'), Path(t, 'b.ogg')
-        a.write_bytes(data)
-        p = subprocess.run(['ffmpeg', '-v', 'error', '-i', a, '-map', '0:a:0', '-map_metadata', '0:s:a:0', '-c:a', 'libvorbis',
-                            '-q:a', '2', '-threads', '1', b], capture_output=True)
-        if p.returncode:
-            return None
-        out = b.read_bytes()
-    new = ogg_info(out)
-    # A loop point is a sample number: the rate and the length must not move.
-    if not new or new[:2] != info[:2] or len(out) > len(data) * 0.85:
-        return None
-    tag = lambda d: sorted(re.findall(rb'LOOP(?:START|LENGTH|END)=\d+', d[:65536], re.I))
-    return out if [x.upper() for x in tag(data)] == [x.upper() for x in tag(out)] else None
+def smaller_ogg(data, mode=3, is_sfx=False):
+    """Encodes OGG/WAV/MP3 to Vita-tuned Ogg Vorbis (same engine as codec.wasm)."""
+    return audio_convert(data, mode, is_sfx)
+
+
+def is_sfx_path(rel):
+    low = '/' + rel.lower().replace('\\', '/')
+    return any(tok in low for tok in ('/se/', '/sound/', '/me/'))
 
 
 # ---- what a game is ---------------------------------------------------------------------------------------------------
@@ -412,27 +435,92 @@ def is_save(rel):
     """A saved game or its settings, by the names the engines and games use."""
     parts = rel.lower().split('/')
     top = parts[1:] if parts[0] == 'www' else parts
-    return bool(re.fullmatch(r'save.*\.r[xv]data2?|.*\.(rpgsave|rmmzsave)', parts[-1]) or
-                len(top) == 1 and re.fullmatch(r'[^.]*save[^.]*(\.(r[xv]data2?|dat|sav|bak))?', top[0]) or
+    return bool(re.fullmatch(r'save.*\.r[xv]data2?|save\d+\.lsd|.*\.(rpgsave|rmmzsave|sav)', parts[-1]) or
+                len(top) == 1 and re.fullmatch(r'[^.]*save[^.]*(\.(r[xv]data2?|dat|sav|bak|lsd))?', top[0]) or
                 len(top) > 1 and re.fullmatch(r'saves?(files?|_.*)?|userdata', top[0]) or
+                (len(top) > 2 and top[0] == 'data' and top[1] == 'save') or
                 len(top) == 2 and re.fullmatch(r'backups?', top[0]) and re.search(r'\.r[xv]data2?$', top[1]))
+
+
+def _find_easyrpg(root):
+    for d in [root, *sorted((x for x in root.iterdir() if x.is_dir()), key=lambda x: x.name.lower())]:
+        try:
+            names = {x.name.lower() for x in d.iterdir() if x.is_file()}
+        except OSError:
+            continue
+        if 'rpg_rt.ldb' in names and 'rpg_rt.lmt' in names:
+            return d
+    return None
+
+
+def _find_wolfrpg(root):
+    for d in [root, *sorted((x for x in root.iterdir() if x.is_dir()), key=lambda x: x.name.lower())]:
+        try:
+            items = {x.name.lower(): x for x in d.iterdir()}
+        except OSError:
+            continue
+        if any(n.endswith('.wolf') and items[n].is_file() for n in items):
+            return d
+        if 'data' in items and items['data'].is_dir():
+            try:
+                ditems = {x.name.lower(): x for x in items['data'].iterdir()}
+            except OSError:
+                continue
+            if any(n.endswith('.wolf') and ditems[n].is_file() for n in ditems) or \
+               ('basicdata' in ditems and ditems['basicdata'].is_dir()):
+                return d
+    return None
+
+
+def _find_dante(root):
+    for d in [root, *sorted((x for x in root.iterdir() if x.is_dir()), key=lambda x: x.name.lower())]:
+        if E.is_dante_dir(d):
+            return d, None
+    found = E.find_pc98_dante_disk(root)
+    if found:
+        return found[0].parent, found
+    return None, None
 
 
 class Game:
     leave_out, no_saves = (), False      # patterns of paths inside the game folder; whether saves are copied
     few_files = True                     # all that the runtimes read goes into the container, not only an MV/MZ game's pictures and data
 
-    def __init__(self, root):
+    def __init__(self, root, key_hex=None):
         self.root = root
+        self.dante_disk = None           # (disk_path, folder_in_disk, cluster, dante_ver) when extracting from .hdi
         pages = [p.parent for p in [root / 'www/index.html', root / 'index.html', *root.glob('*/www/index.html'), *root.glob('*/index.html')]
                  if (p.parent / 'js').is_dir() and (p.parent / 'data').is_dir()]
         inis = [p.parent for p in [*root.glob('*'), *root.glob('*/*')] if p.suffix.lower() == '.ini' and rgss_ini(p)]
         self.www = pages[0] if pages else None
-        self.home = self.www or (inis[0] if inis else None)
-        if self.home is None:
-            sys.exit('Not an RPG Maker XP, VX, VX Ace, MV or MZ game (no js/ + data/ folder and no .ini naming RGSS data)')
-        self.engine = 'MV/MZ' if self.www else 'RGSS'
-        self.key = mv_key(self.www) if self.www else None
+        if self.www:
+            self.home = self.www
+            self.engine = 'MV/MZ'
+        elif (wf := _find_wolfrpg(root)) is not None:
+            self.home = wf
+            self.engine = 'WolfRPG'
+        elif (er := _find_easyrpg(root)) is not None:
+            self.home = er
+            self.engine = '2000/2003'
+        elif inis:
+            self.home = inis[0]
+            self.engine = 'RGSS'
+        else:
+            dhome, ddisk = _find_dante(root)
+            if dhome is not None:
+                self.home = dhome
+                self.dante_disk = ddisk
+                self.engine = 'Dante 98'
+            else:
+                sys.exit('Not a supported game (RPG Maker XP/VX/VX Ace/MV/MZ/2000/2003, WOLF RPG Editor, or Dante 98)')
+        self.key = mv_key(self.www, key_hex) if self.www else None
+        if self.www and key_hex and self.key:
+            # Verify user-supplied key against the first encrypted asset if one exists.
+            sample = next((p for p in self.www.rglob('*') if p.is_file() and p.suffix.lower() in ('.rpgmvp', '.rpgmvo', '.png_', '.ogg_')), None)
+            if sample is not None:
+                raw = sample.read_bytes()[:32]
+                if raw[:5] == b'RPGMV' and not mv_key_matches(raw, self.key):
+                    sys.exit(f'--key does not match {sample.relative_to(self.root)} (wrong encryption key)')
         self.shown, self.screen = 1.0, None
         self.zoomed, self.decoded = set(), set()
         if self.www:
@@ -528,8 +616,21 @@ class Game:
                 a, b = self.root / rel, self.www / os.path.relpath(rel, os.path.dirname(self.prefix[:-1]) or '.')
                 if b.is_file() and a.stat().st_size == b.stat().st_size < BIG and a.read_bytes() == b.read_bytes():
                     return 'second copy beside www'
-        elif re.search(r'\.rgss(ad|2a|3a)\.(old|bak|orig)$', name, re.I):
+        elif self.engine == 'RGSS' and re.search(r'\.rgss(ad|2a|3a)\.(old|bak|orig)$', name, re.I):
             return 'old archive'
+        elif self.engine == '2000/2003':
+            if name.lower() in ('rpg_rt.exe', 'harmony.dll', 'oldharmony.dll', 'ultimate_rt_eb.dll'):
+                return 'Windows player'
+        elif self.engine == 'WolfRPG':
+            if name.lower().endswith(('.exe', '.dll', '.msi', '.bak')):
+                return 'Windows player'
+        elif self.engine == 'Dante 98':
+            if self.dante_disk is not None:
+                return 'PC emulator / disk image'
+            if name.lower() != 'rpg.exe' and name.lower().endswith(('.exe', '.dll', '.pdf', '.chm')):
+                return 'PC emulator / docs'
+            if name.lower() in E.PC98_DOS_JUNK:
+                return 'MS-DOS system file'
         return None
 
     def drawn(self, rel):
@@ -556,6 +657,8 @@ class Game:
 
     def in_container(self, rel):
         """Files only the runtime's own file layer reads; the launcher and the players read the rest."""
+        if self.engine in ('2000/2003', 'WolfRPG', 'Dante 98'):
+            return False
         if self.few_files:
             return self.in_big_container(rel)
         if not self.www or not rel.startswith(self.prefix):
@@ -636,6 +739,15 @@ class Packer:
     def __init__(self, game, args):
         self.g, self.a = game, args
         self.mode = MODES.index(args.pictures)
+        snd = getattr(args, 'sound', 'auto')
+        if snd == 'auto':
+            self.sound_mode = 0 if args.pictures == 'lossless' else (3 if args.pictures == 'small' else 4)
+            self.sound_label = 'keep' if self.sound_mode == 0 else ('small' if self.sound_mode == 3 else 'balanced')
+        else:
+            self.sound_mode = 0 if snd == 'keep' else (3 if snd == 'small' else 4)
+            self.sound_label = snd
+        self.have_lower = set()
+        self.locked_assets = False
 
     # For testcopy.py: files with the same bytes but another rule, a look at each result, more for the report.
     def variant(self, rel): return ''
@@ -650,17 +762,35 @@ class Packer:
     def finished(self, f, r): pass
     def report(self): return {}
 
+    def audio_allowed(self, ext):
+        if ext not in SOUNDS:
+            return False
+        # mvmz audio.cpp short-circuits .mp3/.mp3_ straight to drmp3 without sniffing OggS.
+        if self.g.engine == 'MV/MZ' and ext in ('.mp3', '.mp3_'):
+            return False
+        return True
+
     def convert(self, rel, data):
-        """(kind of file, how it is stored, new bytes)."""
+        """(kind of file, how it is stored, new bytes[, renamed_ext])."""
         ext = Path(rel).suffix.lower()
         if ext in PICTURES:
+            if self.g.engine == '2000/2003':
+                # EasyRPG requires standard PNG/XYZ/BMP with exact palette index 0 transparency (no HPIC/WebP).
+                if ext == '.bmp':
+                    target_png = rel[:-len(ext)] + '.png'
+                    if target_png.lower() not in self.have_lower:
+                        out = E.bmp_to_indexed_png(data)
+                        if out:
+                            return 'picture', 'lossless indexed PNG', out, '.png'
+                return 'picture', 'original', data
             inner, header = mv_open(data, self.g.key)
             if data[:5] == b'RPGMV' and header is None:
+                self.locked_assets = True
                 return 'picture', 'original', data
             low = rel.lower()
             # Read by the launcher, or by the Essentials natives straight from the PNG.
             plain = '/titles' in low or low.startswith('icon/') or '/icon/' in low or \
-                    (not self.g.www and '/tilesets/' in low) or Path(low).stem in self.g.decoded
+                    (self.g.engine == 'RGSS' and '/tilesets/' in low) or Path(low).stem in self.g.decoded
             # JPEG decoders differ by a few levels, so no copy of one is the same picture everywhere. The name may say .png.
             mode = self.mode_for(rel)
             if inner[:3] == b'\xff\xd8\xff' and (plain or mode == 0):
@@ -677,19 +807,30 @@ class Packer:
             how = KINDS[r.kind] + (' at Vita size' if r.storedW < r.width else '')
             return 'picture', how, mv_close(out, header, self.g.key)
         if ext in SOUNDS:
-            if self.a.sound == 'small':
+            if self.sound_mode and self.audio_allowed(ext):
                 inner, header = mv_open(data, self.g.key)
-                out = smaller_ogg(inner) if inner[:4] == b'OggS' else None
+                if data[:5] == b'RPGMV' and header is None:
+                    self.locked_assets = True
+                    return 'sound', 'original', data
+                sfx = is_sfx_path(rel)
+                out = audio_convert(inner, self.sound_mode, sfx)
                 if out:
-                    return 'sound', 'Vorbis at 96 kbit/s', mv_close(out, header, self.g.key)
+                    label = 'Vorbis (small)' if self.sound_mode == 3 else 'Vorbis (balanced)'
+                    if self.g.engine == '2000/2003' and ext != '.ogg':
+                        target_ogg = rel[:-len(ext)] + '.ogg'
+                        if target_ogg.lower() not in self.have_lower:
+                            return 'sound', label, out, '.ogg'
+                        return 'sound', 'original', data
+                    return 'sound', label, mv_close(out, header, self.g.key)
             return 'sound', 'original', data
         kind = {'.wav': 'sound', '.mp3': 'sound', '.mid': 'sound', '.wma': 'sound', '.m4a': 'sound', '.webm': 'video', '.mp4': 'video',
                 '.ogv': 'video', '.json': 'data', '.rvdata2': 'data', '.rxdata': 'data', '.rvdata': 'data', '.js': 'data', '.txt': 'data',
+                '.lmu': 'data', '.ldb': 'data', '.lmt': 'data', '.xyz': 'picture', '.mps': 'data', '.dat': 'data',
                 '.ttf': 'fonts', '.otf': 'fonts', '.exe': 'Windows files', '.dll': 'Windows files'}.get(ext, 'other')
         return kind, 'original', data
 
     def sources(self):
-        """Every file: (relative path, size, None) or, inside an RGSS archive, (path, size, (archive, raw name, offset, key))."""
+        """Every file: (relative path, size, inside) where inside is None, ('rgss', ...), ('wolf', ...), or ('fat', ...)."""
         files, archives = [], []
         for d, dirs, names in os.walk(self.g.root):
             dirs.sort()
@@ -699,6 +840,15 @@ class Packer:
                     continue
                 files.append((p.relative_to(self.g.root).as_posix(), p.stat().st_size, None))
         have = {f[0].lower() for f in files}
+        self.have_lower = have
+        # Dante 98 inside a PC-98 disk image: drop external disk/emulator junk and extract game files from FAT.
+        if self.g.engine == 'Dante 98' and self.g.dante_disk is not None:
+            disk_path, _, cluster, _ = self.g.dante_disk
+            drop = [(*f, self.g.dropped(f[0], have) or 'PC emulator / disk image') for f in files]
+            with E.Pc98Fat(disk_path) as fat:
+                extracted = fat.walk_files(cluster)
+            out = [(rel, sz, ('fat', disk_path.relative_to(self.g.root).as_posix(), cl)) for rel, sz, cl in extracted]
+            return out, [], drop
         # Linux can hold Tilesets.rxdata next to tilesets.rxdata; Windows and the Vita have one file for both: the newest.
         newest = {}
         for f in files:
@@ -711,10 +861,18 @@ class Packer:
             (drop if why else keep).append((*f, why) if why else f)
         out = []
         for f in keep:
-            if not self.g.www and re.search(r'\.rgss(ad|2a|3a)$', f[0], re.I):
+            if self.g.engine == 'RGSS' and re.search(r'\.rgss(ad|2a|3a)$', f[0], re.I):
                 version, members = rgss_members(self.g.root / f[0])
-                archives.append((f[0], version, members))
-                out += [(raw.decode('utf-8', 'surrogateescape').replace('\\', '/'), n, (f[0], raw, off, key)) for raw, off, n, key in members]
+                archives.append(('rgss', f[0], version, members))
+                out += [(raw.decode('utf-8', 'surrogateescape').replace('\\', '/'), n, ('rgss', f[0], raw, off, key)) for raw, off, n, key in members]
+            elif self.g.engine == 'WolfRPG' and f[0].lower().endswith('.wolf'):
+                info = E.dxa_open(self.g.root / f[0])
+                if info is not None and info['members']:
+                    archives.append(('wolf', f[0], info))
+                    for raw_path, disp, off, usz, fkey, ssz, pr, hf in info['members']:
+                        out.append((disp, usz, ('wolf', f[0], raw_path, off, fkey, ssz, pr, hf)))
+                else:
+                    out.append(f)
             else:
                 out.append(f)
         return out, archives, drop
@@ -723,12 +881,26 @@ class Packer:
         rel, size, inside = f
         if inside is None:
             return (self.g.root / rel).read_bytes()
-        with (self.g.root / inside[0]).open('rb') as h:
-            h.seek(inside[2])
-            data = h.read(size)
-        if len(data) != size:
-            raise ValueError(f'{inside[0]}: {rel} is cut off')
-        return rgss_crypt(data, inside[3])
+        kind = inside[0]
+        if kind == 'rgss':
+            _, apath, _, off, key = inside
+            with (self.g.root / apath).open('rb') as h:
+                h.seek(off)
+                data = h.read(size)
+            if len(data) != size:
+                raise ValueError(f'{apath}: {rel} is cut off')
+            return rgss_crypt(data, key)
+        if kind == 'wolf':
+            _, apath, _, off, fkey, ssz, pr, hf = inside
+            return E.dxa_read_member(self.g.root / apath, off, size, fkey, ssz, pr, hf)
+        if kind == 'fat':
+            _, dpath, cl = inside
+            with E.Pc98Fat(self.g.root / dpath) as fat:
+                data = fat.read_entry(size, cl)
+            if data is None:
+                raise ValueError(f'{dpath}: {rel} could not be read')
+            return data
+        raise ValueError(f'unknown source kind: {kind}')
 
 
 def mb(n):
@@ -789,17 +961,18 @@ class Earlier:
 
     def read(self, f):
         rel, _, inside = f
-        if inside:
-            if inside[0] not in self.archives:
+        if inside and inside[0] == 'rgss':
+            apath, raw_name, off = inside[1], inside[2], inside[3]
+            if apath not in self.archives:
                 byname = collections.defaultdict(list)
-                for m in rgss_members(self.copy / inside[0])[1]:
+                for m in rgss_members(self.copy / apath)[1]:
                     byname[m[0]].append(m)
-                self.archives[inside[0]] = byname      # only when complete: other threads look here
-            for _, off, n, key in self.archives[inside[0]][inside[1]]:
-                with (self.copy / inside[0]).open('rb') as h:
-                    h.seek(off)
+                self.archives[apath] = byname      # only when complete: other threads look here
+            for _, moff, n, key in self.archives[apath][raw_name]:
+                with (self.copy / apath).open('rb') as h:
+                    h.seek(moff)
                     data = rgss_crypt(h.read(n), key)
-                if hashlib.sha256(data).hexdigest() == self.rows[f'{inside[0]}|{inside[2]}|{rel}']['sha']:
+                if hashlib.sha256(data).hexdigest() == self.rows[f'{apath}|{off}|{rel}']['sha']:
                     break
             return data
         if (self.copy / rel).is_file():
@@ -816,7 +989,7 @@ def pack(p, target):
     if root in target.resolve().parents or target.resolve() == root:
         sys.exit('The new folder must be outside the game folder')
     work = target.with_name(target.name + '.packing')
-    settings = {'version': VERSION, 'game': str(root), 'pictures': a.pictures, 'sound': a.sound, 'full_size': a.full_size,
+    settings = {'version': VERSION, 'game': str(root), 'pictures': a.pictures, 'sound': p.sound_label, 'full_size': a.full_size,
                 **{k: getattr(a, k) for k in ('keep_audio', 'movies', 'maps', 'original', 'keep', 'leave_out', 'no_saves', 'pictures_for', 'loose_files') if getattr(a, k, '')}}
     state, journal = work / 'state', work / 'state/done.jsonl'
     if work.exists():
@@ -848,17 +1021,26 @@ def pack(p, target):
 
     earlier = Earlier(a.start_from.absolute(), g.root) if getattr(a, 'start_from', None) else None
     again = [x.lower() for x in getattr(a, 'again', ())]
-    ident = lambda f: f[0] if f[2] is None else f'{f[2][0]}|{f[2][2]}|{f[0]}'
+    def ident(f):
+        if f[2] is None:
+            return f[0]
+        k = f[2][0]
+        if k == 'rgss':
+            return f'{f[2][1]}|{f[2][3]}|{f[0]}'
+        if k == 'wolf':
+            return f'{f[2][1]}|{f[2][3]}|{f[0]}'
+        return f'{f[2][1]}|{f[2][2]}|{f[0]}'
     made_by_content, reused, tinted = {}, [], []
 
     def one(f):
         fid = ident(f)
-        src = g.root / (f[0] if f[2] is None else f[2][0])
+        src = g.root / (f[0] if f[2] is None else f[2][1])
         stamp = src.stat().st_mtime_ns
         old = done.get(fid)
         if old and old['stamp'] == stamp and old['before'] == f[1]:
             return old, False
-        mode = MODES[p.mode_for(f[0])] if Path(f[0]).suffix.lower() in PICTURES else a.sound if Path(f[0]).suffix.lower() in SOUNDS else ''
+        ext = Path(f[0]).suffix.lower()
+        mode = MODES[p.mode_for(f[0])] if ext in PICTURES else p.sound_label if ext in SOUNDS else ''
         if earlier and not any(fnmatch.fnmatchcase(f[0].lower(), x) for x in again):
             r = earlier.rows.get(fid)
             if r and (r['stamp'], r['before'], r['mode']) == (stamp, f[1], mode):
@@ -883,23 +1065,25 @@ def pack(p, target):
             with src.open('rb') as s:
                 while b := s.read(1 << 22):
                     h.update(b)
-            r = {'kind': 'other', 'how': 'original', 'same': True, 'sha': h.hexdigest(), 'size': f[1], 'name': ''}
+            r = {'kind': 'other', 'how': 'original', 'same': True, 'sha': h.hexdigest(), 'size': f[1], 'name': '', 'new_ext': ''}
         else:
             data = p.read(f)
             sha = hashlib.sha256(data).hexdigest()
             # The same bytes under a name with other rules may be stored in another way.
-            key = sha + '|' + Path(f[0]).suffix.lower() + '|' + os.path.dirname(f[0]) + '|' + p.variant(f[0]) + '|' + mode
+            key = sha + '|' + ext + '|' + os.path.dirname(f[0]) + '|' + p.variant(f[0]) + '|' + mode + '|' + str(is_sfx_path(f[0]))
             r = made_by_content.get(key)
             if r is None:
-                kind, how, out = p.convert(f[0], data)
-                same = out == data
+                conv = p.convert(f[0], data)
+                kind, how, out = conv[0], conv[1], conv[2]
+                new_ext = conv[3] if len(conv) > 3 else ''
+                same = (out == data) and not new_ext
                 name = hashlib.sha256(out).hexdigest()
                 if not same:
                     dst = state / 'files' / name
                     tmp = dst.with_name(f'{name}.{os.getpid()}.{hash(fid) & 0xffffff:x}.tmp')
                     tmp.write_bytes(out)
                     tmp.replace(dst)
-                r = {'kind': kind, 'how': how, 'same': same, 'sha': name, 'size': len(out), 'name': '' if same else name}
+                r = {'kind': kind, 'how': how, 'same': same, 'sha': name, 'size': len(out), 'name': '' if same else name, 'new_ext': new_ext}
                 made_by_content[key] = r
         return {**r, 'id': fid, 'before': f[1], 'stamp': stamp, 'mode': mode}, True
 
@@ -925,27 +1109,46 @@ def pack(p, target):
     out = work / 'game'
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir()
-    loose = [f for f in files if f[2] is None and not g.in_container(f[0])]
+    def out_rel(f):
+        r = results[ident(f)]
+        ne = r.get('new_ext', '')
+        if ne:
+            ext = Path(f[0]).suffix
+            return f[0][:-len(ext)] + ne if ext else f[0] + ne
+        return f[0]
+
+    loose = [f for f in files if (f[2] is None or f[2][0] == 'fat') and not g.in_container(f[0])]
     inside = [f for f in files if f[2] is None and g.in_container(f[0])]
     for f in loose:
-        dst = out / f[0]
+        dst = out / out_rel(f)
         dst.parent.mkdir(parents=True, exist_ok=True)
         r = results[ident(f)]
-        shutil.copyfile(g.root / f[0] if r['same'] else state / 'files' / r['name'], dst)
-        shutil.copystat(g.root / f[0], dst)
-    home = out / g.prefix
+        if f[2] is not None and f[2][0] == 'fat':
+            dst.write_bytes(content(f))
+        else:
+            shutil.copyfile(g.root / f[0] if r['same'] else state / 'files' / r['name'], dst)
+            shutil.copystat(g.root / f[0], dst)
+    home = out if (g.engine == 'Dante 98' and g.dante_disk is not None) else (out / g.prefix)
+    home.mkdir(parents=True, exist_ok=True)
     if inside:
         byrel = {f[0][len(g.prefix):]: f for f in inside}
         container_write(home, sorted(byrel), lambda rel: content(byrel[rel]), g.raw_in_container)
-    for path, version, members in archives:
-        items = {(f[2][1], f[2][2]): f for f in files if f[2] and f[2][0] == path}
-        (out / path).parent.mkdir(parents=True, exist_ok=True)
-        rgss_write(out / path, version, [(raw, items[raw, off]) for raw, off, n, key in members], content)
+    for arc in archives:
+        if arc[0] == 'rgss':
+            _, path, version, members = arc
+            items = {(f[2][2], f[2][3]): f for f in files if f[2] and f[2][0] == 'rgss' and f[2][1] == path}
+            (out / path).parent.mkdir(parents=True, exist_ok=True)
+            rgss_write(out / path, version, [(raw, items[raw, off]) for raw, off, n, key in members], content)
+        elif arc[0] == 'wolf':
+            _, path, info = arc
+            items = {(f[2][2], f[2][3]): f for f in files if f[2] and f[2][0] == 'wolf' and f[2][1] == path}
+            (out / path).parent.mkdir(parents=True, exist_ok=True)
+            E.dxa_write(out / path, [(m[0], items[m[0], m[2]]) for m in info['members']], content, no_key=True)
     if inside:
         near = lambda path: path.startswith(g.prefix)
         container_sizes(home, {rel: f[1] for rel, f in byrel.items()},
                         {**{f[0][len(g.prefix):]: (results[ident(f)]['size'], f[1]) for f in loose if near(f[0])},
-                         **{path[len(g.prefix):]: ((out / path).stat().st_size, (g.root / path).stat().st_size) for path, _, _ in archives if near(path)}})
+                         **{arc[1][len(g.prefix):]: ((out / arc[1]).stat().st_size, (g.root / arc[1]).stat().st_size) for arc in archives if near(arc[1])}})
 
     # Read the finished copy back: every file must hold what was made of it.
     bad = []
@@ -953,9 +1156,10 @@ def pack(p, target):
         if hashlib.sha256(data).hexdigest() != results[ident(f)]['sha']:
             bad.append(what)
     for f in loose:
+        dst = out / out_rel(f)
         if results[ident(f)]['size'] <= 256 << 20:
-            check(f[0], (out / f[0]).read_bytes(), f)
-        elif (out / f[0]).stat().st_size != f[1]:
+            check(f[0], dst.read_bytes(), f)
+        elif dst.stat().st_size != f[1]:
             bad.append(f[0])
     if inside:
         rows, load = container_read(home)
@@ -964,15 +1168,31 @@ def pack(p, target):
             check(f[0], load(rows[fnv(rel)]), f)
             if was[fnv(rel)] != f[1]:
                 bad.append(f[0])
-    for path, version, members in archives:
-        items = {(f[2][1], f[2][2]): f for f in files if f[2] and f[2][0] == path}
-        v, new = rgss_members(out / path)
-        if [m[0] for m in new] != [m[0] for m in members]:
-            bad.append(path)
-        with (out / path).open('rb') as h:
-            for (raw, off, n, key), (_, noff, nn, nkey) in zip(members, new):
-                h.seek(noff)
-                check(f'{path}: {raw!r}', rgss_crypt(h.read(nn), nkey), items[raw, off])
+    for arc in archives:
+        if arc[0] == 'rgss':
+            _, path, version, members = arc
+            items = {(f[2][2], f[2][3]): f for f in files if f[2] and f[2][0] == 'rgss' and f[2][1] == path}
+            v, new = rgss_members(out / path)
+            if [m[0] for m in new] != [m[0] for m in members]:
+                bad.append(path)
+            with (out / path).open('rb') as h:
+                for (raw, off, n, key), (_, noff, nn, nkey) in zip(members, new):
+                    h.seek(noff)
+                    check(f'{path}: {raw!r}', rgss_crypt(h.read(nn), nkey), items[raw, off])
+        elif arc[0] == 'wolf':
+            _, path, info = arc
+            items = {(f[2][2], f[2][3]): f for f in files if f[2] and f[2][0] == 'wolf' and f[2][1] == path}
+            reopen = E.dxa_open(out / path)
+            if not reopen or len(reopen['members']) != len(info['members']):
+                bad.append(path)
+            else:
+                by_raw = {m[0]: m for m in reopen['members']}
+                for orig_m in info['members']:
+                    nm = by_raw.get(orig_m[0])
+                    if nm is None:
+                        bad.append(f'{path}: {orig_m[1]}')
+                    else:
+                        check(f'{path}: {orig_m[1]}', E.dxa_read_member(out / path, nm[2], nm[3], nm[4], nm[5], nm[6], nm[7]), items[orig_m[0], orig_m[2]])
     if bad:
         sys.exit(f'{len(bad)} files did not come out right, nothing was finished: {bad[:5]}')
 
@@ -991,7 +1211,18 @@ def pack(p, target):
               'card_before_64k': card(before), 'card_after_64k': card(after),
               'kinds': [{'kind': k, 'how': h, 'files': v[0], 'before': v[1], 'after': v[2]} for (k, h), v in sorted(by.items())],
               'left_out': dict(gone), 'left_out_files': [f[0] for f in drop], **p.report()}
-    (home / 'hardrpg-packed.json').write_text(json.dumps(report, indent=1, ensure_ascii=False, default=str), 'utf-8', 'replace')
+    # The report belongs to the installed game. Its length stabilizes once
+    # updating the totals no longer adds digits.
+    report['files_after'] += 1
+    payload, allocated = sum(after), card(after)
+    while True:
+        data = json.dumps(report, indent=1, ensure_ascii=False, default=str).encode('utf-8', 'replace')
+        if report['after'] == payload + len(data):
+            break
+        report['after'] = payload + len(data)
+        report['card_after_64k'] = allocated + card([len(data)])
+    (home / 'hardrpg-packed.json').write_bytes(data)
+    after.append(len(data))
     if getattr(a, 'list', False):
         list_of(target).write_text(json.dumps({'source': str(g.root), 'settings': settings, 'files': list(results.values())}, indent=0, ensure_ascii=False), 'utf-8', 'surrogateescape')
     out.rename(target)
@@ -1004,8 +1235,12 @@ def pack(p, target):
         print(f'  {len(reused)} of {len(files)} files as in the earlier copy' + (f'; {len(tinted)} packed again for their colour' if tinted else ''))
     for why, n in gone.items():
         print(f'  left out: {why:24} {"":13} {mb(n):>12}')
+    if p.locked_assets:
+        print('  Note: encrypted files were skipped (no readable encryptionKey in System.json). Pass --key <32-hex> to pack them.')
     print(f'  size        {mb(sum(before))} -> {mb(sum(after))}  ({100 * sum(after) / max(1, sum(before)):.0f}%)')
     print(f'  on the card {mb(card(before))} -> {mb(card(after))}  (64 KB clusters, {len(before)} -> {len(after)} files)')
+    if card(after) > card(before):
+        print('  More space is needed with 64 KiB allocation units because each file occupies whole blocks.')
     print(f'  {seconds:.0f} s; every file read back and checked; the original was not changed')
 
 
@@ -1033,9 +1268,11 @@ def identify(d):
             return f"not complete: the {'data' if 'js' in s else 'js'} folder is missing"
     data = look(dirs['data']) if 'data' in dirs else ({}, {})
     if 'rpg_rt.ldb' in files:
-        return 'RPG Maker 2000 or 2003, which cannot be packed'
+        return 'game' if 'rpg_rt.lmt' in files else 'not complete: RPG_RT.lmt is missing'
     if any(n.endswith('.wolf') for n in (*files, *data[0])) or 'basicdata' in data[1]:
-        return 'WOLF RPG Editor, which cannot be packed'
+        return 'game'
+    if E.is_dante_dir(d) or E.find_pc98_dante_disk(d):
+        return 'game'
     has = any(re.search(r'\.rgss(ad|2a|3a)$', n) for n in files) or any(re.search(r'\.r[xv]data2?$', n) for n in data[0])
     for n in files:
         if n.endswith('.ini'):
@@ -1061,7 +1298,7 @@ def find_games(d, depth=0):
     if what:
         return [], [(d, what)]
     games, others, empty = [], [], []
-    nothing = 'no RPG Maker XP, VX, VX Ace, MV or MZ game in it'
+    nothing = 'no supported RPG game in it'
     if depth < 4:
         try:
             subs = sorted((x for x in d.iterdir() if x.is_dir()), key=lambda x: x.name.lower())
@@ -1154,7 +1391,8 @@ def main():
     ap.add_argument('--many', action='store_true')
     ap.add_argument('--replace', action='store_true')
     ap.add_argument('--pictures', choices=MODES, default='balanced')
-    ap.add_argument('--sound', choices=['keep', 'small'], default='keep')
+    ap.add_argument('--sound', choices=['auto', 'keep', 'balanced', 'small'], default='auto')
+    ap.add_argument('--key', default=None, metavar='HEX32', help='32-hex MV/MZ encryption key when System.json is missing or encrypted')
     ap.add_argument('--full-size', action='store_true')
     ap.add_argument('--leave-out', action='append', default=[], metavar='PATTERN', help="files to leave out, such as 'www/mods/*'; may be given more than once")
     ap.add_argument('--pictures-for', action='append', default=[], metavar='PATTERN=SETTING', help="another setting for some pictures, such as '*battlebacks*=lossless'")
@@ -1173,8 +1411,6 @@ def main():
         sys.exit(f'{a.game} is not a folder')
     if any(x.rpartition('=')[2] not in MODES or '=' not in x for x in a.pictures_for):
         ap.error('--pictures-for PATTERN=SETTING, with one of ' + ', '.join(MODES))
-    if a.sound == 'small' and not shutil.which('ffmpeg'):
-        sys.exit('--sound small needs ffmpeg')
     Game.few_files = not a.loose_files
     if a.many:
         if not a.folders:
@@ -1182,7 +1418,7 @@ def main():
         return pack_many(a)
     if len(a.folders) > 1:
         ap.error('one game and one new folder, or --many')
-    g = Game(a.game.absolute())
+    g = Game(a.game.absolute(), key_hex=a.key)
     g.leave_out, g.no_saves = a.leave_out, a.no_saves
     p = Packer(g, a)
     if a.estimate:

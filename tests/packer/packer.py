@@ -222,7 +222,7 @@ for version, name in ((1, 'Game.rgssad'), (3, 'Game.rgss3a')):
         if version == 3: assert new[0][1] == new[3][1], 'equal pictures share one copy'
     assert tree(src) == before
 
-# Sound: length, rate and loop tags stay; short effects are left alone.
+# Sound: OGG (including short bloated SFX), WAV (with 96 kHz downsample & dual-mono folding), and MP3.
 if shutil.which('ffmpeg'):
     t = np.arange(44100 * 12) / 44100
     pcm = (np.stack([np.sin(t * 2 * np.pi * f) * .3 + rng.normal(0, .1, len(t)) for f in (220, 331)], 1) * 32767).clip(-32767, 32767).astype('<i2')
@@ -233,5 +233,88 @@ if shutil.which('ffmpeg'):
     a = ogg(work / 'a.ogg', 12); b = H.smaller_ogg(a)
     assert b and len(b) < len(a) * .7 and H.ogg_info(a)[:2] == H.ogg_info(b)[:2] == (44100, 44100 * 12)
     assert b'LOOPSTART=44100' in b and b'LOOPLENGTH=400000' in b
-    assert H.smaller_ogg(ogg(work / 'b.ogg', 2)) is None
+    # Short bloated 2-second sound effect is now compressed too.
+    short_ogg = ogg(work / 'b.ogg', 2)
+    short_out = H.audio_convert(short_ogg, 4, True)
+    assert short_out and len(short_out) < len(short_ogg) * .8
+    # WAV (96 kHz dual-mono) -> 44.1 kHz mono Ogg Vorbis (disk + Vita SE PCM RAM savings).
+    t96 = np.arange(96000 * 2) / 96000
+    mono96 = (np.sin(t96 * 2 * np.pi * 440) * 12000).astype('<i2')
+    st96 = np.stack([mono96, mono96], 1).tobytes()
+    wav_hdr = b'RIFF' + struct.pack('<I', 36 + len(st96)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 2, 96000, 96000 * 4, 4, 16) + b'data' + struct.pack('<I', len(st96))
+    wav_out = H.audio_convert(wav_hdr + st96, 4, True)
+    assert wav_out and wav_out[:4] == b'OggS' and len(wav_out) < len(st96) * .15
+    assert H.ogg_info(wav_out)[0] == 44100
+    # Above-Nyquist tones must not fold into the audible range at 44.1 kHz.
+    for hz in (1000, 30000, 40000):
+        tone = (np.sin(t96 * 2 * np.pi * hz) * 16000).astype('<i2')
+        encoded = H.audio_convert(wav_hdr + np.stack([tone, tone], 1).tobytes(), 4, True)
+        decoded = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-f', 'f32le', 'pipe:1'], input=encoded)
+        samples = np.frombuffer(decoded, dtype='<f4')[4000:48100]
+        assert len(samples) == 44100
+        if hz == 1000:
+            assert np.std(samples) > .25 and np.argmax(abs(np.fft.rfft(samples))) == hz
+        else:
+            assert np.std(samples) < .001, (hz, np.std(samples))
+    # MP3 -> Ogg Vorbis.
+    mp3_p = work / 'c.mp3'
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 's16le', '-ar', '44100', '-ac', '2', '-i', '-', '-c:a', 'libmp3lame', '-b:a', '320k', mp3_p],
+                   input=pcm[:44100 * 4].tobytes(), check=True)
+    mp3_raw = mp3_p.read_bytes()
+    mp3_out = H.audio_convert(mp3_raw, 4, False)
+    assert mp3_out and mp3_out[:4] == b'OggS' and len(mp3_out) < len(mp3_raw) * .6
+
+# Encrypted MV without readable System.json: skipped without --key, rejected with wrong --key, packed with valid --key.
+enc_nokey = work / 'mv_nokey'; k2 = bytes(range(100, 116))
+(enc_nokey / 'www/data').mkdir(parents=True); (enc_nokey / 'www/js').mkdir(parents=True); (enc_nokey / 'www/img/pictures').mkdir(parents=True)
+(enc_nokey / 'www/index.html').write_bytes(b'<html></html>'); (enc_nokey / 'www/js/rpg_core.js').write_bytes(b'//')
+(enc_nokey / 'www/data/System.KEL').write_bytes(b'encrypted-system')
+(enc_nokey / 'www/img/pictures/Hero.rpgmvp').write_bytes(H.mv_close(png(photo(640, 480)), H.HEADER, k2))
+log_skip = pack(enc_nokey, work / 'mv_nokey_skip', '--pictures', 'balanced')
+assert 'encrypted files were skipped' in log_skip
+pack(enc_nokey, work / 'mv_nokey_bad', '--pictures', 'balanced', '--key', '00' * 16, ok=False)
+pack(enc_nokey, work / 'mv_nokey_ok', '--pictures', 'balanced', '--key', k2.hex())
+rows, load = H.container_read(work / 'mv_nokey_ok/www')
+assert H.mv_open(load(rows[H.fnv('img/pictures/Hero.rpgmvp')]), k2)[0][:4] == b'HPIC'
+
+# EasyRPG (2000/2003): WAV -> .ogg, 8-bit indexed BMP -> exact-palette .png, RPG_RT.exe dropped.
+er_src = work / 'easy2k'; (er_src / 'Picture').mkdir(parents=True); (er_src / 'Sound').mkdir(parents=True)
+(er_src / 'RPG_RT.ldb').write_bytes(b'LcfDataBase'); (er_src / 'RPG_RT.lmt').write_bytes(b'LcfMapTree')
+(er_src / 'RPG_RT.exe').write_bytes(b'MZ' + b'\0' * 5000); (er_src / 'Save01.lsd').write_bytes(b'save')
+idx_im = Image.fromarray(np.tile(np.arange(64, dtype=np.uint8), (64, 1)), mode='P')
+idx_im.putpalette([i % 256 for i in range(768)])
+bmp_buf = io.BytesIO(); idx_im.save(bmp_buf, 'BMP'); (er_src / 'Picture/hero.bmp').write_bytes(bmp_buf.getvalue())
+t_er = np.arange(44100) / 44100; s_er = (np.sin(t_er * 2 * np.pi * 330) * 15000).astype('<i2').tobytes()
+(er_src / 'Sound/hit.wav').write_bytes(b'RIFF' + struct.pack('<I', 36 + len(s_er)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 1, 44100, 88200, 2, 16) + b'data' + struct.pack('<I', len(s_er)) + s_er)
+pack(er_src, work / 'easy2k_out', '--pictures', 'balanced')
+assert not (work / 'easy2k_out/RPG_RT.exe').exists() and (work / 'easy2k_out/Save01.lsd').exists()
+assert (work / 'easy2k_out/Picture/hero.png').exists() and not (work / 'easy2k_out/Picture/hero.bmp').exists()
+assert (work / 'easy2k_out/Sound/hit.ogg').read_bytes()[:4] == b'OggS' and not (work / 'easy2k_out/Sound/hit.wav').exists()
+
+import json
+packed_files = [f.stat().st_size for f in (work / 'easy2k_out').rglob('*') if f.is_file()]
+summary = json.loads((work / 'easy2k_out/hardrpg-packed.json').read_bytes())
+assert summary['files_after'] == len(packed_files) and summary['after'] == sum(packed_files)
+assert summary['card_after_64k'] == H.card(packed_files)
+
+# WolfRPG: DXA v8 .wolf repacking & Windows binary stripping.
+wf_src = work / 'wolf_game'; wf_src.mkdir()
+(wf_src / 'Game.exe').write_bytes(b'MZ' + b'\0' * 5000); (wf_src / 'Game.ini').write_bytes(b'[Game]\n')
+wf_items = [(b'BasicData/Game.dat', b'wolfdat' * 20), (b'Picture/bg.png', png(photo(512, 512)))]
+H.E.dxa_write(wf_src / 'Data.wolf', wf_items, lambda d: d, no_key=False)
+pack(wf_src, work / 'wolf_out', '--pictures', 'balanced')
+assert not (work / 'wolf_out/Game.exe').exists()
+wf_re = H.E.dxa_open(work / 'wolf_out/Data.wolf')
+assert wf_re and len(wf_re['members']) == 2
+by_n = {m[1]: H.E.dxa_read_member(work / 'wolf_out/Data.wolf', m[2], m[3], m[4], m[5], m[6], m[7]) for m in wf_re['members']}
+assert by_n['BasicData/Game.dat'] == b'wolfdat' * 20 and by_n['Picture/bg.png'][:4] == b'HPIC'
+
+# OpenDT (Dante 98): loose folder strips emulator junk while keeping RPG.EXE and .DAT files.
+dt_src = work / 'dante_game'; dt_src.mkdir()
+for fn in ('PLAYER.DAT', 'MAPCHIP.DAT', 'PALET.DAT', 'RPG.EXE'): (dt_src / fn).write_bytes(fn.encode() * 100)
+(dt_src / 'np2.exe').write_bytes(b'emu' * 1000); (dt_src / 'manual.pdf').write_bytes(b'%PDF')
+pack(dt_src, work / 'dante_out', '--pictures', 'balanced')
+assert all((work / 'dante_out' / fn).exists() for fn in ('PLAYER.DAT', 'MAPCHIP.DAT', 'PALET.DAT', 'RPG.EXE'))
+assert not (work / 'dante_out/np2.exe').exists() and not (work / 'dante_out/manual.pdf').exists()
+
 print('game packer: all checks passed')

@@ -10,7 +10,7 @@ run = lambda *a: subprocess.run([sys.executable, tool, '--many', out, games, '--
 before = tree(games)
 r = run()
 assert r.returncode == 1 and '7 games found, 5 folders left out' in r.stdout, r.stdout + r.stderr
-for t in ('Half Moon: not complete: the data folder is missing', 'Tin Soldier: RPG Maker 2000 or 2003', 'Glass Wing: not possible: its files are inside resources/app.asar', 'Holiday photos: no RPG Maker', 'failed   Broken Compass: Game.rgssad: '):
+for t in ('Half Moon: not complete: the data folder is missing', 'Tin Soldier: not complete: RPG_RT.lmt is missing', 'Glass Wing: not possible: its files are inside resources/app.asar', 'Holiday photos: no supported RPG game', 'failed   Broken Compass: Game.rgssad: '):
     assert t in r.stdout, t
 want = ['Lantern Keeper', 'Night Ferry', 'Paper Lanterns', 'Paper Lanterns 2', 'Snow Line', 'Tide Clock']
 assert sorted(p.name for p in out.iterdir()) == want
