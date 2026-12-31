@@ -1,5 +1,7 @@
 // Where a copy is kept until it is saved as a ZIP: in the browser's own storage on the disk, or in memory when there is none.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
+import { ask } from './formats.js';
+
 const FOLDER = 'packing';
 
 export class Store {
@@ -35,7 +37,7 @@ export class Store {
       copy: async blob => { const position = at; at += blob.size; await this.call('write', { n, data: blob, position }); },
       writeAt: (position, data) => this.call('write', { n, data, position }),
       close: () => this.call('close', { n }),
-      get: async () => (await this.dir.getFileHandle(n)).getFile(),
+      get: async () => ask(this.dir.getFileHandle(n), 'getFile'),
       remove: () => this.call('remove', { n }),
     };
   }

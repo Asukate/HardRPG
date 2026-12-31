@@ -1,6 +1,6 @@
 // Reading a game folder and writing the new one: real folders (Chromium on a computer) or a ZIP (phones and other browsers).
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
-import { bytesOf, join, words } from './formats.js';
+import { ask, bytesOf, join, words } from './formats.js';
 import { crc32 } from './zip.js';
 
 // ---- reading ----
@@ -100,10 +100,10 @@ export class FolderSink {
   }
   async handle(path, create) {
     const i = path.lastIndexOf('/');
-    return (await this.dir(i < 0 ? '' : path.slice(0, i))).getFileHandle(path.slice(i + 1), { create });
+    return ask(this.dir(i < 0 ? '' : path.slice(0, i)), 'getFileHandle', path.slice(i + 1), { create });
   }
   async create(path) {
-    const out = await (await this.handle(path, true)).createWritable(), writers = this.writers;
+    const out = await ask(this.handle(path, true), 'createWritable'), writers = this.writers;
     writers.add(out);
     let parts = [], waiting = 0, at = 0;
     const flush = async () => {
@@ -120,7 +120,7 @@ export class FolderSink {
       async close() { await flush(); await out.close(); writers.delete(out); },
     };
   }
-  async get(path) { return (await this.handle(path)).getFile(); }
+  async get(path) { return ask(this.handle(path), 'getFile'); }
   async finish() { await this.root.removeEntry(MARK); }
   // After an error or Cancel: takes away what was written, which is this copy only.
   async remove() {

@@ -1,11 +1,12 @@
 // Writes the files of store.js. Only a worker may write there in every browser.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
+import { ask } from './formats.js';
 let dir;
 const open = new Map();
 const put = (f, data, at) => { if (f.write(data, { at }) !== data.byteLength) throw new DOMException('no room left', 'QuotaExceededError'); };
 const jobs = {
   start(m) { dir = m.dir; },
-  async open({ n }) { open.set(n, await (await dir.getFileHandle(n, { create: true })).createSyncAccessHandle()); },
+  async open({ n }) { open.set(n, await ask(dir.getFileHandle(n, { create: true }), 'createSyncAccessHandle')); },
   async write({ n, data, position }) {
     const f = open.get(n);
     if (!(data instanceof Blob)) return put(f, data, position);

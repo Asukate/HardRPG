@@ -11,6 +11,14 @@ export function join(parts) {
   for (const p of parts) { out.set(p, at); at += p.length; }
   return out;
 }
+// Asks something of a file or folder handle. Chromium never answers when nothing else holds the handle and it is
+// cleaned up before the answer, so it is held until then.
+const asked = new Set();
+export async function ask(handle, what, ...more) {
+  const h = await handle, call = { h };
+  asked.add(call);
+  try { return await h[what](...more); } finally { asked.delete(call); }
+}
 export function words(...v) {
   const b = new Uint8Array(v.length * 4), d = new DataView(b.buffer);
   v.forEach((n, i) => d.setUint32(i * 4, n, true));
