@@ -620,11 +620,18 @@ function draws(g) {
       r.pick.querySelector('[value=custom]').textContent = choice(g, 'custom');
     if (r.pick) LEVELS.forEach((k, i) => { const opt = r.pick.options[i + 1]; if (opt.text !== choice(g, k)) opt.text = choice(g, k); });
   }
-  r.bar.hidden = g.state !== 'packing';
+  // A single game's overall bar already includes verification and ZIP creation.
+  const batch = queue.games.length > 1;
+  r.bar.hidden = !batch || g.state !== 'packing';
   r.bar.value = g.part || 0;
   r.bar.setAttribute('aria-label', g.name);
-  r.note.textContent = g.state === 'packing' ? (g.phase === 'zip' ? 'Making ZIP ' + percent(g.part, 1) : g.phase === 'check' ? 'Reading the copy back' : `${percent(g.part, 1)}, ${(g.done || 0).toLocaleString('en')} of ${many(g.of || g.count, 'file', 'files')}` +
-    (g.seconds > 4 && g.part > 0.02 && !queue.paused ? `, ${time(g.seconds * (1 / g.part - 1))} left` : '')) : g.state === 'done' && g.old ? 'Finished before the page was loaded again.' : g.note;
+  if (g.state === 'packing') {
+    const stage = g.phase === 'zip' ? 'Making ZIP' : g.phase === 'check' ? 'Reading the copy back' :
+      `${(g.done || 0).toLocaleString('en')} of ${many(g.of || g.count, 'file', 'files')}`;
+    const eta = batch && g.phase === 'pack' && g.seconds > 4 && g.part > 0.02 && !queue.paused;
+    r.note.textContent = (batch ? percent(g.part, 1) + ', ' : '') + stage +
+      (eta ? `, ${time(g.seconds * (1 / g.part - 1))} left` : '');
+  } else r.note.textContent = g.state === 'done' && g.old ? 'Finished before the page was loaded again.' : g.note;
   r.note.hidden = !r.note.textContent;
   // The buttons are only made anew when the state changed, so that the keyboard keeps its place.
   const busy = queue.running, key = [g.state, g.level === 'custom', busy, g.zip ? 'zip' : ''].join();
@@ -700,11 +707,11 @@ function changed(g) {
   const done = all.filter(x => x.state === 'done'), open = queue.count('waiting', 'reading', 'packing'), asks = queue.count('asks'), bad = queue.count('failed'), skipped = queue.count('skipped');
   const before = done.reduce((n, x) => n + x.before, 0), after = done.reduce((n, x) => n + x.after, 0), over = done.length > 0 && !busy && !open && !asks;
   const p = queue.progress();
-  $('queueTitle').textContent = busy ? queue.paused ? 'Paused' : `Packing ${Math.min(all.length, done.length + bad + skipped + 1)} of ${all.length}` :
+  $('queueTitle').textContent = busy ? queue.paused ? 'Paused' : all.length === 1 ? 'Packing' : `Packing ${Math.min(all.length, done.length + bad + skipped + 1)} of ${all.length}` :
     over ? `Ready · ${saved(before, after)}` : many(all.length, 'game', 'games');
   $('overall').hidden = !busy;
   $('allProgress').value = p.part;
-  $('allText').textContent = [`${percent(p.part, 1)}`, `${done.length} done`, bad && `${bad} failed`, skipped && `${skipped} skipped`, asks && `${asks} waiting for your answer`,
+  $('allText').textContent = [`${percent(p.part, 1)}`, all.length > 1 && `${done.length} done`, bad && `${bad} failed`, skipped && `${skipped} skipped`, asks && `${asks} waiting for your answer`,
     before > after && `${size(before - after)} saved so far`, !queue.paused && p.left > 0 && `${time(p.left)} left`].filter(Boolean).join(' · ');
   document.title = busy ? `${percent(p.part, 1)} · ${TITLE}` : TITLE;
   $('result').hidden = !over;

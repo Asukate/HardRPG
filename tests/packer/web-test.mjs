@@ -105,6 +105,7 @@ await test('order, pause, cancel one, add while it works, try again, cancel all'
   await act(b, 'Tide Clock', 'remove'); assert(!(await names(b)).includes('Tide Clock'));
   await b.click('#start');
   await working(b);
+  assert.equal(await b.eval("document.querySelectorAll('#overall:not([hidden]) progress, .s-packing progress:not([hidden])').length"), 2);
   await b.click('#pause'); await sleep(1500);
   const held = await b.eval(row('Paper Lanterns 2', 'progress') + '.value');
   assert.equal(await state(b, 'Paper Lanterns 2'), 'Paused'); await sleep(1500);
@@ -222,6 +223,9 @@ await test('Cancel leaves nothing behind', async page => {
   const out = fresh(), b = await page(out);
   await game(b, mv); await b.click('[name=gameLevel][value=small]'); await b.click('#pack');
   await working(b);
+  assert.equal(await b.eval("document.getElementById('overall').hidden"), false);
+  assert.equal(await b.eval("document.querySelector('.s-packing progress').hidden"), true);
+  assert.doesNotMatch(await b.eval("document.querySelector('.s-packing').innerText"), /%|minutes? left/);
   await act(b, 'Paper Lanterns', 'cancel'); await act(b, 'Paper Lanterns', 'cancel');
   await is(b, 'Paper Lanterns', 'Skipped');
   assert.match(await b.eval(row('Paper Lanterns') + '.innerText'), /Cancelled\. The unfinished copy was deleted/);
