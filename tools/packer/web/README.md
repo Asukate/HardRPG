@@ -6,8 +6,12 @@ Content-Security-Policy only allows its own files.
 The footer and `hrpack.py --version` show the Game Packer version. Bump `PACKER_VERSION` in
 `pack.js` and `../hrpack.py` together before publishing changes. The parity test checks both.
 Use major.minor.patch independently of HardRPG and the report's `settings.version` format number.
-For issue reports, copy the version and quality line from **What changed** or reopen a packed ZIP
-or game folder. Old reports without `packer_version` cannot identify the exact build.
+For issue reports, use **Copy diagnostic info** under **What changed** or reopen a packed ZIP
+or game folder. The button copies only the displayed summary. Older reports may lack the version,
+preset or manual key status. The page leaves missing settings unspecified.
+`settings.preset` records the selected mode even if Custom matches a preset. Native overrides to
+the automatic audio or picture settings count as Custom. `settings.manual_key_used` indicates that
+a manual key was applied for this pack. It does not indicate how many assets changed. No key is saved.
 
 - On your own computer: `../start-windows.bat` (nothing to install) or `../start-linux.sh` (Python 3; also for a Mac).
 - Start: `tools/packer/web/serve.sh`, then open <http://localhost:8790/>. Any static host works, also under a sub-path.

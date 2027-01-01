@@ -11,9 +11,13 @@ export function packingDetails(report) {
   const version = report?.packer_version;
   const known = typeof version === 'string' && /^[0-9]{1,6}(?:\.[0-9]{1,6}){2}$/.test(version);
   const quality = new Map([['keep', 'No loss'], ['lossless', 'No loss'], ['balanced', 'Balanced'], ['small', 'Smallest']]);
+  const preset = new Map([['lossless', 'No loss'], ['balanced', 'Balanced'], ['small', 'Smallest'], ['custom', 'Custom']])
+    .get(report?.settings?.preset);
+  const manual = report?.settings?.manual_key_used;
   const pictures = quality.get(report?.settings?.pictures), sound = quality.get(report?.settings?.sound);
   return [known ? 'Game Packer v' + version : 'Game Packer version unknown',
-    pictures && 'Pictures ' + pictures, sound && 'Audio ' + sound].filter(Boolean).join(' · ');
+    preset, pictures && 'Pictures ' + pictures, sound && 'Audio ' + sound,
+    typeof manual === 'boolean' && (manual ? 'Manual key used' : 'No manual key')].filter(Boolean).join(' · ');
 }
 
 // 'game', a reason why it cannot be packed, or null when the folder says nothing by itself. Reads only metadata for packed copies.

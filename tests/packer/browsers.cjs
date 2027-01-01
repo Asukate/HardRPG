@@ -122,6 +122,13 @@ async function test(type) {
     assert.equal(await p.locator('[data-do=level]').inputValue(),'custom');
     await click('#start');
     await p.waitForSelector('.s-done');
+    const summary = (await p.innerText('#packerVersion')) + ' · Custom · Pictures No loss · Audio Smallest · Manual key used';
+    await click('.s-done summary');
+    await p.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: async text => { window.copied = text; } }
+    }));
+    await click('.copyDiagnostics');
+    assert.equal(await p.evaluate(() => window.copied), summary);
     await download('[data-do=zip]',type+'-mix.zip');
     assert(!await p.evaluate(k => JSON.stringify([sessionStorage,localStorage]).includes(k),fakeKey));
     python(`
@@ -130,6 +137,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
  r=z.read('Mix/hardrpg-packed.json')
  assert sys.argv[2].encode() not in r
  report=json.loads(r)
+ assert report['settings']['preset']=='custom' and report['settings']['manual_key_used'] is True
  assert report['settings']['pictures']=='lossless' and report['settings']['sound']=='small'
  assert report['files_after']==len(z.infolist())
  data=z.read('Mix/audio/se/high.wav')
@@ -141,8 +149,11 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     await open();
     await add(type + '-mix');
     await p.waitForSelector('#message .packingDetails');
-    assert.equal(await p.innerText('#message .packingDetails'),
-      (await p.innerText('#packerVersion')) + ' · Pictures No loss · Audio Smallest');
+    assert.equal(await p.innerText('#message .packingDetails'), summary);
+    await p.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }));
+    await click('#message .copyDiagnostics');
+    await p.waitForSelector('#message :text("Clipboard unavailable")');
+    assert.equal(await p.evaluate(() => window.getSelection().toString()), summary);
     await open();
     log('custom estimates, queued settings, private key state and anti-aliasing OK');
     log('encrypted samples and empty comparisons OK');

@@ -378,7 +378,9 @@ export async function pack(game, pool, sink, level, onProgress = () => {}, signa
   const sum = v => v.reduce((a, b) => a + b, 0), card = v => sum(v.map(n => Math.ceil(n / 65536) * 65536));
   const before = game.files.map(f => f.size), after = [...written.values()];
   const { pictures, sound } = level === 'custom' ? game.custom : { pictures: level, sound: level };
-  const report = { packer_version: PACKER_VERSION, settings: { version: 1, game: game.name, pictures, sound: sound === 'lossless' ? 'keep' : sound, full_size: pictures === 'lossless' },
+  const report = { packer_version: PACKER_VERSION, settings: { version: 1, game: game.name,
+      preset: level, manual_key_used: Boolean(game.needsKey && game.key),
+      pictures, sound: sound === 'lossless' ? 'keep' : sound, full_size: pictures === 'lossless' },
     made_with: 'HardRPG Game Packer (web)', engine: game.isWeb ? 'MV/MZ' : game.isRgss ? 'RGSS' : game.engine, screen: game.isWeb ? game.screen : null,
     seconds: Math.round((pool.now() - started) / 100) / 10, before: sum(before), after: sum(after), files_before: before.length, files_after: after.length,
     card_before_64k: card(before), card_after_64k: card(after), kinds: [...by.values()].sort((a, b) => byName(a.kind + a.how, b.kind + b.how)),

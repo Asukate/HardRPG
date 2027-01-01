@@ -515,7 +515,8 @@ class Game:
             else:
                 sys.exit('Not a supported game (RPG Maker XP/VX/VX Ace/MV/MZ/2000/2003, WOLF RPG Editor, or Dante 98)')
         self.key = mv_key(self.www, key_hex) if self.www else None
-        if self.www and key_hex and self.key:
+        self.manual_key_used = bool(key_hex and self.key)
+        if self.manual_key_used:
             # Verify user-supplied key against the first encrypted asset if one exists.
             sample = next((p for p in self.www.rglob('*') if p.is_file() and p.suffix.lower() in ('.rpgmvp', '.rpgmvo', '.png_', '.ogg_')), None)
             if sample is not None:
@@ -1207,8 +1208,14 @@ def pack(p, target):
     gone = collections.Counter()
     for f in drop:
         gone[f[3]] += f[1]
+    # The CLI couples audio to the picture preset unless the user overrides it.
+    preset = a.pictures
+    if (preset not in ('lossless', 'balanced', 'small') or getattr(a, 'sound', 'auto') != 'auto'
+            or (a.full_size and preset != 'lossless') or any(settings.get(k) for k in ('pictures_for', 'keep_audio', 'original'))):
+        preset = 'custom'
     report = {'packer_version': PACKER_VERSION, 'made_with': 'HardRPG Game Packer (native)',
-              'settings': {**settings, 'game': g.root.name}, 'engine': g.engine, 'screen': g.screen, 'seconds': round(seconds, 1),
+              'settings': {**settings, 'game': g.root.name, 'preset': preset, 'manual_key_used': g.manual_key_used},
+              'engine': g.engine, 'screen': g.screen, 'seconds': round(seconds, 1),
               'before': sum(before), 'after': sum(after), 'files_before': len(before), 'files_after': len(after),
               'card_before_64k': card(before), 'card_after_64k': card(after),
               'kinds': [{'kind': k, 'how': h, 'files': v[0], 'before': v[1], 'after': v[2]} for (k, h), v in sorted(by.items())],

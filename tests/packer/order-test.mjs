@@ -18,7 +18,7 @@ const pool = { count: 3, now: () => performance.now(), async run(job) {
 } };
 const disk = new Map();
 const sink = { get: async p => new Blob(disk.get(p)), finish() {}, create: async p => { const parts = []; disk.set(p, parts); return { write: async d => { parts.push(d.slice()); }, close: async () => {} }; } };
-const r = await pack(game, pool, sink, false);
+const r = await pack(game, pool, sink, 'balanced');
 assert.equal(new Blob(disk.get('hardrpg.p00')).size, files[0].size + 16 + 4 * 3);   // written once, then the three sizes
 assert.equal(r.files_before, 3);
 const cli = fileURLToPath(new URL('../../tools/packer/hrpack.py', import.meta.url));
@@ -26,6 +26,14 @@ assert.equal(execFileSync('python3', [cli, '--version'], { encoding: 'utf8' }).t
 const report = JSON.parse(await (await sink.get('hardrpg-packed.json')).text());
 assert.equal(report.packer_version, PACKER_VERSION);
 assert.equal(report.settings.version, 1);
+assert.equal(report.settings.preset, 'balanced');
+assert.equal(report.settings.manual_key_used, false);
+game.custom = { pictures: 'balanced', sound: 'balanced' };
+slow = 90;
+const custom = await pack(game, pool, sink, 'custom');
+assert.equal(custom.settings.preset, 'custom');
+assert.equal(custom.settings.pictures, report.settings.pictures);
+assert.equal(custom.settings.sound, report.settings.sound);
 const packedTree = entry => ({ dirs: new Map(), files: new Map([['hardrpg-packed.json', entry]]) });
 const fromReport = text => packedTree({ file: async () => new Blob([text]) });
 const old = fromReport(JSON.stringify({ packer_version: '2.3.4', settings: { pictures: 'balanced', sound: 'keep' } }));

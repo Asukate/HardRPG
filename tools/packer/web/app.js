@@ -229,7 +229,7 @@ async function take(games, others, plain = 0) {
     const details = others[0].why.slice(PACKED.length);
     $('message').replaceChildren(el('div', { className: 'note' },
       'This copy is already packed for HardRPG. Include this line when reporting a problem.',
-      el('p', { className: 'packingDetails' }, details),
+      diagnostics(details),
       'To pack it again, choose the original game. ', el('button', { onclick: () => say() }, 'OK')));
     $('message').scrollIntoView({ block: 'center' });
     return;
@@ -677,9 +677,29 @@ function moved(g, by) {
   row(g).tools.querySelector(by < 0 ? '[data-do=up]' : '[data-do=down]').focus();
   $('live').textContent = `${g.name} is number ${queue.games.indexOf(g) + 1} of ${queue.games.length}`;
 }
+// Copy only the displayed, allowlisted summary. Reports can contain local filenames.
+function diagnostics(text) {
+  const line = el('p', { className: 'packingDetails' }, text);
+  const status = el('span', { role: 'status' });
+  const copy = el('button', { type: 'button', className: 'copyDiagnostics' }, 'Copy diagnostic info');
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      status.textContent = 'Copied.';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(line);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      status.textContent = 'Clipboard unavailable. Copy the selected line manually.';
+    }
+  };
+  return el('div', {}, line, copy, ' ', status);
+}
 function report(r) {
   const line = (cls, ...cells) => el('tr', { className: cls }, ...cells.map(c => el('td', {}, c))), kinds = [...new Set(r.kinds.map(k => k.kind))];
-  return el('div', {}, el('p', { className: 'packingDetails' }, packingDetails(r)),
+  return el('div', {}, diagnostics(packingDetails(r)),
   el('p', { className: 'hint' }, `On a memory card with 64 KB blocks: ${size(r.card_before_64k)} before, ${size(r.card_after_64k)} after. ` +
     `Took ${r.seconds < 60 ? Math.round(r.seconds) + ' seconds' : time(r.seconds)}. Packed data checked before saving.` +
     (r.skipped ? ` ${many(r.skipped, 'picture was', 'pictures were')} too large for this browser and stayed as they are.` : '')),

@@ -274,6 +274,11 @@ log_skip = pack(enc_nokey, work / 'mv_nokey_skip', '--pictures', 'balanced')
 assert 'encrypted files were skipped' in log_skip
 pack(enc_nokey, work / 'mv_nokey_bad', '--pictures', 'balanced', '--key', '00' * 16, ok=False)
 pack(enc_nokey, work / 'mv_nokey_ok', '--pictures', 'balanced', '--key', k2.hex())
+for name, manual in [('mv_nokey_skip', False), ('mv_nokey_ok', True)]:
+    raw = (work / name / 'www/hardrpg-packed.json').read_text()
+    assert k2.hex() not in raw
+    settings = json.loads(raw)['settings']
+    assert settings['manual_key_used'] is manual and settings['preset'] == 'balanced'
 rows, load = H.container_read(work / 'mv_nokey_ok/www')
 assert H.mv_open(load(rows[H.fnv('img/pictures/Hero.rpgmvp')]), k2)[0][:4] == b'HPIC'
 
