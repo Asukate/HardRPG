@@ -12,7 +12,7 @@ const python = (script, ...args) => execFileSync('python3', ['-c', script, ...ar
 python(`
 import zipfile,warnings,math,struct,io,wave
 warnings.simplefilter('ignore',UserWarning)
-for game in ['First','Next','Third','Marker','Volume','Duplicate','Cases','Huge','Locked','Plain','Mix']:
+for game in ['First','Next','Third','Marker','Volume','Duplicate','Cases','Huge','Locked','Plain','Mix','Listen']:
  with zipfile.ZipFile(game+'.zip','w',8) as z:
   for d in (['RPG/','rpg/'] if game=='Cases' else ['']):
    z.writestr(d+'index.html','start')
@@ -24,6 +24,12 @@ for game in ['First','Next','Third','Marker','Volume','Duplicate','Cases','Huge'
    if d:z.writestr(d+('first.txt' if d=='RPG/' else 'second.txt'),'x')
   if game in ('Locked','Plain'):
    z.writestr('img/pictures/title.rpgmvp',(b'RPGMV' if game=='Locked' else b'plain')+bytes(4096))
+  if game=='Listen':
+   b=io.BytesIO()
+   with wave.open(b,'wb') as w:
+    w.setparams((1,2,44100,0,'NONE','NONE'))
+    w.writeframes(b''.join(struct.pack('<h',int(2000*math.sin(2*math.pi*i*620/44100))) for i in range(132300)))
+   for folder in ('bgm','se'): z.writestr('audio/'+folder+'/tone.wav',b.getvalue())
   if game=='Mix':
    b=io.BytesIO()
    with wave.open(b,'wb') as w:
@@ -86,6 +92,7 @@ async function test(type) {
       await add(name);
       await p.waitForSelector('#size-small:has-text("about")');
       assert.equal(await p.isVisible('#encryptedHint'), name === 'Locked');
+      if (name === 'Locked') assert.match(await p.innerText('#encryptedHint'), /1 picture .*round to the same size/);
       assert.equal(await p.isVisible('#compare'), name === 'Plain');
       assert.equal(await p.isVisible('#dragHint'), false);
       assert.equal(await p.isVisible('#prev'), false);
@@ -98,6 +105,48 @@ async function test(type) {
       assert.equal(await p.isVisible('#encryptedHint'), name === 'Locked');
       await open();
     }
+    await add('Listen');
+    await p.waitForSelector('#audioPrepare:visible');
+    assert.equal(await p.locator('#audioTrack optgroup').count(), 2);
+    await p.evaluate(() => {
+      window.media = [];
+      const Original = window.Audio;
+      window.Audio = class extends Original { constructor() { super(); window.media.push(this); } };
+    });
+    await click('#audioPrepare');
+    await p.waitForSelector('#audioPlayer:visible, #audioStatus:has-text("cannot play")', {timeout: 8000});
+    if (await p.isVisible('#audioPlayer')) {
+      assert.match(await p.innerText('#audioPacked'), /Balanced/);
+      await p.locator('#audioVolume').fill('0.35');
+      await p.waitForFunction(() => media.every(a => Math.abs(a.volume - 0.35) < 0.01), null, {timeout: 2500});
+      assert(await p.evaluate(() => media.every(a => a.paused)));
+      await p.locator('#audioSeek').fill('1');
+      await click('#audioPacked');
+      assert(await p.evaluate(() => Math.abs(media[1].currentTime - 1) < 0.1));
+      await click('#audioPlay');
+      await until(() => !media[1].paused && media[1].currentTime > 1.05);
+      await click('#audioOriginal');
+      await until(() => media[1].paused && !media[0].paused && media[0].currentTime > 1);
+      assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      log('audio comparison, seeking and live switch OK');
+    } else log('audio format unsupported, fallback OK');
+    await click('[name=gameLevel][value=lossless]');
+    assert(await p.evaluate(() => media.length === 2 && media.every(a => a.paused && !a.hasAttribute('src'))));
+    assert.match(await p.innerText('#audioStatus'), /keeps the original/);
+    await click('[name=gameLevel][value=small]');
+    await p.selectOption('#audioTrack', { label: 'audio/se/test.ogg' });
+    await click('#audioPrepare');
+    await p.waitForSelector('#audioStatus:has-text("unchanged")');
+    await p.selectOption('#audioTrack', { label: 'audio/se/tone.wav' });
+    await click('#audioPrepare');
+    await p.waitForSelector('#audioPacked:visible:has-text("Smallest"), #audioStatus:has-text("cannot play")');
+    await click('[name=gameLevel][value=custom]');
+    await click('#soundCompress');
+    await click('#soundStrong');
+    await click('#audioPrepare');
+    await click('#toList');
+    assert(await p.evaluate(() => media.every(a => a.paused && !a.hasAttribute('src'))));
+    await open();
     await add('Mix');
     await p.waitForSelector('#size-custom:has-text("about")');
     const fakeKey = 'ab'.repeat(16);
@@ -111,6 +160,23 @@ async function test(type) {
     await click('#picturesCompress');
     assert.notEqual(await p.innerText('#size-custom'),keep);
     assert.match(await p.innerText('#customSummary'), /No loss.*Smallest/);
+    // Capture the preview Blob locally and compare it with the actual downloaded audio.
+    await p.evaluate(() => {
+      const create = URL.createObjectURL;
+      URL.createObjectURL = blob => {
+        if (blob.type === 'audio/ogg') {
+          window.previewAudio = blob;
+          URL.createObjectURL = create;
+        }
+        return create(blob);
+      };
+    });
+    await p.selectOption('#audioTrack', { label: 'audio/se/high.wav' });
+    await click('#audioPrepare');
+    await until(() => window.previewAudio != null);
+    const previewHash = await p.evaluate(async () => Array.from(
+      new Uint8Array(await crypto.subtle.digest('SHA-256', await window.previewAudio.arrayBuffer())),
+      b => b.toString(16).padStart(2, '0')).join(''));
     await click('#toList');
     assert.equal(await p.inputValue('#keyInput'),'');
     await click('[data-do=look]');
@@ -141,11 +207,13 @@ with zipfile.ZipFile(sys.argv[1]) as z:
  assert report['settings']['pictures']=='lossless' and report['settings']['sound']=='small'
  assert report['files_after']==len(z.infolist())
  data=z.read('Mix/audio/se/high.wav')
+ import hashlib
+ assert hashlib.sha256(data).hexdigest()==sys.argv[3]
  assert data[:4]==b'OggS'
  pcm=subprocess.check_output(['ffmpeg','-v','error','-i','pipe:0','-f','f32le','pipe:1'],input=data)
  y=array.array('f',pcm)[4000:-4000]
  assert len(y)>35000 and sum(v*v for v in y)/len(y)<1e-6
-`,type+'-mix.zip',fakeKey);
+`,type+'-mix.zip',fakeKey,previewHash);
     await open();
     await add(type + '-mix');
     await p.waitForSelector('#message .packingDetails');

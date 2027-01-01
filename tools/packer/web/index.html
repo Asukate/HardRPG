@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- The page may only load its own files and cannot send anything anywhere. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; media-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; media-src 'self' blob:; base-uri 'none'; form-action 'none'">
 <meta name="color-scheme" content="dark">
 <meta name="description" content="Pack RPG Maker games for HardRPG on the PS Vita, inside your browser.">
 <title>HardRPG Game Packer</title>
@@ -150,6 +150,24 @@
     <div class="go">
       <button id="pack" class="main">Choose where to save</button>
       <p class="hint" id="needOne"></p>
+    </div>
+    <div id="audioCompare" hidden>
+      <h2>Compare audio</h2>
+      <div class="listen" id="audioChoose">
+        <select id="audioTrack" aria-label="Audio file"></select>
+        <button id="audioPrepare">Prepare comparison</button>
+      </div>
+      <p id="audioStatus" class="hint" role="status"></p>
+      <div id="audioPlayer" hidden>
+        <div class="listen"><button id="audioOriginal"></button><button id="audioPacked"></button></div>
+        <div class="listen">
+          <button id="audioPlay">Play</button>
+          <input id="audioSeek" aria-label="Playback position" type="range" min="0" step="0.01" value="0">
+          <span id="audioClock"></span>
+          <label>Volume <input id="audioVolume" type="range" min="0" max="1" step="0.01" value="0.7"></label>
+        </div>
+      </div>
+      <p class="hint" id="audioLimits"></p>
     </div>
     <div id="compare" hidden>
       <div class="title"><h2>Compare pictures</h2><span class="buttons"><button id="prev" aria-label="Previous picture">‹</button><span id="which"></span><button id="next" aria-label="Next picture">›</button></span></div>

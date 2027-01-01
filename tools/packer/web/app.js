@@ -1,10 +1,11 @@
 // The page of the HardRPG Game Packer.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
+import { closeAudio, showAudio } from './audio-preview.js';
 import { findGames, PACKED, packingDetails } from './find.js';
 import { PARENT, droppedFolder, folderTree, pickedTree, readPicked } from './folders.js';
 import { PACKER_VERSION, Pool, estimate, mixEstimate } from './pack.js';
 import { Queue, total } from './queue.js';
-import { LEVELS, NotAGame, kindOf } from './rules.js';
+import { LEVELS, NotAGame, kindOf, suffix } from './rules.js';
 import { Store } from './store.js';
 import { readZip } from './zip.js';
 
@@ -329,6 +330,8 @@ function showCustom() {
   }
   $('customSummary').textContent = `Pictures · ${LEVEL[custom.pictures]} / Audio · ${LEVEL[custom.sound]}`;
   if (!measured) return;
+  const sound = level() === 'custom' ? custom.sound : level();
+  showAudio(viewing.game, pool, level(), LEVEL[sound], size, phone);
   const r = mixEstimate(viewing.game, measured, custom);
   viewing.estimates.custom = r.after;
   viewing.fileCounts.custom = r.filesAfter;
@@ -369,7 +372,14 @@ async function runEstimates(g, game, mine) {
     showCustom();
     if (Object.values(estimates).some(r => r.lockedPictures)) {
       $('keyBox').hidden = false;
-      $('encryptedHint').textContent = 'Encrypted files stay unchanged without a key. Encrypted pictures cannot be previewed.';
+      const flagged = game.items.filter(f => ['.rpgmvp', '.png_', '.rpgmvo', '.ogg_', '.mp3_'].includes(suffix(f.path)));
+      const images = flagged.filter(f => kindOf(f.path) === 'picture').length;
+      const counts = [images && many(images, 'picture', 'pictures'),
+        flagged.length > images && many(flagged.length - images, 'audio file', 'audio files')].filter(Boolean);
+      const identical = new Set(LEVELS.map(k => size(estimates[k].after))).size === 1;
+      $('encryptedHint').textContent = 'The sample includes encrypted media. Without a key, encrypted files stay unchanged and cannot be previewed.' +
+        (counts.length ? ' Files with encrypted extensions include ' + counts.join(' and ') + ' (' + size(total(flagged)) + ').' : '') +
+        (identical ? ' All three presets round to the same size.' : '');
       $('encryptedHint').hidden = false;
     }
     views = Object.fromEntries(LEVELS.map(k => [k, estimates[k].samples.filter(s => !['lossless WebP', 'lossless indexed PNG'].includes(s.how))]));
@@ -481,7 +491,7 @@ $('a').onkeydown = e => {
 addEventListener('resize', draw);
 $('prev').onclick = () => { at = (at + views[previewLevel()].length - 1) % views[previewLevel()].length; preview(); };
 $('next').onclick = () => { at = (at + 1) % views[previewLevel()].length; preview(); };
-function halt(why = new DOMException('stopped', 'AbortError')) { pool?.stop(why); pool = null; }
+function halt(why = new DOMException('stopped', 'AbortError')) { closeAudio(); pool?.stop(why); pool = null; }
 
 // ---- 3: the list ----
 async function place() {

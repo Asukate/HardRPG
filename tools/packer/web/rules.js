@@ -7,7 +7,8 @@ export const PICTURES = new Set(['.png', '.png_', '.rpgmvp', '.jpg', '.jpeg', '.
 const SOUNDS = new Set(['.ogg', '.ogg_', '.rpgmvo', '.wav', '.mp3', '.mp3_']);
 const ALL_SOUNDS = new Set([...SOUNDS, '.mid', '.midi', '.wma', '.m4a', '.m4a_', '.rpgmvm']);
 // Opened by other libraries than the runtimes' own file layer: these need a real file.
-const BY_PATH = new Set('.ttf .otf .ttc .woff .woff2 .webm .mp4 .ogv .avi .wmv .mpg .mpeg .mkv .mov .m4v'.split(' '));
+const VIDEOS = 'webm mp4 ogv avi wmv mpg mpeg mkv mov m4v';
+const BY_PATH = new Set(('ttf otf ttc woff woff2 ' + VIDEOS).split(' ').map(ext => '.' + ext));
 export const BIG = 256 * 2 ** 20;
 // The PC player of an MV/MZ game, next to index.html or one folder above www.
 const PLAYER = /(nw(_elf)?\.dll|node\.dll|ffmpeg(sumo)?\.dll|lib(egl|glesv2)\.dll|d3dcompiler_\d+\.dll|vk_swiftshader.*|vulkan-1\.dll|dxcompiler\.dll|dxil\.dll|(resources|nw_\w+)\.pak|icudtl\.dat|natives_blob\.bin|(v8_context_)?snapshot(_blob)?\.bin|v8_context_snapshot\.bin|notification_helper\.exe|credits\.html|debug\.log|pdf\.dll|libexif\.dll|natives_blob\.bin|chromedriver\.exe|nwjc\.exe|payload\.exe)$/i;
@@ -17,7 +18,7 @@ const SHEETS = ['tilesets', 'autotiles', 'characters', 'system', 'animations', '
 // Pictures the game only draws may go to the Vita's graphics chip as GPU blocks (encode.cpp); scripts read or copy these.
 const READ = ['characters', 'system', 'face', 'icon', 'windowskins'];
 const KIND = {};
-for (const [kind, list] of Object.entries({ sound: 'wav mp3 mid wma m4a', video: 'webm mp4 ogv', data: 'json rvdata2 rxdata rvdata js txt lmu ldb lmt mps dat',
+for (const [kind, list] of Object.entries({ sound: 'wav mp3 mid wma m4a', video: VIDEOS, data: 'json rvdata2 rxdata rvdata js txt lmu ldb lmt mps dat',
   picture: 'xyz', fonts: 'ttf otf', 'Windows files': 'exe dll' })) for (const e of list.split(' ')) KIND['.' + e] = kind;
 
 export const baseName = p => p.slice(p.lastIndexOf('/') + 1);

@@ -62,10 +62,16 @@ def mv_game(root, encrypted):
     (root / 'locales').mkdir(); (root / 'locales/en-US.pak').write_bytes(b'x' * 999)
     return www
 
+def check_movies(src):
+    classifier = H.Packer(H.Game(src), argparse.Namespace(pictures='balanced'))
+    for ext in H.VIDEOS:
+        assert classifier.convert('Movies/Intro' + ext.upper(), b'movie') == ('video', 'original', b'movie')
+
 for encrypted in (False, True):
     src = work / f'game{encrypted:d}'
     www = mv_game(src, encrypted)
     before = tree(src)
+    check_movies(src)
     for mode in H.MODES:
         dst = work / f'out{encrypted:d}' / mode
         dst.parent.mkdir(exist_ok=True)
@@ -209,6 +215,7 @@ for version, name in ((1, 'Game.rgssad'), (3, 'Game.rgss3a')):
     v, got = H.rgss_members(src / name)
     assert v == version and [g[0] for g in got] == [m[0] for m in members]
     before = tree(src)
+    check_movies(src)
     for mode in H.MODES:
         dst = work / f'rgssout{version}{mode}'
         pack(src, dst, '--pictures', mode)

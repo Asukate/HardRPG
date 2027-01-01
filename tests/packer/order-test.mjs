@@ -6,6 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { identify } from '../../tools/packer/web/find.js';
 import { pack, PACKER_VERSION } from '../../tools/packer/web/pack.js';
 
+import { kindOf } from '../../tools/packer/web/rules.js';
+for (const ext of ['AVI', 'wmv', 'mpg', 'mpeg', 'mov', 'm4v', 'mp4', 'webm', 'mkv', 'ogv'])
+  assert.equal(kindOf('Graphics/Movies/intro.' + ext), 'video');
+
 const files = ['a', 'b', 'c'].map(n => { const blob = new Blob(['the same picture']); return { path: `img/${n}.png`, size: blob.size, file: async () => blob }; });
 const game = { name: 'x', engine: 'MV', isWeb: true, prefix: '', shown: 1, screen: [1, 1], zoomed: new Set(), files, items: files, inside: files, loose: [], archives: [], drop: [],
   task: () => ({ type: 'convert', kind: 'picture', picture: true, music: false, small: false, mode: 0, plain: false, shrink: null, crypt: null }) };

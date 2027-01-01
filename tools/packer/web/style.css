@@ -65,7 +65,21 @@ button:disabled { opacity: .45; cursor: default; }
 .size small { font-size: 13px; }
 .tag { font-style: normal; font-size: 12px; border-radius: 4px; padding: 2px 7px; margin-left: 6px; vertical-align: 2px; }
 .good { background: #14523b; } .warn { background: #6a4a05; }
-#compare { border: 1px solid var(--line); border-radius: 8px; padding: 4px 16px 14px; margin-top: 10px; }
+.listen { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+.listen input { accent-color: var(--ruby); vertical-align: middle; }
+#audioSeek, #audioTrack { flex: 1 1 160px; min-width: 0; max-width: 100%; }
+#audioTrack { min-height: 44px; text-overflow: ellipsis; background: var(--row); color: white; border: 1px solid #555; padding: 6px; }
+@media (max-width: 550px) {
+  #audioPrepare { width: 100%; }
+  #audioPlayer button { font-size: 14px; padding: 6px 8px; }
+  #audioPlayer label { margin-left: auto; }
+  #audioVolume { width: 90px; }
+}
+#audioOriginal, #audioPacked { flex: 1 1 140px; }
+#audioPlay { min-width: 84px; }
+#audioClock { font-variant-numeric: tabular-nums; }
+.listen button[aria-pressed=true] { background: #c11c35; }
+#compare, #audioCompare { border: 1px solid var(--line); border-radius: 8px; padding: 4px 16px 14px; margin-top: 10px; }
 .buttons { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; }
 .buttons button { padding: 4px 16px; font-size: 22px; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -145,7 +159,7 @@ a { color: #ff8d9d; } a.main { color: #fff; }
 .site button { font-family: inherit; }
 .site .main { font-family: Rajdhani, sans-serif; }
 .site :focus-visible { outline-width: 2px; outline-offset: -2px; }
-.site .bar i, .site .legend i, .site canvas, .site progress, .site .tag, .site .state, .site .tools button, .site .tools select, .site #compare, .site .compareSizes i,
+.site .bar i, .site .legend i, .site canvas, .site progress, .site .tag, .site .state, .site .tools button, .site .tools select, .site #compare, .site #audioCompare, .site .compareSizes i,
 .site .note, .site button, .site select, .site .queue > li, .site .found label, .site .main, .site #drop, .site .level { border-radius: 0; }
 .site .level { border: 1px solid var(--line); }
 .site .level:has(:checked) { border-color: var(--ruby); background: #2a0a11; }

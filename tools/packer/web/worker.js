@@ -46,6 +46,7 @@ function music(t, data) {
 const jobs = {
   async convert(t) {
     const start = performance.now(), data = await read(t.file, t.crypt, t.wolf);
+    if (t.previewAudio && isEncrypted(data)) return { reason: 'Encrypted audio cannot be previewed.' };
     let made = null, skipped = false;
     try {
       made = t.picture ? await picture(t, data) : t.audioMode ? music(t, data) : null;
@@ -54,6 +55,11 @@ const jobs = {
       await codec.reset();
     }
     if (codec.used > most) await codec.reset();
+    if (t.previewAudio) {
+      if (!made) return { reason: skipped ? 'This track is too large to preview here.' :
+        'The packer keeps this file unchanged. Try another track or stronger compression.' };
+      return { original: new Blob([data], { type: t.previewAudio }), packed: new Blob([made[1]], { type: 'audio/ogg' }) };
+    }
     const out = made ? made[1] : data, newExt = made?.[2] || '', digest = await sha(out);
     const body = t.container ? containerBody(out, t.picture || t.raw, d => codec.zstd(d)) : out;
     const locked = (t.picture || t.music) && !t.gameKey && isEncrypted(data);

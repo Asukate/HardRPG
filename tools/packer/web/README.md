@@ -46,8 +46,16 @@ rebuilt archives, the report and, when used, the index and estimated number of d
 The volume count can change with compression, alignment and duplicate files. Finished rows
 show the actual counts from the report.
 
-If a sampled picture has an RPG Maker encryption header and the game supplies no readable key,
-the page explains why that picture stays unchanged. Other pictures can still appear in the comparison.
+If a sampled picture or sound has an RPG Maker encryption header and no readable key is
+available, the page explains why the file stays unchanged. The sizes and counts accompanying
+that warning are based on filename extensions. They are not a count of verified headers.
+
+**Compare audio** groups tracks and sound effects. Select a file and prepare it on demand.
+The worker runs the same conversion as packing. The original and packed versions stay in
+local Blob URLs until the selection changes or the game closes. Supported sources are
+unencrypted WAV, Ogg and, where the engine supports conversion, MP3 files. Preview limits
+are 8 MiB per file on phones and 32 MiB on desktops. These limits do not change packing.
+Playback requires browser support for the source codec and Ogg Vorbis.
 
 Custom combines separate picture and sound settings for one game. The estimates reuse
 the sampled audio and picture sizes from the three presets. Uncheck audio compression

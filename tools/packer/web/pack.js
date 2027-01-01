@@ -4,7 +4,7 @@ import { VOLUME, ContainerWriter, DxaWriter, dxaMembers, RgssWriter, byName, byt
 import { BIG, suffix } from './rules.js';
 
 
-export const PACKER_VERSION = '1.0.0';
+export const PACKER_VERSION = '1.1.0';
 
 export class Pool {
   // ahead: bytes that may be worked on at the same time

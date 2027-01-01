@@ -30,12 +30,13 @@ from pathlib import Path
 import engines_extra as E
 
 VERSION = 1  # Settings format
-PACKER_VERSION = '1.0.0'
+PACKER_VERSION = '1.1.0'
 PICTURES = {'.png', '.png_', '.rpgmvp', '.jpg', '.jpeg', '.bmp', '.webp'}
 SOUNDS = {'.ogg', '.ogg_', '.rpgmvo', '.wav', '.mp3', '.mp3_'}
 ALL_SOUNDS = SOUNDS | {'.mid', '.midi', '.wma', '.m4a', '.m4a_', '.rpgmvm'}
 # Opened by other libraries than the runtimes' own file layer: these need a real file.
-BY_PATH = {'.ttf', '.otf', '.ttc', '.woff', '.woff2', '.webm', '.mp4', '.ogv', '.avi', '.wmv', '.mpg', '.mpeg', '.mkv', '.mov', '.m4v'}
+VIDEOS = {'.webm', '.mp4', '.ogv', '.avi', '.wmv', '.mpg', '.mpeg', '.mkv', '.mov', '.m4v'}
+BY_PATH = {'.ttf', '.otf', '.ttc', '.woff', '.woff2'} | VIDEOS
 BIG = 256 << 20
 MODES = ['lossless', 'same', 'fast', 'small', 'balanced']
 KINDS = ['original', 'lossless WebP', '16-bit', 'GPU blocks', 'lossy WebP']
@@ -825,8 +826,10 @@ class Packer:
                         return 'sound', 'original', data
                     return 'sound', label, mv_close(out, header, self.g.key)
             return 'sound', 'original', data
-        kind = {'.wav': 'sound', '.mp3': 'sound', '.mid': 'sound', '.wma': 'sound', '.m4a': 'sound', '.webm': 'video', '.mp4': 'video',
-                '.ogv': 'video', '.json': 'data', '.rvdata2': 'data', '.rxdata': 'data', '.rvdata': 'data', '.js': 'data', '.txt': 'data',
+        if ext in VIDEOS:
+            return 'video', 'original', data
+        kind = {'.wav': 'sound', '.mp3': 'sound', '.mid': 'sound', '.wma': 'sound', '.m4a': 'sound',
+                '.json': 'data', '.rvdata2': 'data', '.rxdata': 'data', '.rvdata': 'data', '.js': 'data', '.txt': 'data',
                 '.lmu': 'data', '.ldb': 'data', '.lmt': 'data', '.xyz': 'picture', '.mps': 'data', '.dat': 'data',
                 '.ttf': 'fonts', '.otf': 'fonts', '.exe': 'Windows files', '.dll': 'Windows files'}.get(ext, 'other')
         return kind, 'original', data
@@ -1067,7 +1070,7 @@ def pack(p, target):
             with src.open('rb') as s:
                 while b := s.read(1 << 22):
                     h.update(b)
-            r = {'kind': 'other', 'how': 'original', 'same': True, 'sha': h.hexdigest(), 'size': f[1], 'name': '', 'new_ext': ''}
+            r = {'kind': 'video' if ext in VIDEOS else 'other', 'how': 'original', 'same': True, 'sha': h.hexdigest(), 'size': f[1], 'name': '', 'new_ext': ''}
         else:
             data = p.read(f)
             sha = hashlib.sha256(data).hexdigest()
