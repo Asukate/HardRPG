@@ -17,6 +17,7 @@ for m in lossless small; do   # one game is damaged, so this ends with an error
     [ $m = lossless ] && s=keep || s=$m
     python3 tools/packer/hrpack.py --many "$work/pc/many-$m" "$work/games" --pictures $m --sound $s >/dev/null || true
 done
+python3 tests/packer/package_web.py
 node tests/packer/order-test.mjs
 port=${PORT:-8791}
 python3 -m http.server "$port" --bind 127.0.0.1 -d tools/packer/web 2>/dev/null & server=$!

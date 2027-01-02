@@ -104,8 +104,8 @@ export async function readZip(file, signal) {
       if (!canInflate()) {
         const raw = packed <= LARGE ? await whole() : new Uint8Array(await (await part()).arrayBuffer());
         let out;
-        try { out = await inflateRawWasm(raw, size); } catch { throw damaged(path); }
-        if (out.length !== size || (!good && (crc32(out, 0xffffffff) ^ 0xffffffff) >>> 0 !== crc)) throw damaged(path);
+        try { out = await inflateRawWasm(raw, size); } catch (e) { throw cannot(e.message); }
+        if (!out || out.length !== size || (!good && (crc32(out, 0xffffffff) ^ 0xffffffff) >>> 0 !== crc)) throw damaged(path);
         good = true;
         yield out;
         return;

@@ -1,6 +1,6 @@
 // Runs the workers: estimate, pack, and the check of the finished copy.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
-import { wasmUrl } from './codec.js';
+import { loadModule } from './codec.js';
 import { VOLUME, ContainerWriter, DxaWriter, dxaMembers, RgssWriter, byName, bytesOf, containerIndex, containerOrder, fnv, rgssMembers, sha } from './formats.js';
 import { bfsOrderRanks, buildMvManifest } from './manifest.js';
 import { BIG, suffix } from './rules.js';
@@ -12,12 +12,7 @@ export class Pool {
   // ahead: bytes that may be worked on at the same time
   static async start(count, ahead = 192 << 20) {
     const p = new Pool();
-    let module;
-    try {
-      const response = await fetch(wasmUrl());
-      if (!response.ok) throw new Error(response.status);
-      module = await WebAssembly.compile(await response.arrayBuffer());
-    } catch (e) { throw new Error(`Could not load the packer codec (${e?.message || 'unknown'}). Check the connection and WebAssembly support, then reload.`); }
+    const module = await loadModule();
     Object.assign(p, { ahead, held: 0, rested: 0, idle: [], queue: [], waiting: new Map(), id: 0, count, workers: [] });
     try {
       await Promise.all(Array.from({ length: count }, () => new Promise((ok, bad) => {

@@ -21,15 +21,27 @@ export function hasSimd() {
 }
 export const wasmUrl = () => new URL(hasSimd() ? 'codec.wasm' : 'codec-nosimd.wasm', import.meta.url);
 
+export async function loadModule() {
+  try {
+    const response = await fetch(wasmUrl());
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const module = await WebAssembly.compile(await response.arrayBuffer());
+    // Older builds predate the four-argument hp_zstd and have no raw inflater.
+    if (!WebAssembly.Module.exports(module).some(e => e.name === 'hp_inflate' && e.kind === 'function'))
+      throw new Error('incompatible version, reload the page');
+    return module;
+  } catch (e) {
+    throw new Error(`Could not load the packer codec (${e.message}). Check the connection and try again.`);
+  }
+}
+
 let fallbackCodec;
 export async function inflateRawWasm(data, outSize) {
-  if (!fallbackCodec) {
-    fallbackCodec = (async () => {
-      const resp = await fetch(wasmUrl());
-      if (!resp.ok) throw new Error('codec load failed: ' + resp.status);
-      return Codec.load(await WebAssembly.compile(await resp.arrayBuffer()));
-    })();
-  }
+  // Concurrent reads share one initialization. A failed download must be retryable.
+  fallbackCodec ??= loadModule().then(module => Codec.load(module)).catch(error => {
+    fallbackCodec = null;
+    throw error;
+  });
   const c = await fallbackCodec;
   const out = c.inflate(data, outSize);
   if (c.used > (32 << 20)) await c.reset();
@@ -47,6 +59,8 @@ export class Codec {
     const none = () => 0;
     const env = { wasi_snapshot_preview1: { fd_close: none, fd_seek: none, fd_write: none, proc_exit() { throw new Error('codec stopped'); } } };
     this.x = (await WebAssembly.instantiate(this.module, env)).exports;
+    if (this.x.hp_zstd?.length !== 4 || this.x.hp_inflate?.length !== 4)
+      throw new Error('Incompatible packer codec. Reload the page.');
     this.x._initialize();
   }
   get used() { return this.x.memory.buffer.byteLength; }
@@ -124,7 +138,7 @@ export class Codec {
     if (!q) { this.x.hp_free(p); throw new Error('out of memory'); }
     const n = this.x.hp_inflate(p, data.length, q, outSize);
     this.x.hp_free(p);
-    if (n < 0) { this.x.hp_free(q); throw new Error('damaged deflate stream'); }
+    if (n < 0) { this.x.hp_free(q); return null; }
     return this.take(q, n);
   }
   audio(data, mode, isSfx = false) {
