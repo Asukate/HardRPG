@@ -8,10 +8,18 @@ The footer and `hrpack.py --version` show the Game Packer version. Bump `PACKER_
 Use major.minor.patch independently of HardRPG and the report's `settings.version` format number.
 For issue reports, use **Copy diagnostic info** under **What changed** or reopen a packed ZIP
 or game folder. The button copies only the displayed summary. Older reports may lack the version,
-preset or manual key status. The page leaves missing settings unspecified.
+preset, pack speed or manual key status. The page leaves missing settings unspecified.
 `settings.preset` records the selected mode even if Custom matches a preset. Native overrides to
 the automatic audio or picture settings count as Custom. `settings.manual_key_used` indicates that
 a manual key was applied for this pack. It does not indicate how many assets changed. No key is saved.
+
+Pack speed applies to all waiting games and is recorded as `settings.pack_speed` (standard,
+fast or max). Fast trades some compression for speed. CPU usage controls the worker count
+on desktop. Both controls are available in game details and in the list.
+
+Use `python3 tools/packer/package_web.py --zip OUTPUT.zip` from the repository root to
+build an offline bundle. The website build uses the same script with `--site`. Keep the
+generated asset directory together so workers and codecs use the same build.
 
 - On your own computer: `../start-windows.bat` (nothing to install) or `../start-linux.sh` (Python 3; also for a Mac).
 - Start: `tools/packer/web/serve.sh`, then open <http://localhost:8790/>. Any static host works, also under a sub-path.
@@ -65,14 +73,10 @@ The packer also applies lossless Vita optimizations in all modes:
 - Files inside `hardrpg.p00` are ordered by access locality (boot/core data, HUD/UI/SE,
   maps in numeric order, scene art, streaming audio last).
 - MV/MZ `data/*.json` files (except `System.json`) have whitespace outside strings stripped.
-- TrueType (`.ttf`) fonts drop unused tables (and for MV/MZ `stb_truetype`, unexecuted
-  TrueType hinting bytecode and unmapped glyphs) while preserving identical rendered glyphs.
+- Fonts stay byte-for-byte intact, including embedded bitmaps, shaping tables and hinting.
 - Pre-pack estimates include 64 KiB memory-card allocation totals across all engines and
   warn about loose files sitting more than 9 folders deep.
-- The native PC packer (`hrpack.py --video auto|keep|balanced|small`) converts eligible
-  MV/MZ and RGSS movies into 16-aligned H.264 Main Level 3.1 / 44.1 kHz AAC-LC MP4s using
-  FFmpeg, while automatically skipping alpha-channel, multi-audio-track, warning-prone, or
-  non-shrinking videos. The browser packer notes large video payloads and leaves them untouched.
+- Videos keep their original format and size.
 
 ## Browser regressions
 

@@ -60,6 +60,9 @@ function el(tag, props = {}, ...children) {
 }
 function show(id) {
   if (!$(id).hidden) return;
+  // One set of controls keeps the queue and single-game views in sync.
+  if (id === 'game' || id === 'queue')
+    $(id === 'game' ? 'gamePerformance' : 'quality').append($('performance'));
   for (const s of document.querySelectorAll('main > section')) s.hidden = s.id !== id;
   scrollTo(0, 0);
 }
@@ -334,7 +337,7 @@ function baseSavingHint(g, game) {
   const vids = game.loose.filter(f => kindOf(f.path) === 'video');
   const vidBytes = vids.reduce((n, f) => n + f.size, 0);
   const vidNote = (game.isWeb || game.isRgss) && vidBytes >= 10e6 ?
-    ` Includes ${size(vidBytes)} of video (${many(vids.length, 'file', 'files')}); run the native PC packer (hrpack.py) with FFmpeg to convert eligible movies to Vita-ready H.264 MP4.` : '';
+    ` Includes ${size(vidBytes)} of video (${many(vids.length, 'file', 'files')}). Videos keep their original format and size.` : '';
   if (game.danteDisk)
     return `The chart shows the extracted files. ${g.cardHint} OpenDT also extracts the game on first launch if you keep the disk image.${deepNote}`;
   return 'Savings vary by game. Estimates use a sample of the files.' +
@@ -557,15 +560,29 @@ $('start').onclick = start;
 $('place').onclick = async () => { say(); try { await place(); changed(null); } catch (e) { if (e.name !== 'AbortError') say(explain(e, 'write')); } };
 $('pause').onclick = () => { queue.paused ? queue.resume() : queue.pause(); };
 for (const r of document.querySelectorAll('[name=level]')) r.onchange = () => { queue.level = r.value; changed(null); };
-if ($('packSpeed')) $('packSpeed').onchange = () => {
+function performanceChanged() {
+  workers = queue.workers = calcWorkers($('cpuUsage').value);
+  const speedChanged = queue.packSpeed !== $('packSpeed').value;
   queue.packSpeed = $('packSpeed').value;
   stopEstimates();
-  for (const g of queue.games) if (pending(g)) { g.estimates = {}; g.fileCounts = {}; g.estimateError = false; }
+  if (speedChanged) {
+    for (const g of queue.games) if (pending(g)) {
+      g.estimates = {};
+      g.fileCounts = {};
+      g.estimateError = false;
+    }
+  }
+  queue.speed = {};
+  queue.past = {};
+  if (viewing?.game) {
+    say();
+    halt();
+    $('savingHint').textContent = baseSavingHint(viewing, viewing.game);
+    runEstimates(viewing, viewing.game, ++run);
+  }
   changed(null);
-};
-if ($('cpuUsage')) $('cpuUsage').onchange = () => {
-  workers = queue.workers = calcWorkers($('cpuUsage').value);
-};
+}
+$('packSpeed').onchange = $('cpuUsage').onchange = performanceChanged;
 $('clear').onclick = () => { for (const g of queue.games.filter(g => ['done', 'skipped', 'failed'].includes(g.state) && !g.zip)) queue.remove(g); if (!queue.games.length) { say(); show('choose'); } else $('queueTitle').focus(); };
 // The first click asks, a second one within five seconds does it.
 function twice(button, question, act) {
@@ -796,6 +813,7 @@ function changed(g) {
     }));
     $('card').textContent = `${many(done.length, 'game', 'games')} packed` + (bad ? `, ${bad} failed` : '') + (skipped ? `, ${skipped} skipped` : '') + '. Packed data checked before saving.';
   }
+  $('packSpeed').disabled = $('cpuUsage').disabled = busy;
   $('quality').hidden = !queue.count('waiting', 'reading', 'asks');
   $('start').hidden = busy || !queue.count('waiting', 'reading');
   $('start').textContent = !canWrite ? 'Pack into ZIPs' : queue.chosen ? 'Start' : 'Choose where to save';

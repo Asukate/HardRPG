@@ -84,21 +84,24 @@
           <span class="text"><b>Smallest</b> <small>Uses stronger compression. Pictures, music and sound effects may lose quality.</small></span></label>
       </div>
       <p class="hint">Estimated sizes for waiting games, before ZIP overhead. Open a game to customize pictures and audio separately.</p>
-      <div class="speed-bar" id="speedBar">
-        <label>Pack speed
-          <select id="packSpeed">
-            <option value="standard" selected>Standard</option>
-            <option value="fast">Fast (laptops &amp; phones)</option>
-            <option value="max">Maximum (smallest)</option>
-          </select>
-        </label>
-        <label id="cpuWrap">CPU usage
-          <select id="cpuUsage">
-            <option value="half" selected>Balanced</option>
-            <option value="most">High (fastest)</option>
-            <option value="low">Low (quiet)</option>
-          </select>
-        </label>
+      <div id="performance">
+        <div class="speed-bar" id="speedBar">
+          <label>Pack speed
+            <select id="packSpeed">
+              <option value="standard" selected>Standard</option>
+              <option value="fast">Fast</option>
+              <option value="max">Maximum compression</option>
+            </select>
+          </label>
+          <label id="cpuWrap">CPU usage
+            <select id="cpuUsage">
+              <option value="half" selected>Balanced</option>
+              <option value="most">High</option>
+              <option value="low">Low (quiet)</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint">These settings apply to all waiting games. Faster packing may produce larger files.</p>
       </div>
     </div>
     <div class="go buttons" id="actions">
@@ -163,6 +166,7 @@
         <label><input type="checkbox" id="soundStrong"> Stronger compression</label>
       </fieldset>
     </div>
+    <div id="gamePerformance"></div>
     <div class="go">
       <button id="pack" class="main">Choose where to save</button>
       <p class="hint" id="needOne"></p>

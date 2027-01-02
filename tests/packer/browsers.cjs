@@ -9,6 +9,7 @@ if (!/^http:\/\/(localhost|127\.0\.0\.1):\d+\/$/.test(url) || !destination) thro
 const work = fs.mkdtempSync(path.join(destination, 'browser-test-'));
 const file = name => path.join(work, name);
 const python = (script, ...args) => execFileSync('python3', ['-c', script, ...args], { cwd: work });
+fs.copyFileSync(path.resolve(__dirname, '../../tools/packer/web/rajdhani.ttf'), file('original.ttf'));
 python(`
 import zipfile,warnings,math,struct,io,wave
 warnings.simplefilter('ignore',UserWarning)
@@ -31,6 +32,8 @@ for game in ['First','Next','Third','Marker','Volume','Duplicate','Cases','Huge'
     w.writeframes(b''.join(struct.pack('<h',int(2000*math.sin(2*math.pi*i*620/44100))) for i in range(132300)))
    for folder in ('bgm','se'): z.writestr('audio/'+folder+'/tone.wav',b.getvalue())
   if game=='Mix':
+   z.write('original.ttf','fonts/game.ttf')
+   z.writestr('movies/test.webm',bytes(10000001))
    b=io.BytesIO()
    with wave.open(b,'wb') as w:
     w.setparams((1,2,96000,0,'NONE','NONE'))
@@ -154,6 +157,13 @@ async function test(type) {
     await click('#keyApply');
     await p.waitForSelector('#keyStatus:has-text("will be packed")');
     await click('[name=gameLevel][value=custom]');
+    assert.match(await p.innerText('#savingHint'), /Videos keep their original format and size/);
+    assert.doesNotMatch(await p.innerText('#savingHint'), /FFmpeg|hrpack/);
+    assert(await p.isVisible('#game #packSpeed') && await p.isVisible('#game #cpuUsage'));
+    await p.selectOption('#packSpeed','max');
+    await p.selectOption('#cpuUsage','low');
+    await p.waitForSelector('#size-custom:has-text("about")');
+    assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     const keep = await p.innerText('#size-custom');
     await click('#soundCompress');
     await click('#soundStrong');
@@ -179,7 +189,11 @@ async function test(type) {
       b => b.toString(16).padStart(2, '0')).join(''));
     await click('#toList');
     assert.equal(await p.inputValue('#keyInput'),'');
+    assert.equal(await p.inputValue('#queue #packSpeed'),'max');
+    assert.equal(await p.inputValue('#queue #cpuUsage'),'low');
+    await p.selectOption('#packSpeed','fast');
     await click('[data-do=look]');
+    assert.equal(await p.inputValue('#game #packSpeed'),'fast');
     await p.waitForSelector('#size-custom:has-text("about")');
     assert.equal(await p.inputValue('#keyInput'),fakeKey);
     assert(await p.isChecked('#soundStrong'));
@@ -188,7 +202,7 @@ async function test(type) {
     assert.equal(await p.locator('[data-do=level]').inputValue(),'custom');
     await click('#start');
     await p.waitForSelector('.s-done');
-    const summary = (await p.innerText('#packerVersion')) + ' · Custom · Pictures No loss · Audio Smallest · Manual key used';
+    const summary = (await p.innerText('#packerVersion')) + ' · Custom · Speed Fast · Pictures No loss · Audio Smallest · Manual key used';
     await click('.s-done summary');
     await p.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
       configurable: true, value: { writeText: async text => { window.copied = text; } }
@@ -203,6 +217,9 @@ with zipfile.ZipFile(sys.argv[1]) as z:
  r=z.read('Mix/hardrpg-packed.json')
  assert sys.argv[2].encode() not in r
  report=json.loads(r)
+ assert report['settings']['pack_speed']=='fast'
+ assert z.read('Mix/fonts/game.ttf')==open('original.ttf','rb').read()
+ assert len(z.read('Mix/movies/test.webm'))==10000001
  assert report['settings']['preset']=='custom' and report['settings']['manual_key_used'] is True
  assert report['settings']['pictures']=='lossless' and report['settings']['sound']=='small'
  assert report['files_after']==len(z.infolist())
@@ -403,6 +420,27 @@ with zipfile.ZipFile(sys.argv[1]) as z:
       return pool.count;
     });
     assert.equal(capabilities, 1);
+    // A valid WebAssembly module from an incompatible build must fail before conversion.
+    await p.route('**/codec.wasm', route => route.fulfill({
+      body: Buffer.from([0,97,115,109,1,0,0,0]), contentType: 'application/wasm'
+    }), { times:1 });
+    await add('First');
+    await p.waitForSelector('#message:has-text("incompatible version")');
+    await p.selectOption('#packSpeed','fast');
+    await p.waitForSelector('#size-small:has-text("about")');
+    assert.equal(await p.innerText('#message'), '');
+    await open();
+    await p.evaluate(() => { window.DecompressionStream = undefined; });
+    await p.route('**/codec.wasm', route => route.fulfill({status:503,body:'offline'}), { times:1 });
+    await add('First');
+    await p.waitForSelector('.s-failed:has-text("codec")');
+    assert.doesNotMatch(await p.innerText('.s-failed'), /damaged/i);
+    await click('[data-do=retry]');
+    await p.waitForSelector('[data-do=look]');
+    await click('[data-do=look]');
+    await p.waitForSelector('#size-small:has-text("about")');
+    log('stale codec rejected and temporary ZIP codec failure retried without reloading OK');
+    await open();
     await p.evaluate(() => { window.DecompressionStream = undefined; });
     await add('First');
     // Without DecompressionStream (iOS Safari < 16.4), WASM hp_inflate fallback opens the ZIP cleanly.

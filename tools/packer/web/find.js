@@ -13,10 +13,12 @@ export function packingDetails(report) {
   const quality = new Map([['keep', 'No loss'], ['lossless', 'No loss'], ['balanced', 'Balanced'], ['small', 'Smallest']]);
   const preset = new Map([['lossless', 'No loss'], ['balanced', 'Balanced'], ['small', 'Smallest'], ['custom', 'Custom']])
     .get(report?.settings?.preset);
+  const speed = new Map([['standard', 'Standard'], ['fast', 'Fast'], ['max', 'Maximum compression']])
+    .get(report?.settings?.pack_speed);
   const manual = report?.settings?.manual_key_used;
   const pictures = quality.get(report?.settings?.pictures), sound = quality.get(report?.settings?.sound);
   return [known ? 'Game Packer v' + version : 'Game Packer version unknown',
-    preset, pictures && 'Pictures ' + pictures, sound && 'Audio ' + sound,
+    preset, speed && `Speed ${speed}`, pictures && 'Pictures ' + pictures, sound && 'Audio ' + sound,
     typeof manual === 'boolean' && (manual ? 'Manual key used' : 'No manual key')].filter(Boolean).join(' · ');
 }
 
