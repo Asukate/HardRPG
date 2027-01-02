@@ -187,304 +187,6 @@ def minify_json(data):
     return bytes(out) if len(out) < len(data) else None
 
 
-FONT_DROP_ALWAYS = frozenset({
-    b'DSIG', b'FFTM', b'PfEd', b'EBDT', b'EBLC', b'EBSC', b'CBDT', b'CBLC',
-    b'bdat', b'bloc', b'sbix', b'mort', b'morx', b'meta',
-})
-FONT_DROP_HINT = frozenset({
-    b'fpgm', b'prep', b'cvt ', b'VDMX', b'hdmx', b'LTSH', b'PCLT', b'feat',
-    b'JSTF', b'BASE', b'GDEF', b'GSUB', b'GPOS', b'vhea', b'vmtx', b'VORG', b'gasp',
-})
-
-
-def _sfnt_checksum(buf):
-    pad = (-len(buf)) & 3
-    if pad:
-        buf = buf + b'\0' * pad
-    total = 0
-    for (w,) in struct.iter_unpack('>I', buf):
-        total = (total + w) & 0xFFFFFFFF
-    return total
-
-
-def _cmap_used_glyphs(cmap, num_glyphs):
-    """Collect glyph IDs reachable from all cmap subtables. Returns (used bytearray, all_supported)."""
-    n = len(cmap)
-    if n < 4:
-        return None, False
-    num_sub = struct.unpack_from('>H', cmap, 2)[0]
-    if 4 + num_sub * 8 > n:
-        return None, False
-    used = bytearray(num_glyphs)
-    used[0] = 1
-    all_supported = True
-    for i in range(num_sub):
-        sub_off = struct.unpack_from('>I', cmap, 4 + i * 8 + 4)[0]
-        if sub_off + 2 > n:
-            return None, False
-        fmt = struct.unpack_from('>H', cmap, sub_off)[0]
-        if fmt == 0:
-            if sub_off + 262 > n:
-                return None, False
-            for g in cmap[sub_off + 6:sub_off + 262]:
-                if g < num_glyphs:
-                    used[g] = 1
-        elif fmt == 4:
-            if sub_off + 14 > n:
-                return None, False
-            seg_x2 = struct.unpack_from('>H', cmap, sub_off + 6)[0]
-            if seg_x2 & 1:
-                return None, False
-            seg_cnt = seg_x2 >> 1
-            end_off = sub_off + 14
-            start_off = end_off + seg_x2 + 2
-            delta_off = start_off + seg_x2
-            range_off = delta_off + seg_x2
-            if range_off + seg_x2 > n:
-                return None, False
-            for s in range(seg_cnt):
-                end_c = struct.unpack_from('>H', cmap, end_off + 2 * s)[0]
-                start_c = struct.unpack_from('>H', cmap, start_off + 2 * s)[0]
-                if start_c > end_c:
-                    return None, False
-                if start_c == 0xFFFF and end_c == 0xFFFF:
-                    continue
-                delta = struct.unpack_from('>H', cmap, delta_off + 2 * s)[0]
-                ro = struct.unpack_from('>H', cmap, range_off + 2 * s)[0]
-                if ro == 0:
-                    for cp in range(start_c, end_c + 1):
-                        g = (cp + delta) & 0xFFFF
-                        if g < num_glyphs:
-                            used[g] = 1
-                else:
-                    base = range_off + 2 * s + ro
-                    if base + 2 * (end_c - start_c + 1) > n:
-                        return None, False
-                    for k in range(end_c - start_c + 1):
-                        g = struct.unpack_from('>H', cmap, base + 2 * k)[0]
-                        if g:
-                            g = (g + delta) & 0xFFFF
-                            if g < num_glyphs:
-                                used[g] = 1
-        elif fmt == 6:
-            if sub_off + 10 > n:
-                return None, False
-            cnt = struct.unpack_from('>H', cmap, sub_off + 8)[0]
-            if sub_off + 10 + 2 * cnt > n:
-                return None, False
-            for k in range(cnt):
-                g = struct.unpack_from('>H', cmap, sub_off + 10 + 2 * k)[0]
-                if g < num_glyphs:
-                    used[g] = 1
-        elif fmt == 12:
-            if sub_off + 16 > n:
-                return None, False
-            ng = struct.unpack_from('>I', cmap, sub_off + 12)[0]
-            if sub_off + 16 + 12 * ng > n:
-                return None, False
-            for k in range(ng):
-                sc, ec, sg = struct.unpack_from('>3I', cmap, sub_off + 16 + 12 * k)
-                if sc > ec:
-                    return None, False
-                end_g = min(num_glyphs, sg + (ec - sc) + 1)
-                for g in range(sg, end_g):
-                    used[g] = 1
-        elif fmt == 13:
-            if sub_off + 16 > n:
-                return None, False
-            ng = struct.unpack_from('>I', cmap, sub_off + 12)[0]
-            if sub_off + 16 + 12 * ng > n:
-                return None, False
-            for k in range(ng):
-                sc, ec, g = struct.unpack_from('>3I', cmap, sub_off + 16 + 12 * k)
-                if sc > ec:
-                    return None, False
-                if g < num_glyphs:
-                    used[g] = 1
-        elif fmt == 14:
-            if sub_off + 10 > n:
-                return None, False
-            nrec = struct.unpack_from('>I', cmap, sub_off + 6)[0]
-            if sub_off + 10 + 11 * nrec > n:
-                return None, False
-            for k in range(nrec):
-                nd_off = struct.unpack_from('>I', cmap, sub_off + 10 + 11 * k + 7)[0]
-                if nd_off:
-                    p = sub_off + nd_off
-                    if p + 4 > n:
-                        return None, False
-                    nmap = struct.unpack_from('>I', cmap, p)[0]
-                    if p + 4 + 5 * nmap > n:
-                        return None, False
-                    for m in range(nmap):
-                        g = struct.unpack_from('>H', cmap, p + 4 + 5 * m + 3)[0]
-                        if g < num_glyphs:
-                            used[g] = 1
-        else:
-            all_supported = False
-    return used, all_supported
-
-
-def optimize_font(data, strip_hinting=False):
-    """Losslessly strips unused SFNT tables (and for MV/MZ stb_truetype, per-glyph hinting + unmapped glyphs)."""
-    n = len(data)
-    if n < 12:
-        return None
-    sfnt, ntab = struct.unpack_from('>IH', data, 0)
-    if sfnt not in (0x00010000, 0x74727565) or ntab < 4 or ntab > 256 or 12 + ntab * 16 > n:
-        return None
-    tables = {}
-    for i in range(ntab):
-        tag, _, off, length = struct.unpack_from('>4s3I', data, 12 + i * 16)
-        if tag in tables or off + length > n:
-            return None
-        tables[tag] = data[off:off + length]
-    for req in (b'head', b'hhea', b'maxp', b'cmap', b'loca', b'glyf'):
-        if req not in tables:
-            return None
-    head, maxp = tables[b'head'], tables[b'maxp']
-    if len(head) < 54 or len(maxp) < 6:
-        return None
-    num_glyphs = struct.unpack_from('>H', maxp, 4)[0]
-    idx_fmt = struct.unpack_from('>h', head, 50)[0]
-    if num_glyphs == 0 or idx_fmt not in (0, 1):
-        return None
-
-    drop = FONT_DROP_ALWAYS | (FONT_DROP_HINT if strip_hinting else frozenset())
-    kept = {t: body for t, body in tables.items() if t not in drop}
-
-    if strip_hinting:
-        loca, glyf = kept[b'loca'], kept[b'glyf']
-        if idx_fmt == 0:
-            if len(loca) < (num_glyphs + 1) * 2:
-                return None
-            offs = [v * 2 for (v,) in struct.iter_unpack('>H', loca[:(num_glyphs + 1) * 2])]
-        else:
-            if len(loca) < (num_glyphs + 1) * 4:
-                return None
-            offs = [v for (v,) in struct.iter_unpack('>I', loca[:(num_glyphs + 1) * 4])]
-        for i in range(num_glyphs):
-            if offs[i] > offs[i + 1]:
-                return None
-        if offs[num_glyphs] > len(glyf):
-            return None
-
-        used, all_cmap = _cmap_used_glyphs(kept[b'cmap'], num_glyphs)
-        if used is None:
-            all_cmap = False
-        if all_cmap:
-            queue = [gid for gid in range(num_glyphs) if used[gid]]
-            qi = 0
-            while qi < len(queue):
-                gid = queue[qi]
-                qi += 1
-                g0, g1 = offs[gid], offs[gid + 1]
-                if g1 - g0 < 10:
-                    continue
-                if struct.unpack_from('>h', glyf, g0)[0] >= 0:
-                    continue
-                pos = g0 + 10
-                while True:
-                    if pos + 4 > g1:
-                        return None
-                    flags, cgid = struct.unpack_from('>HH', glyf, pos)
-                    rec = 4 + (4 if (flags & 1) else 2) + (2 if (flags & 8) else 4 if (flags & 64) else 8 if (flags & 128) else 0)
-                    if pos + rec > g1:
-                        return None
-                    if cgid < num_glyphs and not used[cgid]:
-                        used[cgid] = 1
-                        queue.append(cgid)
-                    pos += rec
-                    if not (flags & 0x0020):
-                        break
-
-        new_glyf = bytearray()
-        new_offs = [0] * (num_glyphs + 1)
-        for gid in range(num_glyphs):
-            new_offs[gid] = len(new_glyf)
-            g0, g1 = offs[gid], offs[gid + 1]
-            if g0 == g1 or (all_cmap and not used[gid]):
-                continue
-            if g1 - g0 < 10:
-                return None
-            nc = struct.unpack_from('>h', glyf, g0)[0]
-            if nc >= 0:
-                end_pts_end = g0 + 10 + 2 * nc
-                if end_pts_end + 2 > g1:
-                    return None
-                ilen = struct.unpack_from('>H', glyf, end_pts_end)[0]
-                if end_pts_end + 2 + ilen > g1:
-                    return None
-                new_glyf.extend(glyf[g0:end_pts_end])
-                new_glyf.extend(b'\x00\x00')
-                new_glyf.extend(glyf[end_pts_end + 2 + ilen:g1])
-            else:
-                new_glyf.extend(glyf[g0:g0 + 10])
-                pos = g0 + 10
-                while True:
-                    if pos + 4 > g1:
-                        return None
-                    flags, cgid = struct.unpack_from('>HH', glyf, pos)
-                    rec = 4 + (4 if (flags & 1) else 2) + (2 if (flags & 8) else 4 if (flags & 64) else 8 if (flags & 128) else 0)
-                    if pos + rec > g1:
-                        return None
-                    new_glyf.extend(struct.pack('>HH', flags & ~0x0100, cgid))
-                    new_glyf.extend(glyf[pos + 4:pos + rec])
-                    pos += rec
-                    if not (flags & 0x0020):
-                        break
-            pad = (-len(new_glyf)) & 3
-            if pad:
-                new_glyf.extend(b'\x00' * pad)
-        new_offs[num_glyphs] = len(new_glyf)
-
-        new_idx_fmt = 0 if len(new_glyf) <= 0x1FFFC and (len(new_glyf) & 1) == 0 else 1
-        if new_idx_fmt == 0:
-            new_loca = struct.pack(f'>{num_glyphs + 1}H', *(o >> 1 for o in new_offs))
-        else:
-            new_loca = struct.pack(f'>{num_glyphs + 1}I', *new_offs)
-        new_head = bytearray(head)
-        struct.pack_into('>h', new_head, 50, new_idx_fmt)
-        kept[b'head'] = bytes(new_head)
-        kept[b'glyf'] = bytes(new_glyf)
-        kept[b'loca'] = new_loca
-        if len(maxp) >= 32 and struct.unpack_from('>I', maxp, 0)[0] == 0x00010000:
-            new_maxp = bytearray(maxp)
-            struct.pack_into('>7H', new_maxp, 14, 2, 0, 0, 0, 0, 0, 0)
-            kept[b'maxp'] = bytes(new_maxp)
-
-    # Zero head.checkSumAdjustment before checksumming.
-    hmut = bytearray(kept[b'head'])
-    hmut[8:12] = b'\x00\x00\x00\x00'
-    kept[b'head'] = bytes(hmut)
-
-    tags = sorted(kept)
-    k = len(tags)
-    sr, es = 1, 0
-    while sr * 2 <= k:
-        sr *= 2
-        es += 1
-    out = bytearray(struct.pack('>I4H', sfnt, k, sr * 16, es, (k - sr) * 16))
-    body_off = 12 + k * 16
-    head_file_off = 0
-    bodies = []
-    for tag in tags:
-        body = kept[tag]
-        csum = _sfnt_checksum(body)
-        out.extend(struct.pack('>4s3I', tag, csum, body_off, len(body)))
-        if tag == b'head':
-            head_file_off = body_off
-        pad = (-len(body)) & 3
-        padded = body + (b'\x00' * pad if pad else b'')
-        bodies.append(padded)
-        body_off += len(padded)
-    for b in bodies:
-        out.extend(b)
-    adj = (0xB1B0AFBA - _sfnt_checksum(bytes(out))) & 0xFFFFFFFF
-    struct.pack_into('>I', out, head_file_off + 8, adj)
-    return bytes(out) if len(out) + 4096 <= n else None
-
-
 def rgss_crypt(data, key):
     buf = C.create_string_buffer(bytes(data), len(data))
     lib().hp_rgss(buf, len(data), key & 0xffffffff)
@@ -1247,11 +949,6 @@ class Packer:
             if out is not None:
                 return 'data', 'minified JSON', out
             return 'data', 'original', data
-        if ext == '.ttf':
-            out = optimize_font(data, strip_hinting=bool(self.g.www))
-            if out is not None:
-                return 'fonts', 'trimmed font', out
-            return 'fonts', 'original', data
         kind = {'.wav': 'sound', '.mp3': 'sound', '.mid': 'sound', '.wma': 'sound', '.m4a': 'sound',
                 '.json': 'data', '.rvdata2': 'data', '.rxdata': 'data', '.rvdata': 'data', '.js': 'data', '.txt': 'data',
                 '.lmu': 'data', '.ldb': 'data', '.lmt': 'data', '.xyz': 'picture', '.mps': 'data', '.dat': 'data',
@@ -1348,7 +1045,7 @@ def estimate(p, count):
     groups = collections.defaultdict(list)
     for f in files:
         ext = Path(f[0]).suffix.lower()
-        groups['picture' if ext in PICTURES else 'sound' if ext in SOUNDS else 'data' if p.is_minifiable_json(f[0]) else 'fonts' if ext == '.ttf' else 'rest'].append(f)
+        groups['picture' if ext in PICTURES else 'sound' if ext in SOUNDS else 'data' if p.is_minifiable_json(f[0]) else 'rest'].append(f)
     before = after = 0
     for name, g in groups.items():
         total = sum(f[1] for f in g)
@@ -1385,6 +1082,7 @@ class Earlier:
             sys.exit(f'{list_of(copy)} is needed for --from: it is written by --list')
         if d['source'] != str(root):
             sys.exit(f"{copy} was made from {d['source']}, not from this folder")
+        self.speed = d.get('settings', {}).get('pack_speed')
         self.rows, self.loads, self.archives = {r['id']: r for r in d['files']}, None, {}
         for q in copy.rglob('hardrpg.pak'):
             rows, load = container_read(q.parent)
@@ -1420,7 +1118,7 @@ def pack(p, target):
     if root in target.resolve().parents or target.resolve() == root:
         sys.exit('The new folder must be outside the game folder')
     work = target.with_name(target.name + '.packing')
-    settings = {'version': VERSION, 'game': str(root), 'pictures': a.pictures, 'sound': p.sound_label, 'full_size': a.full_size,
+    settings = {'version': VERSION, 'pack_speed': getattr(a, 'speed', 'standard'), 'game': str(root), 'pictures': a.pictures, 'sound': p.sound_label, 'full_size': a.full_size,
                 **{k: getattr(a, k) for k in ('keep_audio', 'movies', 'maps', 'original', 'keep', 'leave_out', 'no_saves', 'pictures_for', 'loose_files') if getattr(a, k, '')}}
     state, journal = work / 'state', work / 'state/done.jsonl'
     if work.exists():
@@ -1472,7 +1170,9 @@ def pack(p, target):
             return old, False
         ext = Path(f[0]).suffix.lower()
         mode = MODES[p.mode_for(f[0])] if ext in PICTURES else p.sound_label if ext in SOUNDS else ''
-        if earlier and not any(fnmatch.fnmatchcase(f[0].lower(), x) for x in again):
+        # Never carry a trimmed font or pictures encoded at a different speed into a new copy.
+        reusable = earlier and ext != '.ttf' and (ext not in PICTURES or earlier.speed == settings['pack_speed'])
+        if reusable and not any(fnmatch.fnmatchcase(f[0].lower(), x) for x in again):
             r = earlier.rows.get(fid)
             if r and (r['stamp'], r['before'], r['mode']) == (stamp, f[1], mode):
                 if not r['same']:

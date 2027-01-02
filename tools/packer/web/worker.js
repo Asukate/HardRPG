@@ -1,7 +1,7 @@
 // One packing worker: reads a file, converts it, and hands back the new bytes with their SHA-256.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
 import { Codec, KINDS } from './codec.js';
-import { bmpToIndexedPng, containerBody, containerOpen, dxaDecodeMember, isEncrypted, minifyJson, mvClose, mvOpen, optimizeFont, rgssCrypt, sha } from './formats.js';
+import { bmpToIndexedPng, containerBody, containerOpen, dxaDecodeMember, isEncrypted, minifyJson, mvClose, mvOpen, rgssCrypt, sha } from './formats.js';
 import { storedSize, zoomedPictures } from './rules.js';
 
 let codec, most;
@@ -52,7 +52,6 @@ const jobs = {
       if (t.picture) made = await picture(t, data);
       else if (t.audioMode) made = music(t, data);
       else if (t.minifyJson) { const out = minifyJson(data); if (out) made = ['minified JSON', out]; }
-      else if (t.optimizeFont) { const out = optimizeFont(data, t.optimizeFont === 2); if (out) made = ['trimmed font', out]; }
     } catch (e) {   // too large for this browser: the file stays as it is
       skipped = true;
       await codec.reset();

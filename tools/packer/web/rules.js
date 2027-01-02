@@ -380,12 +380,11 @@ export class Game {
     const canRenamePng = isEasy && ext === '.bmp' && !this.have.has((baseNoExt + '.png').toLowerCase());
     const localLow = f.path.startsWith(this.prefix) ? f.path.slice(this.prefix.length).toLowerCase() : '';
     const minifyJson = this.isWeb && ext === '.json' && localLow.startsWith('data/') && localLow !== 'data/system.json';
-    const optimizeFont = ext === '.ttf' ? (this.isWeb ? 2 : 1) : 0;
     const drawn = (this.isWeb && folders.includes('img') && !folders.some(d => READ.some(s => d.includes(s)))) ||
       (this.isRgss && folders.includes('graphics') && folders.some(d => RGSS_DRAWN.has(d)));
     return { type: 'convert', engine: this.engine, kind: kindOf(f.path), picture: PICTURES.has(ext), raw: !this.isWeb || ALL_SOUNDS.has(ext),
       music: this.audioAllowed(ext), audioMode, isSfx: isSfxPath(f.path), small, plain, shrink, canRenameOgg, canRenamePng,
-      minifyJson, optimizeFont,
+      minifyJson,
       mode: plain ? 0 : MODES[level], drawn,
       gameKey: this.key, shown: this.shown, crypt: f.member ? f.member.key : null,
       wolf: f.wolf ? { size: f.wolf.size, fkey: f.wolf.fkey, press: f.wolf.press, huff: f.wolf.huff } : null };

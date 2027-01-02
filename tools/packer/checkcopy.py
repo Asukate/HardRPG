@@ -57,8 +57,6 @@ def check(packer, copy, changed=(), reader=None):
                 seen['sounds, smaller'] += 1
             elif packer.is_minifiable_json(rel) and now == hrpack.minify_json(was):
                 seen['minified JSON'] += 1
-            elif Path(rel).suffix.lower() == '.ttf' and now == hrpack.optimize_font(was, strip_hinting=bool(g.www)):
-                seen['trimmed font'] += 1
             else:
                 bad.append(f'{rel}: other contents')
             if reader and local and not inside and now and '\t' not in local:

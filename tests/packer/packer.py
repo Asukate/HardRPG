@@ -140,6 +140,11 @@ rows = lambda d: {r['id']: r for r in json.loads((work / (d + '.files.json')).re
 changed = [k for k, r in rows('part2').items() if r != rows('first')[k]]
 assert changed and all('pictures/' in k.lower() for k in changed), changed
 
+# Reusing the same quality preset at a new speed must match a fresh encode.
+pack(src, work / 'fast-new', '--pictures', 'balanced', '--speed', 'fast')
+pack(src, work / 'fast-reused', '--pictures', 'balanced', '--speed', 'fast', '--from', work / 'first')
+assert bare('fast-reused') == bare('fast-new')
+
 # --recheck: pictures whose colour is off are packed again; here nothing is, then (with a limit nothing passes) everything lossy.
 said = pack(src, work / 'part3', '--pictures', 'balanced', '--from', str(work / 'first'), '--recheck')
 assert 'for their colour' not in said and bare('part3') == bare('first')
@@ -157,7 +162,9 @@ for wait in (0.6, 1.0, 1.5):
     p = subprocess.Popen([sys.executable, repo / 'tools/packer/hrpack.py', src, dst, '--pictures', 'small', '--jobs', '1'], stdout=subprocess.DEVNULL, start_new_session=True)
     time.sleep(wait); os.killpg(p.pid, signal.SIGKILL); p.wait()
     if dst.exists(): break
-pack(src, dst, '--pictures', 'small') if not dst.exists() else None
+if not dst.exists():
+    assert 'different run' in pack(src, dst, '--pictures', 'small', '--speed', 'fast', ok=False)
+    pack(src, dst, '--pictures', 'small')
 strip = lambda t: {k: v[0] for k, v in t.items() if not k.endswith('hardrpg-packed.json')}
 mine, clean = strip(tree(dst)), strip(tree(work / 'out0/small'))
 assert mine == clean and not dst.with_name('again.packing').exists()
@@ -341,7 +348,7 @@ assert not (work / 'dante_out/hardrpg.pak').exists()
 assert all((work / 'dante_out' / fn).exists() for fn in ('PLAYER.DAT', 'MAPCHIP.DAT', 'PALET.DAT', 'RPG.EXE', 'SAVEDATA.001'))
 assert not (work / 'dante_out/np2.exe').exists() and not (work / 'dante_out/manual.pdf').exists()
 
-# Phase 1 offline optimizations: locality ordering, lexical JSON minification, lossless TrueType font optimization.
+# Phase 1 offline optimizations: locality ordering, lexical JSON minification, font preservation.
 sample_paths = ['audio/bgm/Field.ogg', 'img/pictures/cg1.png', 'data/Map010.json', 'data/Map002.json',
                 'img/system/Window.png', 'data/Actors.json', 'js/plugins/Foo.js', 'audio/se/Cursor.ogg']
 ordered_paths = sorted(sample_paths, key=H.container_sort_key)
@@ -354,53 +361,10 @@ assert min_json == b'\xef\xbb\xbf{"neg":-0,"dec":1.00,"text":"keep  spaces\\n\\t
 assert H.minify_json(min_json) is None
 assert H.minify_json(b'{ /* not strict json */ "a": 1 }') is None
 
-# Synthetic valid TrueType font: glyph 0 (.notdef), glyph 1 ('A' with 8 KiB hinting), glyph 2 (unmapped 8 KiB),
-# plus DSIG (6 KiB), fpgm (1 KiB), VDMX (1 KiB).
-def make_test_ttf():
-    g0 = struct.pack('>h4hHH', 1, 0, 0, 10, 10, 0, 0) + b'\x01\x00\x00\x00'
-    g1_hint = b'\x00' * 8192
-    g1 = struct.pack('>h4hHH', 1, 0, 0, 10, 10, 0, len(g1_hint)) + g1_hint + b'\x01\x00\x00\x00'
-    g2 = struct.pack('>h4hHH', 1, 0, 0, 10, 10, 0, 8192) + b'\x00' * 8192 + b'\x01\x00\x00\x00'
-    def pad4(b): return b + b'\x00' * ((-len(b)) & 3)
-    g0, g1, g2 = pad4(g0), pad4(g1), pad4(g2)
-    glyf = g0 + g1 + g2
-    loca = struct.pack('>4I', 0, len(g0), len(g0) + len(g1), len(glyf))
-    # cmap format 4 mapping U+0041 ('A') -> glyph 1 (delta = 1 - 0x41 = -64 & 0xFFFF)
-    sub4 = struct.pack('>7H', 4, 32, 0, 4, 4, 1, 0) + struct.pack('>2HH2H2H2H', 0x41, 0xFFFF, 0, 0x41, 0xFFFF, (1 - 0x41) & 0xFFFF, 1, 0, 0)
-    cmap = struct.pack('>HH HHI', 0, 1, 3, 1, 12) + sub4
-    head = bytearray(54)
-    struct.pack_into('>IH', head, 0, 0x00010000, 0)
-    struct.pack_into('>I', head, 12, 0x5F0F3CF5)
-    struct.pack_into('>h', head, 50, 1)  # long loca
-    hhea = bytearray(36)
-    maxp = struct.pack('>IH', 0x00010000, 3) + b'\x00' * 26
-    tabs = {b'head': bytes(head), b'hhea': bytes(hhea), b'maxp': maxp, b'cmap': cmap,
-            b'loca': loca, b'glyf': glyf, b'fpgm': b'\x01' * 1024, b'VDMX': b'\x02' * 1024, b'DSIG': b'\x03' * 6144}
-    tags = sorted(tabs)
-    out = bytearray(struct.pack('>I4H', 0x00010000, len(tags), 128, 3, (len(tags) - 8) * 16))
-    off = 12 + len(tags) * 16
-    bodies = []
-    for t in tags:
-        b = tabs[t]
-        out.extend(struct.pack('>4s3I', t, H._sfnt_checksum(b), off, len(b)))
-        pb = pad4(b); bodies.append(pb); off += len(pb)
-    for pb in bodies: out.extend(pb)
-    return bytes(out)
+# The bundled TrueType font includes layout and hinting data. Keep the entire font.
+test_ttf = (repo / 'tools/packer/web/rajdhani.ttf').read_bytes()
 
-test_ttf = make_test_ttf()
-mv_ttf = H.optimize_font(test_ttf, strip_hinting=True)
-rgss_ttf = H.optimize_font(test_ttf, strip_hinting=False)
-assert mv_ttf is not None and len(mv_ttf) < len(test_ttf) - 20000
-assert rgss_ttf is not None and len(rgss_ttf) < len(test_ttf) - 4096 and len(rgss_ttf) > len(mv_ttf)
-# Verify kept tables: MV drops DSIG/fpgm/VDMX, RGSS drops DSIG but keeps fpgm/VDMX
-def sfnt_tags(b):
-    nt = struct.unpack_from('>H', b, 4)[0]
-    return {b[12 + i * 16:16 + i * 16] for i in range(nt)}
-assert b'DSIG' not in sfnt_tags(mv_ttf) and b'fpgm' not in sfnt_tags(mv_ttf) and b'VDMX' not in sfnt_tags(mv_ttf)
-assert b'DSIG' not in sfnt_tags(rgss_ttf) and b'fpgm' in sfnt_tags(rgss_ttf) and b'VDMX' in sfnt_tags(rgss_ttf)
-assert H._sfnt_checksum(mv_ttf) == 0xB1B0AFBA and H._sfnt_checksum(rgss_ttf) == 0xB1B0AFBA
-
-# End-to-end MV pack: System.json stays untouched, Map001.json is minified, font is trimmed, hardrpg.p00 follows locality order.
+# End-to-end MV pack: System.json stays untouched, Map001.json is minified, font is unchanged, hardrpg.p00 follows locality order.
 p1_src = work / 'phase1_mv'
 for sub in ('data', 'js/plugins', 'img/system', 'audio/bgm', 'fonts'): (p1_src / sub).mkdir(parents=True)
 (p1_src / 'index.html').write_text('<html></html>')
@@ -411,9 +375,14 @@ sys_raw = b'{\n  "gameTitle": "Phase1",\n  "advanced": {"screenWidth": 816, "scr
 (p1_src / 'img/system/Window.png').write_bytes(png(photo(64, 64)))
 (p1_src / 'audio/bgm/Theme.ogg').write_bytes(b'OggS' + b'\x00' * 100)
 (p1_src / 'fonts/game.ttf').write_bytes(test_ttf)
-pack(p1_src, work / 'phase1_mv_out', '--pictures', 'lossless')
+pack(p1_src, work / 'phase1_mv_out', '--pictures', 'lossless', '--speed', 'fast', '--list')
+for speed in ('standard', 'fast', 'max'):
+    output = work / ('speed-' + speed)
+    pack(p1_src, output, '--pictures', 'small', '--speed', speed, '--from', work / 'phase1_mv_out')
+    assert json.loads((output / 'hardrpg-packed.json').read_text())['settings']['pack_speed'] == speed
+    assert (output / 'fonts/game.ttf').read_bytes() == test_ttf
 assert (work / 'phase1_mv_out/data/System.json').read_bytes() == sys_raw
-assert (work / 'phase1_mv_out/fonts/game.ttf').read_bytes() == mv_ttf
+assert (work / 'phase1_mv_out/fonts/game.ttf').read_bytes() == test_ttf
 p1_rows, p1_load = H.container_read(work / 'phase1_mv_out')
 assert p1_load(p1_rows[H.fnv('data/Map001.json')]) == b'{"displayName":"Hello  World","data":[1,2,3]}'
 assert p1_rows[H.fnv('js/plugins/Test.js')][0] < p1_rows[H.fnv('img/system/Window.png')][0] < p1_rows[H.fnv('data/Map001.json')][0] < p1_rows[H.fnv('audio/bgm/Theme.ogg')][0]

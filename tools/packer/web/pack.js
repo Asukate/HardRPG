@@ -164,7 +164,7 @@ export async function verifyLarge(file, chunks, signal) {
 
 const cardRound = n => Math.ceil(n / 65536) * 65536;
 const groupOf = (f, t, inside) => f.size > BIG ? 'rest' : t.picture ? 'picture' : t.music ? 'music' :
-  t.optimizeFont ? 'fonts' : (t.minifyJson || (inside.has(f) && !t.raw)) ? 'data' : 'rest';
+  (t.minifyJson || (inside.has(f) && !t.raw)) ? 'data' : 'rest';
 
 function estimateCardAfter(game, level, ratios, volumeBytes) {
   const inside = new Set(game.inside || []);
@@ -196,10 +196,10 @@ export async function estimate(game, pool, level, count = 24, previews = true, p
   if (level !== 'lossless') await findZoomed(game, pool);
   let seed = 1;
   const random = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
-  const inside = new Set(game.inside), groups = { picture: [], music: [], data: [], fonts: [], rest: [] };
+  const inside = new Set(game.inside), groups = { picture: [], music: [], data: [], rest: [] };
   for (const f of game.items) groups[groupOf(f, game.task(f, level), inside)].push(f);
   let after = 0, ms = 0, volumeBytes = 0;
-  const samples = [], ratios = { picture: 1, music: 1, data: 1, fonts: 1, rest: 1 };
+  const samples = [], ratios = { picture: 1, music: 1, data: 1, rest: 1 };
   let audio = { bytes: 0, contained: 0, seconds: 0 };
   let lockedPictures = false;
   for (const [name, g] of Object.entries(groups)) {
@@ -299,7 +299,7 @@ export async function pack(game, pool, sink, level, onProgress = () => {}, signa
 
   // Files of the same size may be copies of each other: those are compared before they are converted.
   const convertOnce = (list, container) => {
-    const rule = f => { const t = game.task(f, level); return [f.size, suffix(f.path), t.plain, t.isSfx, t.shrink ? t.shrink.known : '-', t.minifyJson, t.optimizeFont].join('|'); };
+    const rule = f => { const t = game.task(f, level); return [f.size, suffix(f.path), t.plain, t.isSfx, t.shrink ? t.shrink.known : '-', t.minifyJson].join('|'); };
     const count = new Map();
     for (const f of list) count.set(rule(f), (count.get(rule(f)) || 0) + 1);
     let before = Promise.resolve();

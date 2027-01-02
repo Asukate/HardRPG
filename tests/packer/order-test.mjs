@@ -54,7 +54,7 @@ assert.equal(read, false);
 console.log('equal files: ok');
 
 // WOLF archives also receive duplicates without a second copy of the body.
-import { DxaWriter, containerOrder, dxaMembers, minifyJson, optimizeFont } from '../../tools/packer/web/formats.js';
+import { DxaWriter, containerOrder, dxaMembers, minifyJson } from '../../tools/packer/web/formats.js';
 import { estimate, mixEstimate } from '../../tools/packer/web/pack.js';
 const bytes = s => new TextEncoder().encode(s);
 const parts = [];
@@ -90,7 +90,6 @@ const minJson = minifyJson(rawJson);
 assert.deepEqual(minJson, new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('{"neg":-0,"dec":1.00,"text":"keep  spaces\\n\\t\\"quoted\\" \\u3042"}')]));
 assert.equal(minifyJson(minJson), null);
 assert.equal(minifyJson(bytes('{ /* comment */ "a": 1 }')), null);
-assert.equal(optimizeFont(bytes('not a font'), true), null);
 
 // Estimate reports 64 KiB cardBefore and cardAfter cleanly for both presets and Custom.
 const estFiles = Array.from({ length: 10 }, (_, i) => {
