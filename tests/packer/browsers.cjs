@@ -120,7 +120,13 @@ async function test(type) {
     await p.waitForSelector('#audioPlayer:visible, #audioStatus:has-text("cannot play")', {timeout: 8000});
     if (await p.isVisible('#audioPlayer')) {
       assert.match(await p.innerText('#audioPacked'), /Balanced/);
-      await p.locator('#audioVolume').fill('0.35');
+      // Simulate a media backend restoring one track's initial volume after input.
+      await p.evaluate(() => {
+        const slider = document.getElementById('audioVolume');
+        slider.value = '0.35';
+        slider.dispatchEvent(new Event('input'));
+        media[0].volume = 0.7;
+      });
       await p.waitForFunction(() => media.every(a => Math.abs(a.volume - 0.35) < 0.01), null, {timeout: 2500});
       assert(await p.evaluate(() => media.every(a => a.paused)));
       await p.locator('#audioSeek').fill('1');

@@ -9,12 +9,14 @@ const seek = $('audioSeek'), volume = $('audioVolume'), clock = $('audioClock');
 const sides = [$('audioOriginal'), $('audioPacked')];
 const mime = new Map([['.ogg', 'audio/ogg'], ['.mp3', 'audio/mpeg'], ['.wav', 'audio/wav']]);
 const time = n => Math.floor(n / 60) + ':' + String(Math.floor(n % 60)).padStart(2, '0');
-let tracks = [], generation = 0, pair = [], active, current, mode, pending = false, timeout;
+let tracks = [], generation = 0, pair = [], active, current, mode, pending = false, timeout, volumeCheck;
 
 function clear() {
   ++generation;
+  clearTimeout(volumeCheck);
   clearTimeout(timeout);
   for (const a of pair) {
+    a.oncanplay = null;
     a.pause();
     URL.revokeObjectURL(a.src);
     a.removeAttribute('src');
@@ -104,6 +106,7 @@ export function showAudio(game, pool, preset, label, size, phone) {
         const a = new Audio();
         a.preload = 'auto';
         a.volume = Number(volume.value);
+        a.oncanplay = syncVolume;
         a.onloadedmetadata = () => {
           if (generation !== id || !pair.every(x => Number.isFinite(x.duration) && x.duration > 0)) return;
           clearTimeout(timeout);
@@ -136,12 +139,23 @@ function update() {
   sides.forEach((b, i) => b.setAttribute('aria-pressed', String(active === pair[i])));
 }
 async function start(a) {
+  syncVolume();
   try { await a.play(); }
   catch (e) { if (a === active && e.name !== 'AbortError') status.textContent = 'Playback stopped. Press Play to retry.'; }
 }
 play.onclick = () => { if (active) active.paused ? start(active) : active.pause(); };
 seek.oninput = () => { if (active) { active.currentTime = Number(seek.value); update(); } };
-volume.onchange = volume.oninput = () => { for (const a of pair) a.volume = Number(volume.value); };
+function syncVolume() {
+  const target = Number(volume.value);
+  for (const a of pair) if (Math.abs(a.volume - target) > 0.001) a.volume = target;
+}
+volume.onchange = volume.oninput = () => {
+  syncVolume();
+  // WebKit can restore the initial volume asynchronously while loading a track.
+  // Recheck both once, without a volumechange loop on devices with fixed volume.
+  clearTimeout(volumeCheck);
+  volumeCheck = setTimeout(syncVolume, 150);
+};
 sides.forEach((button, i) => {
   button.onclick = () => {
     if (!active || active === pair[i]) return;
