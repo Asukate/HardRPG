@@ -28,6 +28,7 @@ import argparse, collections, ctypes as C, errno, fnmatch, functools, hashlib, j
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import engines_extra as E
+import map_manifest as M
 
 VERSION = 1  # Settings format
 PACKER_VERSION = '1.1.0'
@@ -39,6 +40,8 @@ VIDEOS = {'.webm', '.mp4', '.ogv', '.avi', '.wmv', '.mpg', '.mpeg', '.mkv', '.mo
 BY_PATH = {'.ttf', '.otf', '.ttc', '.woff', '.woff2'} | VIDEOS
 BIG = 256 << 20
 MODES = ['lossless', 'same', 'fast', 'small', 'balanced']
+SPEEDS = {'standard': 0, 'fast': 1, 'max': 2}
+SPEED_ZSTD = {0: 11, 1: 5, 2: 19}
 KINDS = ['original', 'lossless WebP', '16-bit', 'GPU blocks', 'lossy WebP']
 # The PC player of an MV/MZ game, next to index.html or one folder above www.
 PLAYER = re.compile(r'(nw(_elf)?\.dll|node\.dll|ffmpeg(sumo)?\.dll|lib(egl|glesv2)\.dll|d3dcompiler_\d+\.dll|vk_swiftshader.*|vulkan-1\.dll|dxcompiler\.dll|dxil\.dll|'
@@ -48,11 +51,13 @@ PLAYER_DIRS = {'locales', 'swiftshader', 'pnacl'}
 SHEETS = ('tilesets', 'autotiles', 'characters', 'system', 'animations', 'sv_actors', 'faces', 'face', 'icons', 'iconset',
           'windowskins', 'enemies', 'sv_enemies', 'battlers', 'sheet')
 READ = ('characters', 'system', 'face', 'icon', 'windowskins')
+RGSS_DRAWN = frozenset({'pictures', 'battlebacks1', 'battlebacks2', 'battlebacks', 'battlers'})
+RGSS_CG_DIRS = frozenset({'pictures', 'parallaxes', 'battlebacks1', 'battlebacks2', 'battlebacks', 'panoramas', 'fogs', 'picture'})
 
 
 class Options(C.Structure):
     _fields_ = [(n, C.c_int32) for n in ('mode', 'webp', 'storedW', 'storedH')] + \
-               [(n, C.c_float) for n in ('shown', 'minPsnr', 'minSsim')] + [('drawn', C.c_int32)]
+               [(n, C.c_float) for n in ('shown', 'minPsnr', 'minSsim')] + [('drawn', C.c_int32), ('speed', C.c_int32)]
 
 
 class Result(C.Structure):
@@ -92,16 +97,404 @@ def audio_convert(data, mode, is_sfx=False):
     return out
 
 
+# ---- Phase 1 offline optimizations (identical rules in web/formats.js and web/rules.js) ------------------------------
+_MAP_DATA_RE = re.compile(r'^map(\d+)\.')
+
+
+def container_sort_key(rel):
+    """Physical order in hardrpg.p00: boot/core data first, then HUD/UI/SE, maps in order, scene art, streaming BGM last."""
+    low = rel.lower()
+    if low.startswith('js/'):
+        rank = (0, 0, 0)
+    elif low.startswith('data/'):
+        name = low[5:]
+        m = _MAP_DATA_RE.match(name)
+        if m:
+            rank = (2, int(m.group(1)), 0)
+        elif name.startswith(('system', 'scripts', 'mapinfos')):
+            rank = (0, 1, 0)
+        else:
+            rank = (0, 2, 0)
+    elif low.startswith(('img/system/', 'graphics/system/', 'graphics/windowskins/', 'graphics/icons/')):
+        rank = (1, 0, 0)
+    elif low.startswith(('img/faces/', 'graphics/faces/')):
+        rank = (1, 1, 0)
+    elif low.startswith(('img/characters/', 'graphics/characters/')):
+        rank = (1, 2, 0)
+    elif low.startswith(('img/tilesets/', 'graphics/tilesets/', 'graphics/autotiles/')):
+        rank = (1, 3, 0)
+    elif low.startswith('audio/se/'):
+        rank = (1, 4, 0)
+    elif low.startswith(('img/', 'graphics/')):
+        rank = (3, 0, 0)
+    elif low.startswith('audio/me/'):
+        rank = (4, 0, 0)
+    elif low.startswith('audio/bgs/'):
+        rank = (4, 1, 0)
+    elif low.startswith('audio/bgm/'):
+        rank = (4, 2, 0)
+    elif low.startswith('audio/'):
+        rank = (4, 3, 0)
+    else:
+        rank = (3, 1, 0)
+    return (rank, rel.encode('utf-8'))
+
+
+def minify_json(data):
+    """Pure lexical whitespace removal outside JSON strings. Preserves numbers, key order, escapes, and BOM verbatim."""
+    if not data or len(data) > BIG:
+        return None
+    start = 3 if data.startswith(b'\xef\xbb\xbf') else 0
+    try:
+        json.loads(data[start:].decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    out = bytearray()
+    if start:
+        out.extend(data[:3])
+    in_str = False
+    esc = False
+    mv = memoryview(data)
+    n = len(data)
+    i = start
+    run_start = start
+    while i < n:
+        c = mv[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == 92:
+                esc = True
+            elif c == 34:
+                in_str = False
+            i += 1
+        elif c == 34:
+            in_str = True
+            i += 1
+        elif c in (32, 9, 10, 13):
+            if i > run_start:
+                out.extend(mv[run_start:i])
+            i += 1
+            while i < n and mv[i] in (32, 9, 10, 13):
+                i += 1
+            run_start = i
+        else:
+            i += 1
+    if in_str:
+        return None
+    if run_start < n:
+        out.extend(mv[run_start:n])
+    return bytes(out) if len(out) < len(data) else None
+
+
+FONT_DROP_ALWAYS = frozenset({
+    b'DSIG', b'FFTM', b'PfEd', b'EBDT', b'EBLC', b'EBSC', b'CBDT', b'CBLC',
+    b'bdat', b'bloc', b'sbix', b'mort', b'morx', b'meta',
+})
+FONT_DROP_HINT = frozenset({
+    b'fpgm', b'prep', b'cvt ', b'VDMX', b'hdmx', b'LTSH', b'PCLT', b'feat',
+    b'JSTF', b'BASE', b'GDEF', b'GSUB', b'GPOS', b'vhea', b'vmtx', b'VORG', b'gasp',
+})
+
+
+def _sfnt_checksum(buf):
+    pad = (-len(buf)) & 3
+    if pad:
+        buf = buf + b'\0' * pad
+    total = 0
+    for (w,) in struct.iter_unpack('>I', buf):
+        total = (total + w) & 0xFFFFFFFF
+    return total
+
+
+def _cmap_used_glyphs(cmap, num_glyphs):
+    """Collect glyph IDs reachable from all cmap subtables. Returns (used bytearray, all_supported)."""
+    n = len(cmap)
+    if n < 4:
+        return None, False
+    num_sub = struct.unpack_from('>H', cmap, 2)[0]
+    if 4 + num_sub * 8 > n:
+        return None, False
+    used = bytearray(num_glyphs)
+    used[0] = 1
+    all_supported = True
+    for i in range(num_sub):
+        sub_off = struct.unpack_from('>I', cmap, 4 + i * 8 + 4)[0]
+        if sub_off + 2 > n:
+            return None, False
+        fmt = struct.unpack_from('>H', cmap, sub_off)[0]
+        if fmt == 0:
+            if sub_off + 262 > n:
+                return None, False
+            for g in cmap[sub_off + 6:sub_off + 262]:
+                if g < num_glyphs:
+                    used[g] = 1
+        elif fmt == 4:
+            if sub_off + 14 > n:
+                return None, False
+            seg_x2 = struct.unpack_from('>H', cmap, sub_off + 6)[0]
+            if seg_x2 & 1:
+                return None, False
+            seg_cnt = seg_x2 >> 1
+            end_off = sub_off + 14
+            start_off = end_off + seg_x2 + 2
+            delta_off = start_off + seg_x2
+            range_off = delta_off + seg_x2
+            if range_off + seg_x2 > n:
+                return None, False
+            for s in range(seg_cnt):
+                end_c = struct.unpack_from('>H', cmap, end_off + 2 * s)[0]
+                start_c = struct.unpack_from('>H', cmap, start_off + 2 * s)[0]
+                if start_c > end_c:
+                    return None, False
+                if start_c == 0xFFFF and end_c == 0xFFFF:
+                    continue
+                delta = struct.unpack_from('>H', cmap, delta_off + 2 * s)[0]
+                ro = struct.unpack_from('>H', cmap, range_off + 2 * s)[0]
+                if ro == 0:
+                    for cp in range(start_c, end_c + 1):
+                        g = (cp + delta) & 0xFFFF
+                        if g < num_glyphs:
+                            used[g] = 1
+                else:
+                    base = range_off + 2 * s + ro
+                    if base + 2 * (end_c - start_c + 1) > n:
+                        return None, False
+                    for k in range(end_c - start_c + 1):
+                        g = struct.unpack_from('>H', cmap, base + 2 * k)[0]
+                        if g:
+                            g = (g + delta) & 0xFFFF
+                            if g < num_glyphs:
+                                used[g] = 1
+        elif fmt == 6:
+            if sub_off + 10 > n:
+                return None, False
+            cnt = struct.unpack_from('>H', cmap, sub_off + 8)[0]
+            if sub_off + 10 + 2 * cnt > n:
+                return None, False
+            for k in range(cnt):
+                g = struct.unpack_from('>H', cmap, sub_off + 10 + 2 * k)[0]
+                if g < num_glyphs:
+                    used[g] = 1
+        elif fmt == 12:
+            if sub_off + 16 > n:
+                return None, False
+            ng = struct.unpack_from('>I', cmap, sub_off + 12)[0]
+            if sub_off + 16 + 12 * ng > n:
+                return None, False
+            for k in range(ng):
+                sc, ec, sg = struct.unpack_from('>3I', cmap, sub_off + 16 + 12 * k)
+                if sc > ec:
+                    return None, False
+                end_g = min(num_glyphs, sg + (ec - sc) + 1)
+                for g in range(sg, end_g):
+                    used[g] = 1
+        elif fmt == 13:
+            if sub_off + 16 > n:
+                return None, False
+            ng = struct.unpack_from('>I', cmap, sub_off + 12)[0]
+            if sub_off + 16 + 12 * ng > n:
+                return None, False
+            for k in range(ng):
+                sc, ec, g = struct.unpack_from('>3I', cmap, sub_off + 16 + 12 * k)
+                if sc > ec:
+                    return None, False
+                if g < num_glyphs:
+                    used[g] = 1
+        elif fmt == 14:
+            if sub_off + 10 > n:
+                return None, False
+            nrec = struct.unpack_from('>I', cmap, sub_off + 6)[0]
+            if sub_off + 10 + 11 * nrec > n:
+                return None, False
+            for k in range(nrec):
+                nd_off = struct.unpack_from('>I', cmap, sub_off + 10 + 11 * k + 7)[0]
+                if nd_off:
+                    p = sub_off + nd_off
+                    if p + 4 > n:
+                        return None, False
+                    nmap = struct.unpack_from('>I', cmap, p)[0]
+                    if p + 4 + 5 * nmap > n:
+                        return None, False
+                    for m in range(nmap):
+                        g = struct.unpack_from('>H', cmap, p + 4 + 5 * m + 3)[0]
+                        if g < num_glyphs:
+                            used[g] = 1
+        else:
+            all_supported = False
+    return used, all_supported
+
+
+def optimize_font(data, strip_hinting=False):
+    """Losslessly strips unused SFNT tables (and for MV/MZ stb_truetype, per-glyph hinting + unmapped glyphs)."""
+    n = len(data)
+    if n < 12:
+        return None
+    sfnt, ntab = struct.unpack_from('>IH', data, 0)
+    if sfnt not in (0x00010000, 0x74727565) or ntab < 4 or ntab > 256 or 12 + ntab * 16 > n:
+        return None
+    tables = {}
+    for i in range(ntab):
+        tag, _, off, length = struct.unpack_from('>4s3I', data, 12 + i * 16)
+        if tag in tables or off + length > n:
+            return None
+        tables[tag] = data[off:off + length]
+    for req in (b'head', b'hhea', b'maxp', b'cmap', b'loca', b'glyf'):
+        if req not in tables:
+            return None
+    head, maxp = tables[b'head'], tables[b'maxp']
+    if len(head) < 54 or len(maxp) < 6:
+        return None
+    num_glyphs = struct.unpack_from('>H', maxp, 4)[0]
+    idx_fmt = struct.unpack_from('>h', head, 50)[0]
+    if num_glyphs == 0 or idx_fmt not in (0, 1):
+        return None
+
+    drop = FONT_DROP_ALWAYS | (FONT_DROP_HINT if strip_hinting else frozenset())
+    kept = {t: body for t, body in tables.items() if t not in drop}
+
+    if strip_hinting:
+        loca, glyf = kept[b'loca'], kept[b'glyf']
+        if idx_fmt == 0:
+            if len(loca) < (num_glyphs + 1) * 2:
+                return None
+            offs = [v * 2 for (v,) in struct.iter_unpack('>H', loca[:(num_glyphs + 1) * 2])]
+        else:
+            if len(loca) < (num_glyphs + 1) * 4:
+                return None
+            offs = [v for (v,) in struct.iter_unpack('>I', loca[:(num_glyphs + 1) * 4])]
+        for i in range(num_glyphs):
+            if offs[i] > offs[i + 1]:
+                return None
+        if offs[num_glyphs] > len(glyf):
+            return None
+
+        used, all_cmap = _cmap_used_glyphs(kept[b'cmap'], num_glyphs)
+        if used is None:
+            all_cmap = False
+        if all_cmap:
+            queue = [gid for gid in range(num_glyphs) if used[gid]]
+            qi = 0
+            while qi < len(queue):
+                gid = queue[qi]
+                qi += 1
+                g0, g1 = offs[gid], offs[gid + 1]
+                if g1 - g0 < 10:
+                    continue
+                if struct.unpack_from('>h', glyf, g0)[0] >= 0:
+                    continue
+                pos = g0 + 10
+                while True:
+                    if pos + 4 > g1:
+                        return None
+                    flags, cgid = struct.unpack_from('>HH', glyf, pos)
+                    rec = 4 + (4 if (flags & 1) else 2) + (2 if (flags & 8) else 4 if (flags & 64) else 8 if (flags & 128) else 0)
+                    if pos + rec > g1:
+                        return None
+                    if cgid < num_glyphs and not used[cgid]:
+                        used[cgid] = 1
+                        queue.append(cgid)
+                    pos += rec
+                    if not (flags & 0x0020):
+                        break
+
+        new_glyf = bytearray()
+        new_offs = [0] * (num_glyphs + 1)
+        for gid in range(num_glyphs):
+            new_offs[gid] = len(new_glyf)
+            g0, g1 = offs[gid], offs[gid + 1]
+            if g0 == g1 or (all_cmap and not used[gid]):
+                continue
+            if g1 - g0 < 10:
+                return None
+            nc = struct.unpack_from('>h', glyf, g0)[0]
+            if nc >= 0:
+                end_pts_end = g0 + 10 + 2 * nc
+                if end_pts_end + 2 > g1:
+                    return None
+                ilen = struct.unpack_from('>H', glyf, end_pts_end)[0]
+                if end_pts_end + 2 + ilen > g1:
+                    return None
+                new_glyf.extend(glyf[g0:end_pts_end])
+                new_glyf.extend(b'\x00\x00')
+                new_glyf.extend(glyf[end_pts_end + 2 + ilen:g1])
+            else:
+                new_glyf.extend(glyf[g0:g0 + 10])
+                pos = g0 + 10
+                while True:
+                    if pos + 4 > g1:
+                        return None
+                    flags, cgid = struct.unpack_from('>HH', glyf, pos)
+                    rec = 4 + (4 if (flags & 1) else 2) + (2 if (flags & 8) else 4 if (flags & 64) else 8 if (flags & 128) else 0)
+                    if pos + rec > g1:
+                        return None
+                    new_glyf.extend(struct.pack('>HH', flags & ~0x0100, cgid))
+                    new_glyf.extend(glyf[pos + 4:pos + rec])
+                    pos += rec
+                    if not (flags & 0x0020):
+                        break
+            pad = (-len(new_glyf)) & 3
+            if pad:
+                new_glyf.extend(b'\x00' * pad)
+        new_offs[num_glyphs] = len(new_glyf)
+
+        new_idx_fmt = 0 if len(new_glyf) <= 0x1FFFC and (len(new_glyf) & 1) == 0 else 1
+        if new_idx_fmt == 0:
+            new_loca = struct.pack(f'>{num_glyphs + 1}H', *(o >> 1 for o in new_offs))
+        else:
+            new_loca = struct.pack(f'>{num_glyphs + 1}I', *new_offs)
+        new_head = bytearray(head)
+        struct.pack_into('>h', new_head, 50, new_idx_fmt)
+        kept[b'head'] = bytes(new_head)
+        kept[b'glyf'] = bytes(new_glyf)
+        kept[b'loca'] = new_loca
+        if len(maxp) >= 32 and struct.unpack_from('>I', maxp, 0)[0] == 0x00010000:
+            new_maxp = bytearray(maxp)
+            struct.pack_into('>7H', new_maxp, 14, 2, 0, 0, 0, 0, 0, 0)
+            kept[b'maxp'] = bytes(new_maxp)
+
+    # Zero head.checkSumAdjustment before checksumming.
+    hmut = bytearray(kept[b'head'])
+    hmut[8:12] = b'\x00\x00\x00\x00'
+    kept[b'head'] = bytes(hmut)
+
+    tags = sorted(kept)
+    k = len(tags)
+    sr, es = 1, 0
+    while sr * 2 <= k:
+        sr *= 2
+        es += 1
+    out = bytearray(struct.pack('>I4H', sfnt, k, sr * 16, es, (k - sr) * 16))
+    body_off = 12 + k * 16
+    head_file_off = 0
+    bodies = []
+    for tag in tags:
+        body = kept[tag]
+        csum = _sfnt_checksum(body)
+        out.extend(struct.pack('>4s3I', tag, csum, body_off, len(body)))
+        if tag == b'head':
+            head_file_off = body_off
+        pad = (-len(body)) & 3
+        padded = body + (b'\x00' * pad if pad else b'')
+        bodies.append(padded)
+        body_off += len(padded)
+    for b in bodies:
+        out.extend(b)
+    adj = (0xB1B0AFBA - _sfnt_checksum(bytes(out))) & 0xFFFFFFFF
+    struct.pack_into('>I', out, head_file_off + 8, adj)
+    return bytes(out) if len(out) + 4096 <= n else None
+
+
 def rgss_crypt(data, key):
     buf = C.create_string_buffer(bytes(data), len(data))
     lib().hp_rgss(buf, len(data), key & 0xffffffff)
     return buf.raw
 
 
-def picture(data, mode, webp=True, stored=(0, 0), shown=1.0, drawn=False):
+def picture(data, mode, webp=True, stored=(0, 0), shown=1.0, drawn=False, speed=0):
     """(new bytes, Result) or None for something that is not a still picture."""
     r = Result()
-    o = Options(mode, int(webp), *stored, shown, 33.0, 0.85, int(drawn))
+    o = Options(mode, int(webp), *stored, shown, 33.0, 0.85, int(drawn), int(speed))
     if not lib().hp_picture(data, C.c_uint64(len(data)), C.byref(o), C.byref(r)):
         return None
     out = C.string_at(r.data, r.size)
@@ -248,10 +641,10 @@ VOLUME = 1 << 31
 CHUNK, TABLE = 128 << 10, 0x184D2A5E
 
 
-def container_write(folder, files, load, raw=lambda rel: False):
+def container_write(folder, files, load, raw=lambda rel: False, zstd_level=11):
     """files: [relative path]; load(path) -> bytes; raw(path): keep it uncompressed. Writes hardrpg.pak and hardrpg.pNN."""
     import zstandard
-    z = zstandard.ZstdCompressor(level=19, write_checksum=True)
+    z = zstandard.ZstdCompressor(level=zstd_level, write_checksum=True)
     rows, seen, dirs, at, volume, out = {}, {}, collections.defaultdict(set), 0, -1, None
     dirs['']
     for rel in files:
@@ -437,7 +830,7 @@ def is_save(rel):
     """A saved game or its settings, by the names the engines and games use."""
     parts = rel.lower().split('/')
     top = parts[1:] if parts[0] == 'www' else parts
-    return bool(re.fullmatch(r'save.*\.r[xv]data2?|save\d+\.lsd|.*\.(rpgsave|rmmzsave|sav)', parts[-1]) or
+    return bool(re.fullmatch(r'save.*\.r[xv]data2?|save\d+\.lsd|savedata\.\d+|.*\.(rpgsave|rmmzsave|sav)', parts[-1]) or
                 len(top) == 1 and re.fullmatch(r'[^.]*save[^.]*(\.(r[xv]data2?|dat|sav|bak|lsd))?', top[0]) or
                 len(top) > 1 and re.fullmatch(r'saves?(files?|_.*)?|userdata', top[0]) or
                 (len(top) > 2 and top[0] == 'data' and top[1] == 'save') or
@@ -603,6 +996,10 @@ class Game:
             return 'version control'
         if '__MACOSX' in rel.split('/') or name.lower() in ('thumbs.db', 'desktop.ini', '.ds_store') or name.lower().endswith('.pdb'):
             return 'system leftovers'
+        if name.startswith('._') and len(name) > 2:
+            parent = rel.rsplit('/', 1)[0] + '/' if '/' in rel else ''
+            if (parent + name[2:]).lower() in have:
+                return 'system leftovers'
         if self.www:
             for base in {self.www, self.www.parent} if self.www != self.root else {self.www}:
                 try:
@@ -637,26 +1034,37 @@ class Game:
         return None
 
     def drawn(self, rel):
-        """An MV/MZ picture the game only draws (rules.js: drawn). Faces, characters and system pictures are read or copied by scripts."""
+        """A picture the game only draws (rules.js: drawn): eligible for direct GPU blocks on Vita."""
         folders = rel.lower().split('/')[:-1]
-        return bool(self.www) and 'img' in folders and not any(s in f for f in folders for s in READ)
+        if self.www:
+            return 'img' in folders and not any(s in f for f in folders for s in READ)
+        if self.engine == 'RGSS':
+            return 'graphics' in folders and bool(RGSS_DRAWN & set(folders))
+        return False
 
     def stored_size(self, rel, w, h):
-        """The size a large MV/MZ picture has on the Vita, or (0, 0) to keep it full size."""
-        if not self.www or self.shown >= 0.96 or w * h < 262144 or max(w, h) < 512:
+        """The size a large picture has on the Vita, or (0, 0) to keep it full size."""
+        if w * h < 262144 or max(w, h) < 512:
             return 0, 0
         folders = rel.lower().split('/')[:-1]
         if any(s in f for f in folders for s in SHEETS):
             return 0, 0
         stem = Path(rel).name.split('.')[0]
-        if stem.lower() in self.zoomed or stem.startswith(('$', '!')) or re.search(r'sheet|_\d+x\d+$|\[\d+[x,-]\d+\]', stem, re.I):
+        if stem.startswith(('$', '!')) or re.search(r'sheet|_\d+x\d+$|\[\d+[x,-]\d+\]', stem, re.I):
             return 0, 0
-        known = {'pictures', 'parallaxes', 'battlebacks1', 'battlebacks2', 'titles1', 'titles2'}
-        near = 0.9 * self.screen[0] <= w and 0.9 * self.screen[1] <= h and w <= 2 * self.screen[0] and h <= 2 * self.screen[1]
-        if not known & set(folders) and not near:
-            return 0, 0
-        s = min(self.shown, 2048 / w, 2048 / h)
-        return max(1, math.ceil(w * s)), max(1, math.ceil(h * s))
+        if self.www:
+            if self.shown >= 0.96 or stem.lower() in self.zoomed:
+                return 0, 0
+            known = {'pictures', 'parallaxes', 'battlebacks1', 'battlebacks2', 'titles1', 'titles2'}
+            near = 0.9 * self.screen[0] <= w and 0.9 * self.screen[1] <= h and w <= 2 * self.screen[0] and h <= 2 * self.screen[1]
+            if not known & set(folders) and not near:
+                return 0, 0
+            s = min(self.shown, 2048 / w, 2048 / h)
+            return max(1, math.ceil(w * s)), max(1, math.ceil(h * s))
+        if self.engine in ('RGSS', 'WolfRPG') and (w > 960 or h > 544) and bool(RGSS_CG_DIRS & set(folders)):
+            s = min(960 / w, 544 / h)
+            return max(1, math.ceil(w * s)), max(1, math.ceil(h * s))
+        return 0, 0
 
     def in_container(self, rel):
         """Files only the runtime's own file layer reads; the launcher and the players read the rest."""
@@ -768,10 +1176,15 @@ class Packer:
     def audio_allowed(self, ext):
         if ext not in SOUNDS:
             return False
-        # mvmz audio.cpp short-circuits .mp3/.mp3_ straight to drmp3 without sniffing OggS.
-        if self.g.engine == 'MV/MZ' and ext in ('.mp3', '.mp3_'):
+        if self.g.www and ext in ('.mp3', '.mp3_'):
             return False
         return True
+
+    def is_minifiable_json(self, rel):
+        if not self.g.www or not rel.startswith(self.g.prefix):
+            return False
+        local = rel[len(self.g.prefix):].lower()
+        return local.startswith('data/') and local.endswith('.json') and local != 'data/system.json'
 
     def convert(self, rel, data):
         """(kind of file, how it is stored, new bytes[, renamed_ext])."""
@@ -803,7 +1216,8 @@ class Packer:
                 return 'picture', 'original', data
             full = self.a.full_size or MODES[mode] in ('balanced', 'lossless')
             stored = (0, 0) if full else self.g.stored_size(rel, w.value, h.value)
-            made = picture(inner, 0 if plain else mode, not plain, stored, self.g.shown, self.g.drawn(rel))
+            speed_code = SPEEDS.get(getattr(self.a, 'speed', 'standard'), 0)
+            made = picture(inner, 0 if plain else mode, not plain, stored, self.g.shown, self.g.drawn(rel), speed=speed_code)
             if not made or made[1].kind == 0:
                 return 'picture', 'original', data
             out, r = made
@@ -828,6 +1242,16 @@ class Packer:
             return 'sound', 'original', data
         if ext in VIDEOS:
             return 'video', 'original', data
+        if ext == '.json' and self.is_minifiable_json(rel):
+            out = minify_json(data)
+            if out is not None:
+                return 'data', 'minified JSON', out
+            return 'data', 'original', data
+        if ext == '.ttf':
+            out = optimize_font(data, strip_hinting=bool(self.g.www))
+            if out is not None:
+                return 'fonts', 'trimmed font', out
+            return 'fonts', 'original', data
         kind = {'.wav': 'sound', '.mp3': 'sound', '.mid': 'sound', '.wma': 'sound', '.m4a': 'sound',
                 '.json': 'data', '.rvdata2': 'data', '.rxdata': 'data', '.rvdata': 'data', '.js': 'data', '.txt': 'data',
                 '.lmu': 'data', '.ldb': 'data', '.lmt': 'data', '.xyz': 'picture', '.mps': 'data', '.dat': 'data',
@@ -852,6 +1276,8 @@ class Packer:
             drop = [(*f, self.g.dropped(f[0], have) or 'PC emulator / disk image') for f in files]
             with E.Pc98Fat(disk_path) as fat:
                 extracted = fat.walk_files(cluster)
+            if self.a.no_saves:
+                extracted = [e for e in extracted if not is_save(e[0])]
             out = [(rel, sz, ('fat', disk_path.relative_to(self.g.root).as_posix(), cl)) for rel, sz, cl in extracted]
             return out, [], drop
         # Linux can hold Tilesets.rxdata next to tilesets.rxdata; Windows and the Vita have one file for both: the newest.
@@ -922,7 +1348,7 @@ def estimate(p, count):
     groups = collections.defaultdict(list)
     for f in files:
         ext = Path(f[0]).suffix.lower()
-        groups['picture' if ext in PICTURES else 'sound' if ext in SOUNDS else 'rest'].append(f)
+        groups['picture' if ext in PICTURES else 'sound' if ext in SOUNDS else 'data' if p.is_minifiable_json(f[0]) else 'fonts' if ext == '.ttf' else 'rest'].append(f)
     before = after = 0
     for name, g in groups.items():
         total = sum(f[1] for f in g)
@@ -1075,7 +1501,7 @@ def pack(p, target):
             data = p.read(f)
             sha = hashlib.sha256(data).hexdigest()
             # The same bytes under a name with other rules may be stored in another way.
-            key = sha + '|' + ext + '|' + os.path.dirname(f[0]) + '|' + p.variant(f[0]) + '|' + mode + '|' + str(is_sfx_path(f[0]))
+            key = sha + '|' + ext + '|' + os.path.dirname(f[0]) + '|' + p.variant(f[0]) + '|' + mode + '|' + str(is_sfx_path(f[0])) + '|' + str(p.is_minifiable_json(f[0]))
             r = made_by_content.get(key)
             if r is None:
                 conv = p.convert(f[0], data)
@@ -1123,7 +1549,7 @@ def pack(p, target):
         return f[0]
 
     loose = [f for f in files if (f[2] is None or f[2][0] == 'fat') and not g.in_container(f[0])]
-    inside = [f for f in files if f[2] is None and g.in_container(f[0])]
+    inside = [f for f in files if (f[2] is None or f[2][0] == 'fat') and g.in_container(f[0])]
     for f in loose:
         dst = out / out_rel(f)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1133,11 +1559,37 @@ def pack(p, target):
         else:
             shutil.copyfile(g.root / f[0] if r['same'] else state / 'files' / r['name'], dst)
             shutil.copystat(g.root / f[0], dst)
-    home = out if (g.engine == 'Dante 98' and g.dante_disk is not None) else (out / g.prefix)
+    pfx = '' if (g.engine == 'Dante 98' and g.dante_disk is not None) else g.prefix
+    home = out / pfx
     home.mkdir(parents=True, exist_ok=True)
+    manifest_bytes = None
+    manifest_maps = 0
     if inside:
-        byrel = {f[0][len(g.prefix):]: f for f in inside}
-        container_write(home, sorted(byrel), lambda rel: content(byrel[rel]), g.raw_in_container)
+        byrel = {f[0][len(pfx):]: f for f in inside}
+        # Build optional precomputed map dependency manifest + BFS volume locality ranks
+        all_rels = {f[0][len(pfx):]: f for f in files if f[0].startswith(pfx)}
+        manifest = M.build_manifest(g.engine, list(all_rels.keys()), lambda rel: p.read(all_rels[rel]))
+        bfs_ranks = M.bfs_order_ranks(manifest) if manifest else {}
+        if manifest and manifest.get('maps'):
+            # Keep only paths present in container (or loose under game home)
+            manifest_maps = len(manifest['maps'])
+            manifest_bytes = json.dumps(manifest, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        def bfs_sort_key(rel):
+            r = bfs_ranks.get(rel.lower())
+            if r is not None:
+                return (0, r[0], r[1], r[2], rel.lower())
+            return (1, container_sort_key(rel)[0], 0, 0, rel.lower())
+        entries = list(byrel.keys())
+        if manifest_bytes is not None and 'hardrpg-manifest.json' not in {k.lower() for k in byrel}:
+            entries.append('hardrpg-manifest.json')
+        def container_read_entry(rel):
+            if manifest_bytes is not None and rel == 'hardrpg-manifest.json':
+                return manifest_bytes
+            return content(byrel[rel])
+        speed_code = SPEEDS.get(getattr(a, 'speed', 'standard'), 0)
+        container_write(home, sorted(entries, key=bfs_sort_key), container_read_entry,
+                        lambda rel: False if rel == 'hardrpg-manifest.json' else g.raw_in_container(rel),
+                        zstd_level=SPEED_ZSTD[speed_code])
     for arc in archives:
         if arc[0] == 'rgss':
             _, path, version, members = arc
@@ -1150,10 +1602,13 @@ def pack(p, target):
             (out / path).parent.mkdir(parents=True, exist_ok=True)
             E.dxa_write(out / path, [(m[0], items[m[0], m[2]]) for m in info['members']], content, no_key=True)
     if inside:
-        near = lambda path: path.startswith(g.prefix)
-        container_sizes(home, {rel: f[1] for rel, f in byrel.items()},
-                        {**{f[0][len(g.prefix):]: (results[ident(f)]['size'], f[1]) for f in loose if near(f[0])},
-                         **{arc[1][len(g.prefix):]: ((out / arc[1]).stat().st_size, (g.root / arc[1]).stat().st_size) for arc in archives if near(arc[1])}})
+        near = lambda path: path.startswith(pfx)
+        orig_map = {rel: f[1] for rel, f in byrel.items()}
+        if manifest_bytes is not None and 'hardrpg-manifest.json' not in {k.lower() for k in byrel}:
+            orig_map['hardrpg-manifest.json'] = len(manifest_bytes)
+        container_sizes(home, orig_map,
+                        {**{f[0][len(pfx):]: (results[ident(f)]['size'], f[1]) for f in loose if near(f[0])},
+                         **{arc[1][len(pfx):]: ((out / arc[1]).stat().st_size, (g.root / arc[1]).stat().st_size) for arc in archives if near(arc[1])}})
 
     # Read the finished copy back: every file must hold what was made of it.
     bad = []
@@ -1173,6 +1628,9 @@ def pack(p, target):
             check(f[0], load(rows[fnv(rel)]), f)
             if was[fnv(rel)] != f[1]:
                 bad.append(f[0])
+        if manifest_bytes is not None and 'hardrpg-manifest.json' not in {k.lower() for k in byrel}:
+            if load(rows[fnv('hardrpg-manifest.json')]) != manifest_bytes:
+                bad.append('hardrpg-manifest.json')
     for arc in archives:
         if arc[0] == 'rgss':
             _, path, version, members = arc
@@ -1221,6 +1679,8 @@ def pack(p, target):
               'engine': g.engine, 'screen': g.screen, 'seconds': round(seconds, 1),
               'before': sum(before), 'after': sum(after), 'files_before': len(before), 'files_after': len(after),
               'card_before_64k': card(before), 'card_after_64k': card(after),
+              'manifest_maps': manifest_maps,
+              'container_order': 'map-bfs' if manifest_maps else ('folder-locality' if inside else 'loose'),
               'kinds': [{'kind': k, 'how': h, 'files': v[0], 'before': v[1], 'after': v[2]} for (k, h), v in sorted(by.items())],
               'left_out': dict(gone), 'left_out_files': [f[0] for f in drop], **p.report()}
     # The report belongs to the installed game. Its length stabilizes once
@@ -1413,6 +1873,8 @@ def main():
     ap.add_argument('--many', action='store_true')
     ap.add_argument('--replace', action='store_true')
     ap.add_argument('--pictures', choices=MODES, default='balanced')
+    ap.add_argument('--speed', choices=list(SPEEDS), default='standard',
+                    help='standard (default, fast high quality), fast (lowest CPU for laptops/phones), max (Zstd 19 exhaustive)')
     ap.add_argument('--sound', choices=['auto', 'keep', 'balanced', 'small'], default='auto')
     ap.add_argument('--key', default=None, metavar='HEX32', help='32-hex MV/MZ encryption key when System.json is missing or encrypted')
     ap.add_argument('--full-size', action='store_true')
@@ -1425,7 +1887,7 @@ def main():
     ap.add_argument('--no-saves', action='store_true', help='leave out saved games lying in the game folder')
     ap.add_argument('--loose-files', action='store_true', help='for HardRPG 0.8 test builds that read only pictures and data of MV and MZ games from the container')
     ap.add_argument('--estimate', type=int, metavar='N')
-    ap.add_argument('--jobs', type=int, default=4)
+    ap.add_argument('--jobs', type=int, default=max(1, os.cpu_count() or 4))
     a = ap.parse_args()
     if a.pictures == 'lossless':
         a.full_size = True

@@ -2,6 +2,10 @@
 :root { --ruby: #e0233f; --line: #2b2b2f; --row: #1d1d20; --muted: #a9a9ad; --soft: #d0d0d4; }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+.sr-file { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.speed-bar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin-top: 12px; font-size: 14px; color: var(--soft); max-width: 100%; }
+.speed-bar label { display: flex; align-items: center; gap: 8px; max-width: 100%; min-width: 0; }
+.speed-bar select { background: var(--row); color: #fff; border: 1px solid #444; border-radius: 6px; padding: 6px 10px; min-height: 36px; font-size: 14px; max-width: 100%; min-width: 0; }
 html { scrollbar-gutter: stable; }
 body { margin: 0; min-height: 100vh; background: linear-gradient(#2c0610, #0b0506 150px, #070707 320px) no-repeat #070707; color: #fff;
   font: 16px/1.45 "Liberation Sans", Arial, Helvetica, sans-serif; }

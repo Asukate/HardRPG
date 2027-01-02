@@ -11,9 +11,17 @@ export class Store {
     try {
       const root = await (await navigator.storage.getDirectory()).getDirectoryHandle(FOLDER, { create: true }), name = crypto.randomUUID();
       // What an earlier visit left behind goes away, unless another tab is still using it.
-      await new Promise((ok, bad) => { navigator.locks.request(FOLDER + name, () => { ok(); return new Promise(() => {}); }).catch(bad); });
-      for await (const old of root.keys()) if (old !== name)
-        await navigator.locks.request(FOLDER + old, { ifAvailable: true }, lock => lock && root.removeEntry(old, { recursive: true })).catch(() => {});
+      // Safari 15-16 supports OPFS createSyncAccessHandle but lacks FileSystemDirectoryHandle.keys():
+      // guard cleanup so older iPhones keep full OPFS disk storage instead of falling back to 300 MB RAM.
+      if (navigator.locks) {
+        await new Promise((ok, bad) => { navigator.locks.request(FOLDER + name, () => { ok(); return new Promise(() => {}); }).catch(bad); });
+        try {
+          if (typeof root.keys === 'function') {
+            for await (const old of root.keys()) if (old !== name)
+              await navigator.locks.request(FOLDER + old, { ifAvailable: true }, lock => lock && root.removeEntry(old, { recursive: true })).catch(() => {});
+          }
+        } catch { /* iOS Safari < 17 has no async directory iterator */ }
+      }
       s.dir = await root.getDirectoryHandle(name, { create: true });
       s.worker = new Worker(new URL('store-worker.js', import.meta.url), { type: 'module' });
       s.worker.onmessage = ({ data }) => { const [ok, bad] = s.waiting.get(data.id); s.waiting.delete(data.id); data.error ? bad(Object.assign(new Error(data.error.message), { name: data.error.name })) : ok(data.result); };

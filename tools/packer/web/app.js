@@ -12,7 +12,8 @@ import { readZip } from './zip.js';
 const $ = id => document.getElementById(id);
 if ($('packerVersion')) $('packerVersion').textContent = 'Game Packer v' + PACKER_VERSION;
 // iPads call themselves Macintosh, but a Mac has no touch screen.
-const phone = /Android|iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const phone = /Android/.test(navigator.userAgent) || ios;
 // A phone gets a ZIP even when it could write folders: one file is easier to send to the Vita.
 // Browsers on Windows refuse to write .ini and .dll files into a folder, and every XP, VX and VX Ace game has a Game.ini (#140).
 let canPick = !phone && typeof window.showDirectoryPicker === 'function';
@@ -20,9 +21,17 @@ let canWrite = canPick && !!navigator.locks && !!crypto.randomUUID && !/Windows/
 const openStore = () => Store.open(phone ? 3e8 : 1e9, phone ? 4e9 : Infinity);
 const store = canWrite ? null : openStore();
 const cores = navigator.hardwareConcurrency || 4;
-// Half of the processor, so that the computer stays usable. ?workers=N for tests.
-const workers = Math.max(1, Math.min(phone ? 2 : 8, Math.floor(Number(new URLSearchParams(location.search).get('workers')) || cores / 2)));
-const ahead = (phone ? 48 : 192) << 20;
+const forcedWorkers = Number(new URLSearchParams(location.search).get('workers')) || 0;
+function calcWorkers(mode = 'half') {
+  if (forcedWorkers > 0) return Math.max(1, Math.min(16, Math.floor(forcedWorkers)));
+  if (ios) return 1; // Keep iOS Safari safely below its ~300-500 MB per-tab Jetsam ceiling
+  if (phone) return Math.min(2, Math.max(1, Math.floor(cores / 2)));
+  if (mode === 'most') return Math.max(1, Math.min(16, Math.max(cores - 1, Math.round(cores * 0.75))));
+  if (mode === 'low') return Math.max(1, Math.min(4, Math.floor(cores / 4)));
+  return Math.max(1, Math.min(12, Math.floor(cores / 2)));
+}
+let workers = calcWorkers('half');
+const ahead = (ios ? 16 : phone ? 48 : 192) << 20;
 const KINDS = [['picture', 'Pictures'], ['sound', 'Music and sounds'], ['video', 'Videos'], ['data', 'Data and scripts'], ['other', 'Other files'], ['drop', 'Not needed on the Vita']];
 const NAMES = { picture: 'Pictures', sound: 'Music and sounds', video: 'Videos', data: 'Data and scripts', fonts: 'Fonts', other: 'Other files' };
 const engineName = engine => engine === 'WolfRPG' ? 'WOLF RPG Editor' : engine === 'Dante 98' ? 'Dante 98 (OpenDT)' : `RPG Maker ${engine}`;
@@ -93,7 +102,11 @@ document.body.classList.toggle('phone', phone);
 if (phone) {
   $('pickZip').classList.add('main'); $('pick').classList.remove('main');
   $('pick').before($('pickZip'));
-  $('pick').hidden = !('webkitdirectory' in $('files'));
+  // iOS Safari reports 'webkitdirectory' in input as true, yet cannot pick folders.
+  $('pick').hidden = ios || !('webkitdirectory' in $('files'));
+  // Some iOS Files / iCloud Drive providers gray out .zip when accept specifies MIME types; readZip validates magic bytes.
+  if (ios) $('zips').removeAttribute('accept');
+  if ($('cpuWrap')) $('cpuWrap').hidden = true;
   $('add').hidden = true; $('addZip').textContent = 'Add games';
   $('how').textContent = 'Choose the ZIP of a game. Check the estimated sizes before packing a new ZIP. Your file stays as it is, and nothing is uploaded.';
 }
@@ -306,11 +319,7 @@ async function look(g) {
   $('pack').textContent = !canWrite ? 'Pack into a ZIP' : queue.chosen ? 'Start' : 'Choose where to save';
   $('needOne').textContent = !alone ? '' : canWrite ? `Have about ${size(g.before)} free. The copy goes to a new folder named “${PARENT}”.` : `Have about ${size(g.before)} free. Keep this page open and the screen on.`;
   document.querySelector(`[name=gameLevel][value=${queue.levelOf(g)}]`).checked = true;
-  $('savingHint').textContent = 'Savings vary by game. Estimates use a sample of the files.' +
-    (game.isWeb && game.inside.length > 1 ? ' Packing groups many files into fewer, larger ones. This can speed up copying even if the size barely changes.' : '');
-  if (game.danteDisk) {
-    $('savingHint').textContent = `The chart shows the extracted files. ${g.cardHint} OpenDT also extracts the game on first launch if you keep the disk image.`;
-  }
+  $('savingHint').textContent = baseSavingHint(g, game);
   $('encryptedHint').hidden = true;
   showCustom();
   $('compare').hidden = true;
@@ -318,6 +327,31 @@ async function look(g) {
   for (const k of LEVELS) $('size-' + k).replaceChildren('…', el('small', {}, ' estimating'));
   show('game');
   await runEstimates(g, game, mine);
+}
+function baseSavingHint(g, game) {
+  const deep = game.loose.filter(f => f.path.split('/').length > 10).length;
+  const deepNote = deep ? ` Warning: ${many(deep, 'loose file sits', 'loose files sit')} more than 9 folders deep, which can fail to open on a Vita.` : '';
+  const vids = game.loose.filter(f => kindOf(f.path) === 'video');
+  const vidBytes = vids.reduce((n, f) => n + f.size, 0);
+  const vidNote = (game.isWeb || game.isRgss) && vidBytes >= 10e6 ?
+    ` Includes ${size(vidBytes)} of video (${many(vids.length, 'file', 'files')}); run the native PC packer (hrpack.py) with FFmpeg to convert eligible movies to Vita-ready H.264 MP4.` : '';
+  if (game.danteDisk)
+    return `The chart shows the extracted files. ${g.cardHint} OpenDT also extracts the game on first launch if you keep the disk image.${deepNote}`;
+  return 'Savings vary by game. Estimates use a sample of the files.' +
+    (game.inside.length > 1 ? ' Packing groups many files into fewer, larger ones. This can speed up copying even if the size barely changes.' : '') + vidNote + deepNote;
+}
+function updateCardHint(g, game, r) {
+  const base = baseSavingHint(g, game);
+  if (game.danteDisk || !r || !r.cardBefore || !r.cardAfter) { $('savingHint').textContent = base; return; }
+  const logicalDiff = Math.abs(r.cardAfter - r.after);
+  const clusterGain = (r.cardBefore - r.cardAfter) - (g.before - r.after);
+  if (r.cardAfter > r.cardBefore) {
+    $('savingHint').textContent = `${base} On a 64 KiB memory card: about ${size(r.cardBefore)} before, about ${size(r.cardAfter)} after (small files occupy whole 64 KiB blocks).`;
+  } else if (logicalDiff >= 1e6 && logicalDiff > r.after * 0.05 || clusterGain >= 5e6) {
+    $('savingHint').textContent = `${base} On a 64 KiB memory card: about ${size(r.cardBefore)} before, about ${size(r.cardAfter)} after.`;
+  } else {
+    $('savingHint').textContent = base;
+  }
 }
 let measured;
 function showCustom() {
@@ -336,6 +370,7 @@ function showCustom() {
   viewing.estimates.custom = r.after;
   viewing.fileCounts.custom = r.filesAfter;
   displayEstimate(viewing, 'custom', r);
+  updateCardHint(viewing, viewing.game, level() === 'custom' ? r : measured[level()]);
 }
 function displayEstimate(g, k, r) {
   $('size-' + k).replaceChildren(`about ${size(r.after)}`, el('small', {}, ` ${saved(g.before, r.after)} · ${time(r.seconds * 1.3)}`),
@@ -362,7 +397,7 @@ async function runEstimates(g, game, mine) {
     if (mine !== run) return started.stop(new Error('closed'));
     pool = started;
     for (const k of LEVELS) {
-      const r = estimates[k] = await estimate(game, pool, k);
+      const r = estimates[k] = await estimate(game, pool, k, 24, true, queue.packSpeed);
       if (mine !== run) return;
       g.estimates[k] = r.after;
       g.fileCounts[k] = r.filesAfter;
@@ -522,6 +557,15 @@ $('start').onclick = start;
 $('place').onclick = async () => { say(); try { await place(); changed(null); } catch (e) { if (e.name !== 'AbortError') say(explain(e, 'write')); } };
 $('pause').onclick = () => { queue.paused ? queue.resume() : queue.pause(); };
 for (const r of document.querySelectorAll('[name=level]')) r.onchange = () => { queue.level = r.value; changed(null); };
+if ($('packSpeed')) $('packSpeed').onchange = () => {
+  queue.packSpeed = $('packSpeed').value;
+  stopEstimates();
+  for (const g of queue.games) if (pending(g)) { g.estimates = {}; g.fileCounts = {}; g.estimateError = false; }
+  changed(null);
+};
+if ($('cpuUsage')) $('cpuUsage').onchange = () => {
+  workers = queue.workers = calcWorkers($('cpuUsage').value);
+};
 $('clear').onclick = () => { for (const g of queue.games.filter(g => ['done', 'skipped', 'failed'].includes(g.state) && !g.zip)) queue.remove(g); if (!queue.games.length) { say(); show('choose'); } else $('queueTitle').focus(); };
 // The first click asks, a second one within five seconds does it.
 function twice(button, question, act) {
@@ -575,7 +619,7 @@ async function estimateNext() {
     for (const k of choices) {
       if (job !== estimator) return;
       if (g.estimates[k] != null) continue;
-      const result = await estimate(game, job.pool, k, 24, false);
+      const result = await estimate(game, job.pool, k, 24, false, queue.packSpeed);
       if (job !== estimator) return;
       g.estimates[k] = result.after;
       g.fileCounts[k] = result.filesAfter;

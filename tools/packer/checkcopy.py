@@ -53,14 +53,18 @@ def check(packer, copy, changed=(), reader=None):
                 seen['pictures, packed'] += 1
                 if not a or a != b:
                     bad.append(f'{rel}: {a} became {b}')
-            elif packer.a.sound == 'small' and Path(rel).suffix.lower() in hrpack.SOUNDS:
+            elif packer.a.sound in ('balanced', 'small') and Path(rel).suffix.lower() in hrpack.SOUNDS:
                 seen['sounds, smaller'] += 1
+            elif packer.is_minifiable_json(rel) and now == hrpack.minify_json(was):
+                seen['minified JSON'] += 1
+            elif Path(rel).suffix.lower() == '.ttf' and now == hrpack.optimize_font(was, strip_hinting=bool(g.www)):
+                seen['trimmed font'] += 1
             else:
                 bad.append(f'{rel}: other contents')
             if reader and local and not inside and now and '\t' not in local:
                 p = Path(t, str(len(listed)))
                 p.write_bytes(now)
-                listed.append(f'{local}\t{p}\n')
+                listed.append(f'{local}\t{p}\t{len(was)}\n')
         if listed:
             Path(t, 'list').write_text(''.join(listed))
             r = subprocess.run([reader, home, 'files', Path(t, 'list')], capture_output=True, text=True)

@@ -699,3 +699,339 @@ export async function containerIndex(blob) {
   for (let i = 0; i < n; ++i) out.set(d.getBigUint64(24 + 20 * i, true), [8, 12, 16].map(o => d.getUint32(24 + 20 * i + o, true)));
   return out;
 }
+
+// ---- Phase 1 offline optimizations (identical rules to hrpack.py) ----
+const MAP_DATA_RE = /^map(\d+)\./;
+function containerRank(rel) {
+  const low = rel.toLowerCase();
+  if (low.startsWith('js/')) return [0, 0, 0];
+  if (low.startsWith('data/')) {
+    const name = low.slice(5), m = MAP_DATA_RE.exec(name);
+    if (m) return [2, parseInt(m[1], 10), 0];
+    if (name.startsWith('system') || name.startsWith('scripts') || name.startsWith('mapinfos')) return [0, 1, 0];
+    return [0, 2, 0];
+  }
+  if (low.startsWith('img/system/') || low.startsWith('graphics/system/') || low.startsWith('graphics/windowskins/') || low.startsWith('graphics/icons/')) return [1, 0, 0];
+  if (low.startsWith('img/faces/') || low.startsWith('graphics/faces/')) return [1, 1, 0];
+  if (low.startsWith('img/characters/') || low.startsWith('graphics/characters/')) return [1, 2, 0];
+  if (low.startsWith('img/tilesets/') || low.startsWith('graphics/tilesets/') || low.startsWith('graphics/autotiles/')) return [1, 3, 0];
+  if (low.startsWith('audio/se/')) return [1, 4, 0];
+  if (low.startsWith('img/') || low.startsWith('graphics/')) return [3, 0, 0];
+  if (low.startsWith('audio/me/')) return [4, 0, 0];
+  if (low.startsWith('audio/bgs/')) return [4, 1, 0];
+  if (low.startsWith('audio/bgm/')) return [4, 2, 0];
+  if (low.startsWith('audio/')) return [4, 3, 0];
+  return [3, 1, 0];
+}
+export function containerOrder(a, b) {
+  const ra = containerRank(a), rb = containerRank(b);
+  for (let i = 0; i < 3; ++i) if (ra[i] !== rb[i]) return ra[i] - rb[i];
+  return byName(a, b);
+}
+
+// Pure lexical whitespace removal outside JSON strings. Preserves numbers, key order, escapes, and BOM verbatim.
+export function minifyJson(data) {
+  if (!data || !data.length || data.length > 256 * 2 ** 20) return null;
+  const start = data.length >= 3 && data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? 3 : 0;
+  try { JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(start ? data.subarray(3) : data)); } catch { return null; }
+  const out = new Uint8Array(data.length);
+  let w = 0;
+  if (start) { out.set(data.subarray(0, 3), 0); w = 3; }
+  let inStr = false, esc = false;
+  for (let i = start; i < data.length; ++i) {
+    const c = data[i];
+    if (inStr) {
+      out[w++] = c;
+      if (esc) esc = false;
+      else if (c === 92) esc = true;
+      else if (c === 34) inStr = false;
+    } else if (c === 34) {
+      inStr = true;
+      out[w++] = c;
+    } else if (c !== 32 && c !== 9 && c !== 10 && c !== 13) {
+      out[w++] = c;
+    }
+  }
+  if (inStr || w >= data.length) return null;
+  return out.subarray(0, w);
+}
+
+const FONT_DROP_ALWAYS = new Set([
+  'DSIG', 'FFTM', 'PfEd', 'EBDT', 'EBLC', 'EBSC', 'CBDT', 'CBLC',
+  'bdat', 'bloc', 'sbix', 'mort', 'morx', 'meta',
+]);
+const FONT_DROP_HINT = new Set([
+  'fpgm', 'prep', 'cvt ', 'VDMX', 'hdmx', 'LTSH', 'PCLT', 'feat',
+  'JSTF', 'BASE', 'GDEF', 'GSUB', 'GPOS', 'vhea', 'vmtx', 'VORG', 'gasp',
+]);
+
+function sfntChecksum(buf) {
+  let sum = 0;
+  const full = buf.length & ~3;
+  for (let i = 0; i < full; i += 4)
+    sum = (sum + (((buf[i] << 24) | (buf[i + 1] << 16) | (buf[i + 2] << 8) | buf[i + 3]) >>> 0)) >>> 0;
+  if (full < buf.length) {
+    let tail = 0;
+    for (let i = 0; i < buf.length - full; ++i) tail |= buf[full + i] << (24 - 8 * i);
+    sum = (sum + (tail >>> 0)) >>> 0;
+  }
+  return sum;
+}
+
+function cmapUsedGlyphs(cmap, numGlyphs) {
+  const n = cmap.length;
+  if (n < 4) return [null, false];
+  const dv = new DataView(cmap.buffer, cmap.byteOffset, n);
+  const numSub = dv.getUint16(2, false);
+  if (4 + numSub * 8 > n) return [null, false];
+  const used = new Uint8Array(numGlyphs);
+  used[0] = 1;
+  let allSupported = true;
+  for (let i = 0; i < numSub; ++i) {
+    const subOff = dv.getUint32(4 + i * 8 + 4, false);
+    if (subOff + 2 > n) return [null, false];
+    const fmt = dv.getUint16(subOff, false);
+    if (fmt === 0) {
+      if (subOff + 262 > n) return [null, false];
+      for (let k = 0; k < 256; ++k) {
+        const g = cmap[subOff + 6 + k];
+        if (g < numGlyphs) used[g] = 1;
+      }
+    } else if (fmt === 4) {
+      if (subOff + 14 > n) return [null, false];
+      const segX2 = dv.getUint16(subOff + 6, false);
+      if (segX2 & 1) return [null, false];
+      const segCnt = segX2 >>> 1;
+      const endOff = subOff + 14, startOff = endOff + segX2 + 2;
+      const deltaOff = startOff + segX2, rangeOff = deltaOff + segX2;
+      if (rangeOff + segX2 > n) return [null, false];
+      for (let s = 0; s < segCnt; ++s) {
+        const endC = dv.getUint16(endOff + 2 * s, false);
+        const startC = dv.getUint16(startOff + 2 * s, false);
+        if (startC > endC) return [null, false];
+        if (startC === 0xffff && endC === 0xffff) continue;
+        const delta = dv.getUint16(deltaOff + 2 * s, false);
+        const ro = dv.getUint16(rangeOff + 2 * s, false);
+        if (ro === 0) {
+          for (let cp = startC; cp <= endC; ++cp) {
+            const g = (cp + delta) & 0xffff;
+            if (g < numGlyphs) used[g] = 1;
+          }
+        } else {
+          const base = rangeOff + 2 * s + ro;
+          if (base + 2 * (endC - startC + 1) > n) return [null, false];
+          for (let k = 0; k <= endC - startC; ++k) {
+            let g = dv.getUint16(base + 2 * k, false);
+            if (g) {
+              g = (g + delta) & 0xffff;
+              if (g < numGlyphs) used[g] = 1;
+            }
+          }
+        }
+      }
+    } else if (fmt === 6) {
+      if (subOff + 10 > n) return [null, false];
+      const cnt = dv.getUint16(subOff + 8, false);
+      if (subOff + 10 + 2 * cnt > n) return [null, false];
+      for (let k = 0; k < cnt; ++k) {
+        const g = dv.getUint16(subOff + 10 + 2 * k, false);
+        if (g < numGlyphs) used[g] = 1;
+      }
+    } else if (fmt === 12) {
+      if (subOff + 16 > n) return [null, false];
+      const ng = dv.getUint32(subOff + 12, false);
+      if (subOff + 16 + 12 * ng > n) return [null, false];
+      for (let k = 0; k < ng; ++k) {
+        const p = subOff + 16 + 12 * k;
+        const sc = dv.getUint32(p, false), ec = dv.getUint32(p + 4, false), sg = dv.getUint32(p + 8, false);
+        if (sc > ec) return [null, false];
+        const endG = Math.min(numGlyphs, sg + (ec - sc) + 1);
+        for (let g = sg; g < endG; ++g) used[g] = 1;
+      }
+    } else if (fmt === 13) {
+      if (subOff + 16 > n) return [null, false];
+      const ng = dv.getUint32(subOff + 12, false);
+      if (subOff + 16 + 12 * ng > n) return [null, false];
+      for (let k = 0; k < ng; ++k) {
+        const p = subOff + 16 + 12 * k;
+        const sc = dv.getUint32(p, false), ec = dv.getUint32(p + 4, false), g = dv.getUint32(p + 8, false);
+        if (sc > ec) return [null, false];
+        if (g < numGlyphs) used[g] = 1;
+      }
+    } else if (fmt === 14) {
+      if (subOff + 10 > n) return [null, false];
+      const nrec = dv.getUint32(subOff + 6, false);
+      if (subOff + 10 + 11 * nrec > n) return [null, false];
+      for (let k = 0; k < nrec; ++k) {
+        const ndOff = dv.getUint32(subOff + 10 + 11 * k + 7, false);
+        if (ndOff) {
+          const p = subOff + ndOff;
+          if (p + 4 > n) return [null, false];
+          const nmap = dv.getUint32(p, false);
+          if (p + 4 + 5 * nmap > n) return [null, false];
+          for (let m = 0; m < nmap; ++m) {
+            const g = dv.getUint16(p + 4 + 5 * m + 3, false);
+            if (g < numGlyphs) used[g] = 1;
+          }
+        }
+      }
+    } else {
+      allSupported = false;
+    }
+  }
+  return [used, allSupported];
+}
+
+// Losslessly strips unused SFNT tables (and for MV/MZ stb_truetype, per-glyph hinting + unmapped glyphs).
+export function optimizeFont(data, stripHinting = false) {
+  const n = data.length;
+  if (n < 12) return null;
+  const dv = new DataView(data.buffer, data.byteOffset, n);
+  const sfnt = dv.getUint32(0, false), ntab = dv.getUint16(4, false);
+  if ((sfnt !== 0x00010000 && sfnt !== 0x74727565) || ntab < 4 || ntab > 256 || 12 + ntab * 16 > n) return null;
+  const tables = new Map();
+  for (let i = 0; i < ntab; ++i) {
+    const rec = 12 + i * 16;
+    const tag = String.fromCharCode(data[rec], data[rec + 1], data[rec + 2], data[rec + 3]);
+    const off = dv.getUint32(rec + 8, false), length = dv.getUint32(rec + 12, false);
+    if (tables.has(tag) || off + length > n) return null;
+    tables.set(tag, data.subarray(off, off + length));
+  }
+  for (const req of ['head', 'hhea', 'maxp', 'cmap', 'loca', 'glyf']) if (!tables.has(req)) return null;
+  const head = tables.get('head'), maxp = tables.get('maxp');
+  if (head.length < 54 || maxp.length < 6) return null;
+  const headDv = new DataView(head.buffer, head.byteOffset, head.length);
+  const maxpDv = new DataView(maxp.buffer, maxp.byteOffset, maxp.length);
+  const numGlyphs = maxpDv.getUint16(4, false), idxFmt = headDv.getInt16(50, false);
+  if (numGlyphs === 0 || (idxFmt !== 0 && idxFmt !== 1)) return null;
+
+  const kept = new Map();
+  for (const [tag, body] of tables)
+    if (!FONT_DROP_ALWAYS.has(tag) && (!stripHinting || !FONT_DROP_HINT.has(tag))) kept.set(tag, body);
+
+  if (stripHinting) {
+    const loca = kept.get('loca'), glyf = kept.get('glyf');
+    const locaDv = new DataView(loca.buffer, loca.byteOffset, loca.length);
+    const glyfDv = new DataView(glyf.buffer, glyf.byteOffset, glyf.length);
+    const offs = new Uint32Array(numGlyphs + 1);
+    if (idxFmt === 0) {
+      if (loca.length < (numGlyphs + 1) * 2) return null;
+      for (let i = 0; i <= numGlyphs; ++i) offs[i] = locaDv.getUint16(2 * i, false) * 2;
+    } else {
+      if (loca.length < (numGlyphs + 1) * 4) return null;
+      for (let i = 0; i <= numGlyphs; ++i) offs[i] = locaDv.getUint32(4 * i, false);
+    }
+    for (let i = 0; i < numGlyphs; ++i) if (offs[i] > offs[i + 1]) return null;
+    if (offs[numGlyphs] > glyf.length) return null;
+
+    let [used, allCmap] = cmapUsedGlyphs(kept.get('cmap'), numGlyphs);
+    if (!used) allCmap = false;
+    if (allCmap) {
+      const queue = [];
+      for (let gid = 0; gid < numGlyphs; ++gid) if (used[gid]) queue.push(gid);
+      for (let qi = 0; qi < queue.length; ++qi) {
+        const gid = queue[qi], g0 = offs[gid], g1 = offs[gid + 1];
+        if (g1 - g0 < 10 || glyfDv.getInt16(g0, false) >= 0) continue;
+        let pos = g0 + 10;
+        for (;;) {
+          if (pos + 4 > g1) return null;
+          const flags = glyfDv.getUint16(pos, false), cgid = glyfDv.getUint16(pos + 2, false);
+          const rec = 4 + ((flags & 1) ? 4 : 2) + ((flags & 8) ? 2 : (flags & 64) ? 4 : (flags & 128) ? 8 : 0);
+          if (pos + rec > g1) return null;
+          if (cgid < numGlyphs && !used[cgid]) { used[cgid] = 1; queue.push(cgid); }
+          pos += rec;
+          if (!(flags & 0x0020)) break;
+        }
+      }
+    }
+
+    const newGlyf = new Uint8Array(glyf.length + numGlyphs * 4);
+    const newOffs = new Uint32Array(numGlyphs + 1);
+    let gw = 0;
+    for (let gid = 0; gid < numGlyphs; ++gid) {
+      newOffs[gid] = gw;
+      const g0 = offs[gid], g1 = offs[gid + 1];
+      if (g0 === g1 || (allCmap && !used[gid])) continue;
+      if (g1 - g0 < 10) return null;
+      const nc = glyfDv.getInt16(g0, false);
+      if (nc >= 0) {
+        const endPtsEnd = g0 + 10 + 2 * nc;
+        if (endPtsEnd + 2 > g1) return null;
+        const ilen = glyfDv.getUint16(endPtsEnd, false);
+        if (endPtsEnd + 2 + ilen > g1) return null;
+        newGlyf.set(glyf.subarray(g0, endPtsEnd), gw); gw += endPtsEnd - g0;
+        newGlyf[gw++] = 0; newGlyf[gw++] = 0;
+        const restStart = endPtsEnd + 2 + ilen;
+        newGlyf.set(glyf.subarray(restStart, g1), gw); gw += g1 - restStart;
+      } else {
+        newGlyf.set(glyf.subarray(g0, g0 + 10), gw); gw += 10;
+        let pos = g0 + 10;
+        for (;;) {
+          if (pos + 4 > g1) return null;
+          const flags = glyfDv.getUint16(pos, false), cgid = glyfDv.getUint16(pos + 2, false);
+          const rec = 4 + ((flags & 1) ? 4 : 2) + ((flags & 8) ? 2 : (flags & 64) ? 4 : (flags & 128) ? 8 : 0);
+          if (pos + rec > g1) return null;
+          const nf = flags & ~0x0100;
+          newGlyf[gw++] = nf >>> 8; newGlyf[gw++] = nf & 255;
+          newGlyf[gw++] = cgid >>> 8; newGlyf[gw++] = cgid & 255;
+          newGlyf.set(glyf.subarray(pos + 4, pos + rec), gw); gw += rec - 4;
+          pos += rec;
+          if (!(flags & 0x0020)) break;
+        }
+      }
+      const pad = (-gw) & 3;
+      gw += pad;
+    }
+    newOffs[numGlyphs] = gw;
+
+    const newIdxFmt = (gw <= 0x1fffc && (gw & 1) === 0) ? 0 : 1;
+    const newLoca = new Uint8Array((numGlyphs + 1) * (newIdxFmt === 0 ? 2 : 4));
+    const nlDv = new DataView(newLoca.buffer);
+    if (newIdxFmt === 0) for (let i = 0; i <= numGlyphs; ++i) nlDv.setUint16(2 * i, newOffs[i] >>> 1, false);
+    else for (let i = 0; i <= numGlyphs; ++i) nlDv.setUint32(4 * i, newOffs[i], false);
+
+    const newHead = head.slice();
+    new DataView(newHead.buffer).setInt16(50, newIdxFmt, false);
+    kept.set('head', newHead);
+    kept.set('glyf', newGlyf.subarray(0, gw));
+    kept.set('loca', newLoca);
+    if (maxp.length >= 32 && maxpDv.getUint32(0, false) === 0x00010000) {
+      const newMaxp = maxp.slice(), mdv = new DataView(newMaxp.buffer);
+      mdv.setUint16(14, 2, false);
+      for (let off = 16; off <= 26; off += 2) mdv.setUint16(off, 0, false);
+      kept.set('maxp', newMaxp);
+    }
+  }
+
+  const hmut = kept.get('head').slice();
+  hmut[8] = hmut[9] = hmut[10] = hmut[11] = 0;
+  kept.set('head', hmut);
+
+  const tags = [...kept.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  const k = tags.length;
+  let sr = 1, es = 0;
+  while (sr * 2 <= k) { sr *= 2; ++es; }
+  let totalSize = 12 + k * 16;
+  for (const tag of tags) totalSize += (kept.get(tag).length + 3) & ~3;
+  if (totalSize + 4096 > n) return null;
+
+  const out = new Uint8Array(totalSize), odv = new DataView(out.buffer);
+  odv.setUint32(0, sfnt, false);
+  odv.setUint16(4, k, false);
+  odv.setUint16(6, sr * 16, false);
+  odv.setUint16(8, es, false);
+  odv.setUint16(10, (k - sr) * 16, false);
+  let bodyOff = 12 + k * 16, headFileOff = 0;
+  for (let i = 0; i < k; ++i) {
+    const tag = tags[i], body = kept.get(tag), rec = 12 + i * 16;
+    for (let j = 0; j < 4; ++j) out[rec + j] = tag.charCodeAt(j);
+    odv.setUint32(rec + 4, sfntChecksum(body), false);
+    odv.setUint32(rec + 8, bodyOff, false);
+    odv.setUint32(rec + 12, body.length, false);
+    if (tag === 'head') headFileOff = bodyOff;
+    out.set(body, bodyOff);
+    bodyOff += (body.length + 3) & ~3;
+  }
+  odv.setUint32(headFileOff + 8, (0xb1b0afba - sfntChecksum(out)) >>> 0, false);
+  return out;
+}

@@ -1,9 +1,11 @@
 // Runs the workers: estimate, pack, and the check of the finished copy.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
-import { VOLUME, ContainerWriter, DxaWriter, dxaMembers, RgssWriter, byName, bytesOf, containerIndex, fnv, rgssMembers, sha } from './formats.js';
+import { wasmUrl } from './codec.js';
+import { VOLUME, ContainerWriter, DxaWriter, dxaMembers, RgssWriter, byName, bytesOf, containerIndex, containerOrder, fnv, rgssMembers, sha } from './formats.js';
+import { bfsOrderRanks, buildMvManifest } from './manifest.js';
 import { BIG, suffix } from './rules.js';
 
-
+export const SPEEDS = { standard: { code: 0, zstd: 11 }, fast: { code: 1, zstd: 5 }, max: { code: 2, zstd: 19 } };
 export const PACKER_VERSION = '1.1.0';
 
 export class Pool {
@@ -12,10 +14,10 @@ export class Pool {
     const p = new Pool();
     let module;
     try {
-      const response = await fetch(new URL('codec.wasm', import.meta.url));
+      const response = await fetch(wasmUrl());
       if (!response.ok) throw new Error(response.status);
       module = await WebAssembly.compile(await response.arrayBuffer());
-    } catch { throw new Error('Could not load the packer codec. Check the connection and WebAssembly support, then reload.'); }
+    } catch (e) { throw new Error(`Could not load the packer codec (${e?.message || 'unknown'}). Check the connection and WebAssembly support, then reload.`); }
     Object.assign(p, { ahead, held: 0, rested: 0, idle: [], queue: [], waiting: new Map(), id: 0, count, workers: [] });
     try {
       await Promise.all(Array.from({ length: count }, () => new Promise((ok, bad) => {
@@ -165,18 +167,44 @@ export async function verifyLarge(file, chunks, signal) {
   return at === file.size;
 }
 
+const cardRound = n => Math.ceil(n / 65536) * 65536;
+const groupOf = (f, t, inside) => f.size > BIG ? 'rest' : t.picture ? 'picture' : t.music ? 'music' :
+  t.optimizeFont ? 'fonts' : (t.minifyJson || (inside.has(f) && !t.raw)) ? 'data' : 'rest';
+
+function estimateCardAfter(game, level, ratios, volumeBytes) {
+  const inside = new Set(game.inside || []);
+  let bytes = 65536; // hardrpg-packed.json
+  for (const f of game.loose || []) {
+    const t = game.task(f, level), r = ratios[groupOf(f, t, inside)] ?? 1;
+    bytes += cardRound(Math.round(f.size * r));
+  }
+  for (const a of game.archives || []) {
+    let est = 0;
+    for (const f of a.items || []) {
+      const t = game.task(f, level), r = ratios[groupOf(f, t, inside)] ?? 1;
+      est += f.size * r;
+    }
+    bytes += cardRound(Math.max(1, Math.round(est)));
+  }
+  if (inside.size) {
+    bytes += cardRound(24 + 20 * inside.size + 4096); // hardrpg.pak
+    const totalVol = Math.max(1, Math.round(volumeBytes + 16 + 4 * inside.size));
+    const full = Math.floor(totalVol / VOLUME), rem = totalVol % VOLUME;
+    bytes += full * VOLUME + (rem ? cardRound(rem) : 0);
+  }
+  return bytes;
+}
+
 // Converts a random sample, larger files more often, so that the mean saving is right on average.
-export async function estimate(game, pool, level, count = 24, previews = true) {
+export async function estimate(game, pool, level, count = 24, previews = true, packSpeed = 'standard') {
+  const sp = SPEEDS[packSpeed] || SPEEDS.standard;
   if (level !== 'lossless') await findZoomed(game, pool);
   let seed = 1;
   const random = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
-  const inside = new Set(game.inside), groups = { picture: [], music: [], data: [], rest: [] };
-  for (const f of game.items) {
-    const t = game.task(f, level);
-    groups[f.size > BIG ? 'rest' : t.picture ? 'picture' : t.music ? 'music' : inside.has(f) && !t.raw ? 'data' : 'rest'].push(f);
-  }
+  const inside = new Set(game.inside), groups = { picture: [], music: [], data: [], fonts: [], rest: [] };
+  for (const f of game.items) groups[groupOf(f, game.task(f, level), inside)].push(f);
   let after = 0, ms = 0, volumeBytes = 0;
-  const samples = [];
+  const samples = [], ratios = { picture: 1, music: 1, data: 1, fonts: 1, rest: 1 };
   let audio = { bytes: 0, contained: 0, seconds: 0 };
   let lockedPictures = false;
   for (const [name, g] of Object.entries(groups)) {
@@ -197,7 +225,7 @@ export async function estimate(game, pool, level, count = 24, previews = true) {
     }
     let n = 0, ratio = 0, cost = 0;
     await parallel([...pick], pool.count, async ([f, times]) => {
-      const r = await pool.run({ ...game.task(f, level), file: await f.file(), container: inside.has(f) });
+      const r = await pool.run({ ...game.task(f, level), file: await f.file(), container: inside.has(f), speed: sp.code, zstdLevel: sp.zstd });
       if (r.lockedPicture) lockedPictures = true;
       n += times;
       ratio += times * (r.data ? r.data.length : r.size) / Math.max(1, f.size);
@@ -205,13 +233,17 @@ export async function estimate(game, pool, level, count = 24, previews = true) {
       if (previews && name === 'picture' && level !== 'lossless' && !r.same && r.data && r.data.length <= (pool.ahead >> 4) && samples.length < 6)
         samples.push({ f, how: r.how, kind: name, data: r.data });
     }, pool.ahead, ([f]) => f.size);
-    if (name === 'music') audio = { bytes: total * ratio / n, contained: contained * ratio / n, seconds: total * cost / n / 1000 / pool.count };
-    after += total * ratio / n;
-    volumeBytes += contained * ratio / n;
+    const meanRatio = ratio / n;
+    ratios[name] = meanRatio;
+    if (name === 'music') audio = { bytes: total * meanRatio, contained: contained * meanRatio, seconds: total * cost / n / 1000 / pool.count };
+    after += total * meanRatio;
+    volumeBytes += contained * meanRatio;
     ms += total * cost / n;
   }
   const seconds = ms / 1000 / pool.count;
-  return { after, seconds, audio, volumeBytes, samples, lockedPictures, filesAfter: outputCount(game, volumeBytes) };
+  const cardBefore = (game.files || game.items).reduce((n, f) => n + cardRound(f.size), 0);
+  const cardAfter = estimateCardAfter(game, level, ratios, volumeBytes);
+  return { after, seconds, audio, volumeBytes, ratios, cardBefore, cardAfter, samples, lockedPictures, filesAfter: outputCount(game, volumeBytes) };
 }
 
 // Reuse the measured parts of each preset. Changing a checkbox never reads
@@ -219,7 +251,9 @@ export async function estimate(game, pool, level, count = 24, previews = true) {
 export function mixEstimate(game, estimates, custom) {
   const base = estimates[custom.pictures], sound = estimates[custom.sound].audio;
   const bytes = base.volumeBytes - base.audio.contained + sound.contained;
+  const ratios = { ...base.ratios, music: estimates[custom.sound].ratios.music };
   return { after: base.after - base.audio.bytes + sound.bytes, filesAfter: outputCount(game, bytes),
+    cardBefore: base.cardBefore, cardAfter: estimateCardAfter(game, 'custom', ratios, bytes),
     seconds: base.seconds - base.audio.seconds + sound.seconds };
 }
 
@@ -236,7 +270,8 @@ function outputCount(game, volumeBytes) {
 const costOf = (game, f, level) => { const t = game.task(f, level); return f.size * (t.picture || t.audioMode ? 1 : 0.05) + 2000; };
 export const costs = (game, level) => game.items.reduce((n, f) => n + costOf(game, f, level), 0);
 
-export async function pack(game, pool, sink, level, onProgress = () => {}, signal) {
+export async function pack(game, pool, sink, level, onProgress = () => {}, signal, packSpeed = 'standard') {
+  const sp = SPEEDS[packSpeed] || SPEEDS.standard;
   const started = pool.now(), results = new Map(), written = new Map(), known = new Map(), skipped = [];
   await findZoomed(game, pool);
   signal?.throwIfAborted();
@@ -248,7 +283,7 @@ export async function pack(game, pool, sink, level, onProgress = () => {}, signa
     done += cost(f); ++files;
     onProgress({ phase: 'pack', part: done / total, files, of: game.items.length, seconds: (pool.now() - started) / 1000 });
   };
-  const convert = async (f, container) => pool.run({ ...game.task(f, level), file: await f.file(), container });
+  const convert = async (f, container) => pool.run({ ...game.task(f, level), file: await f.file(), container, speed: sp.code, zstdLevel: sp.zstd });
 
   const outPath = (f, r) => {
     if (!r?.newExt) return f.path;
@@ -269,7 +304,7 @@ export async function pack(game, pool, sink, level, onProgress = () => {}, signa
 
   // Files of the same size may be copies of each other: those are compared before they are converted.
   const convertOnce = (list, container) => {
-    const rule = f => { const t = game.task(f, level); return [f.size, suffix(f.path), t.plain, t.isSfx, t.shrink ? t.shrink.known : '-'].join('|'); };
+    const rule = f => { const t = game.task(f, level); return [f.size, suffix(f.path), t.plain, t.isSfx, t.shrink ? t.shrink.known : '-', t.minifyJson, t.optimizeFont].join('|'); };
     const count = new Map();
     for (const f of list) count.set(rule(f), (count.get(rule(f)) || 0) + 1);
     let before = Promise.resolve();
@@ -299,7 +334,33 @@ export async function pack(game, pool, sink, level, onProgress = () => {}, signa
     let n = 0;
     return { write: d => { n += d.length; return f.write(d); }, writeAt: (at, d) => f.writeAt(at, d), close: async () => { written.set(path, n); await f.close(); } };
   };
-  const inside = [...game.inside].sort((a, b) => byName(a.path, b.path));
+  const pfx = game.danteDisk ? '' : game.prefix;
+  let mapManifest = null, manifestBytes = null, manifestSha = null, manifestMaps = 0;
+  let bfsRanks = new Map();
+  if (game.isWeb && game.inside.length) {
+    const byLocal = new Map(game.items.filter(f => f.path.startsWith(pfx)).map(f => [f.path.slice(pfx.length), f]));
+    mapManifest = await buildMvManifest(game, async rel => {
+      const f = byLocal.get(rel);
+      return f ? new Uint8Array(await (await f.file()).arrayBuffer()) : new Uint8Array(0);
+    });
+    if (mapManifest && Object.keys(mapManifest.maps).length) {
+      manifestMaps = Object.keys(mapManifest.maps).length;
+      bfsRanks = bfsOrderRanks(mapManifest);
+      manifestBytes = new TextEncoder().encode(JSON.stringify(mapManifest));
+      manifestSha = await sha(manifestBytes);
+    }
+  }
+  const inside = [...game.inside].sort((a, b) => {
+    const la = a.path.slice(pfx.length), lb = b.path.slice(pfx.length);
+    const ra = bfsRanks.get(la.toLowerCase()), rb = bfsRanks.get(lb.toLowerCase());
+    if (ra && rb) {
+      for (let i = 0; i < 3; ++i) if (ra[i] !== rb[i]) return ra[i] - rb[i];
+      return byName(la, lb);
+    }
+    if (ra) return -1;
+    if (rb) return 1;
+    return containerOrder(la, lb);
+  });
   for (const a of game.archives) {
     await a.check?.();
     const out = await create(a.path);
@@ -315,17 +376,21 @@ export async function pack(game, pool, sink, level, onProgress = () => {}, signa
     known.clear();
   }
   let index = null;
+  const hasManifest = manifestBytes !== null && !inside.some(f => f.path.slice(pfx.length).toLowerCase() === 'hardrpg-manifest.json');
   if (inside.length) {
-    const c = new ContainerWriter(name => create(game.prefix + name));
+    const c = new ContainerWriter(name => create(pfx + name));
+    if (hasManifest) {
+      await c.add('hardrpg-manifest.json', manifestSha + 'raw', manifestBytes, manifestBytes.length, manifestBytes.length);
+    }
     await ordered(inside, pool, convertOnce(inside, true), async (f, r) => {
       const t = game.task(f, level);
-      await c.add(f.path.slice(game.prefix.length), r.sha + (t.raw || t.picture), r.data || new Uint8Array(0), r.size, f.size);
+      await c.add(f.path.slice(pfx.length), r.sha + (t.raw || t.picture), r.data || new Uint8Array(0), r.size, f.size);
       finished(f, { ...r, data: null });
     });
-    const near = p => p.startsWith(game.prefix), local = p => p.slice(game.prefix.length);
+    const near = p => p.startsWith(pfx), local = p => p.slice(pfx.length);
     index = await c.finish([...game.loose.filter(f => near(f.path)).map(f => [local(f.path), results.get(f).size, f.size]),
       ...game.archives.filter(a => near(a.path)).map(a => [local(a.path), written.get(a.path), a.size])]);
-    written.set(game.prefix + 'hardrpg.pak', index.length);
+    written.set(pfx + 'hardrpg.pak', index.length);
   }
   known.clear();
 
@@ -338,10 +403,16 @@ export async function pack(game, pool, sink, level, onProgress = () => {}, signa
   if (inside.length) {
     const rows = await containerIndex(new Blob([index])), volumes = new Map();
     for (const f of inside) checks.push(async () => {
-      const [block, size, raw] = rows.get(fnv(f.path.slice(game.prefix.length))) || [], n = Math.floor(block * 16 / 2 ** 31), at = block * 16 % 2 ** 31;
+      const [block, size, raw] = rows.get(fnv(f.path.slice(pfx.length))) || [], n = Math.floor(block * 16 / 2 ** 31), at = block * 16 % 2 ** 31;
       if (size === undefined) return bad.push(f.path);
-      if (!volumes.has(n)) volumes.set(n, sink.get(`${game.prefix}hardrpg.p${String(n).padStart(2, '0')}`));
+      if (!volumes.has(n)) volumes.set(n, sink.get(`${pfx}hardrpg.p${String(n).padStart(2, '0')}`));
       if (await pool.run({ type: 'check', file: (await volumes.get(n)).slice(at, at + size), raw }) !== results.get(f).sha) bad.push(f.path);
+    });
+    if (hasManifest) checks.push(async () => {
+      const [block, size, raw] = rows.get(fnv('hardrpg-manifest.json')) || [], n = Math.floor(block * 16 / 2 ** 31), at = block * 16 % 2 ** 31;
+      if (size === undefined) return bad.push('hardrpg-manifest.json');
+      if (!volumes.has(n)) volumes.set(n, sink.get(`${pfx}hardrpg.p${String(n).padStart(2, '0')}`));
+      if (await pool.run({ type: 'check', file: (await volumes.get(n)).slice(at, at + size), raw }) !== manifestSha) bad.push('hardrpg-manifest.json');
     });
   }
   for (const a of game.archives) {
@@ -379,13 +450,15 @@ export async function pack(game, pool, sink, level, onProgress = () => {}, signa
   const before = game.files.map(f => f.size), after = [...written.values()];
   const { pictures, sound } = level === 'custom' ? game.custom : { pictures: level, sound: level };
   const report = { packer_version: PACKER_VERSION, settings: { version: 1, game: game.name,
-      preset: level, manual_key_used: Boolean(game.needsKey && game.key),
+      preset: level, pack_speed: packSpeed, manual_key_used: Boolean(game.needsKey && game.key),
       pictures, sound: sound === 'lossless' ? 'keep' : sound, full_size: pictures === 'lossless' },
     made_with: 'HardRPG Game Packer (web)', engine: game.isWeb ? 'MV/MZ' : game.isRgss ? 'RGSS' : game.engine, screen: game.isWeb ? game.screen : null,
     seconds: Math.round((pool.now() - started) / 100) / 10, before: sum(before), after: sum(after), files_before: before.length, files_after: after.length,
-    card_before_64k: card(before), card_after_64k: card(after), kinds: [...by.values()].sort((a, b) => byName(a.kind + a.how, b.kind + b.how)),
+    card_before_64k: card(before), card_after_64k: card(after), manifest_maps: manifestMaps,
+    container_order: manifestMaps ? 'map-bfs' : (inside.length ? 'folder-locality' : 'loose'),
+    kinds: [...by.values()].sort((a, b) => byName(a.kind + a.how, b.kind + b.how)),
     left_out: gone, left_out_files: game.drop.map(f => f.path) };
-  const f = await sink.create(game.prefix + 'hardrpg-packed.json');
+  const f = await sink.create(pfx + 'hardrpg-packed.json');
   // Include the report itself. Its length changes only when a byte count
   // gains a digit, or when crossing a 64 KiB allocation boundary.
   report.files_after++;

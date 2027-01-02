@@ -11,8 +11,8 @@ const diskTrouble = e => e.name === 'QuotaExceededError' || e.name === 'AbortErr
 // States: reading, waiting, asks (a copy exists), packing, done, failed, skipped.
 export class Queue {
   // store: where ZIPs are made (store.js), for a browser that cannot write folders
-  constructor({ workers, ahead, canWrite, store, openStore, explain, onChange }) {
-    Object.assign(this, { workers, ahead, canWrite, store, openStore, explain, onChange, games: [], level: 'balanced', chosen: null, running: false, paused: false, why: '',
+  constructor({ workers, ahead, canWrite, store, openStore, explain, onChange, packSpeed = 'standard' }) {
+    Object.assign(this, { workers, ahead, canWrite, store, openStore, explain, onChange, packSpeed, games: [], level: 'balanced', chosen: null, running: false, paused: false, why: '',
       current: null, speed: {}, past: {}, id: 0, wake: [], reads: Promise.resolve() });
   }
   levelOf(g) { return g.level || this.level; }
@@ -192,7 +192,7 @@ export class Queue {
         Object.assign(g, { part: p.part, phase: p.phase, done: p.files, of: p.of });
         if (p.phase === 'pack') { g.seconds = p.seconds; if (p.seconds > 3) this.speed[level] = (past.work + p.part * cost) / (past.seconds + p.seconds); }
         this.onChange(g);
-      }, g.stop.signal);
+      }, g.stop.signal, this.packSpeed);
       past.work += cost; past.seconds += g.seconds;
       const { left_out_files, ...report } = r;
       Object.assign(g, { report: { ...report, skipped: r.skipped.length }, after: r.after, before: r.before, keepBoth: false, files: null, dir: null });

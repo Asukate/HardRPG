@@ -29,6 +29,7 @@ struct HpOptions {
     float minPsnr, minSsim;     // what a GPU-block picture must reach at that size
     int32_t drawn;              // the game only draws it: marked GPU blocks where they pass, for a half or a quarter of the
                                 // graphics memory, even if another form is smaller
+    int32_t speed;              // 0 standard (default: Zstd 11, WebP method 2), 1 fast (Zstd 5, WebP method 1), 2 max (Zstd 19, WebP method 4 + sharp_yuv)
 };
 // Below this the MV/MZ runtime makes an ordinary texture anyway (gpu_blocks.h).
 static const size_t DRAWN_PIXELS = 262144;
@@ -184,36 +185,48 @@ static float colourShift(const Buf &a, const Buf &b, int w, int h) {
 // carry: how much too dark (or light) the blocks before this one came out. End points have 32 or 64 levels, so in a flat
 // dark area every block would be off to the same side, which is a tint. On return: what this block hands on.
 // area: weight of a block's average against its pixels.
-static void bcColour(const uint8_t (*p)[4], uint8_t *o, float *carry, float area) {
+static void bcColour(const uint8_t (*p)[4], uint8_t *o, float *carry, float area, int maxLsIters = 2) {
     float m[3] = {}, cv[3][3] = {}, ax[3] = {1, 1, 1};
-    for (int i = 0; i < 16; ++i) for (int k = 0; k < 3; ++k) m[k] += p[i][k] / 16.f;
+    for (int i = 0; i < 16; ++i) for (int k = 0; k < 3; ++k) m[k] += p[i][k] * (1.f / 16.f);
     for (int i = 0; i < 16; ++i) for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b)
         cv[a][b] += (p[i][a] - m[a]) * (p[i][b] - m[b]);
-    for (int it = 0; it < 8; ++it) {
+    for (int it = 0; it < 4; ++it) {
         float t[3] = {};
         for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) t[a] += cv[a][b] * ax[b];
         const float l = std::max({fabsf(t[0]), fabsf(t[1]), fabsf(t[2]), 1e-6f});
         for (int k = 0; k < 3; ++k) ax[k] = t[k] / l;
     }
     const float nn = ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2];
+    const float invNn = nn > 0 ? 1.f / nn : 1.f;
     float lo = 1e9f, hi = -1e9f, e0[3], e1[3];
     for (int i = 0; i < 16; ++i) {
-        float d = 0;
-        for (int k = 0; k < 3; ++k) d += (p[i][k] - m[k]) * ax[k];
-        d /= nn > 0 ? nn : 1;
+        const float d = ((p[i][0] - m[0]) * ax[0] + (p[i][1] - m[1]) * ax[1] + (p[i][2] - m[2]) * ax[2]) * invNn;
         lo = std::min(lo, d); hi = std::max(hi, d);
     }
     for (int k = 0; k < 3; ++k) { e0[k] = m[k] + ax[k] * hi; e1[k] = m[k] + ax[k] * lo; }
     auto quant = [](const float *e) {
-        auto c = [](float v, int l) { return (int)std::clamp(v * l / 255.f + .5f, 0.f, (float)l); };
+        auto c = [](float v, int l) { return (int)std::clamp(v * l * (1.f / 255.f) + .5f, 0.f, (float)l); };
         return (uint16_t)(c(e[0], 31) << 11 | c(e[1], 63) << 5 | c(e[2], 31));
     };
-    // The colours a GPU makes of two end points, one channel.
-    auto levels = [](int q0, int q1, int max, int *c) {
-        c[0] = q0 * 255 / max; c[1] = q1 * 255 / max; c[2] = (2 * c[0] + c[1]) / 3; c[3] = (c[0] + 2 * c[1]) / 3;
+    // Exact bit-for-bit match with hpic.h (q * 255 / 31 and q * 255 / 63) via tiny L1 lookup tables.
+    static constexpr uint8_t kExp5[32] = {
+        0, 8, 16, 24, 32, 41, 49, 57, 65, 74, 82, 90, 98, 106, 115, 123,
+        131, 139, 148, 156, 164, 172, 180, 189, 197, 205, 213, 222, 230, 238, 246, 255
     };
-    auto expand = [](uint16_t c, int *r) {
-        r[0] = (c >> 11) * 255 / 31; r[1] = ((c >> 5) & 63) * 255 / 63; r[2] = (c & 31) * 255 / 31;
+    static constexpr uint8_t kExp6[64] = {
+        0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60,
+        64, 68, 72, 76, 80, 85, 89, 93, 97, 101, 105, 109, 113, 117, 121, 125,
+        129, 133, 137, 141, 145, 149, 153, 157, 161, 165, 170, 174, 178, 182, 186, 190,
+        194, 198, 202, 206, 210, 214, 218, 222, 226, 230, 234, 238, 242, 246, 250, 255
+    };
+    // The colours a GPU makes of two end points, one channel.
+    auto levels = [&](int q0, int q1, int max, int *c) {
+        c[0] = max == 63 ? kExp6[q0] : kExp5[q0];
+        c[1] = max == 63 ? kExp6[q1] : kExp5[q1];
+        c[2] = (2 * c[0] + c[1]) / 3; c[3] = (c[0] + 2 * c[1]) / 3;
+    };
+    auto expand = [&](uint16_t c, int *r) {
+        r[0] = kExp5[c >> 11]; r[1] = kExp6[(c >> 5) & 63]; r[2] = kExp5[c & 31];
     };
     static const float weight[4] = {1, 0, 2 / 3.f, 1 / 3.f};
     static const int maxima[3] = {31, 63, 31};
@@ -227,25 +240,26 @@ static void bcColour(const uint8_t (*p)[4], uint8_t *o, float *carry, float area
         for (int k = 0; k < 3; ++k) { c[2][k] = (2 * c[0][k] + c[1][k]) / 3; c[3][k] = (c[0][k] + 2 * c[1][k]) / 3; }
         uint32_t bits = 0;
         long err = 0, sum[3] = {};
+        const int nlev = a == b ? 1 : 4;
         for (int i = 0; i < 16; ++i) {
             long be = 1 << 30; int bi = 0;
-            for (int j = 0; j < (a == b ? 1 : 4); ++j) {
-                long s = 0;
-                for (int k = 0; k < 3; ++k) { const long d = c[j][k] - p[i][k]; s += d * d; }
+            for (int j = 0; j < nlev; ++j) {
+                const long d0 = c[j][0] - p[i][0], d1 = c[j][1] - p[i][1], d2 = c[j][2] - p[i][2];
+                const long s = d0 * d0 + d1 * d1 + d2 * d2;
                 if (s < be) { be = s; bi = j; }
             }
             err += be; bits |= (uint32_t)bi << (2 * i); index[i] = bi;
             for (int k = 0; k < 3; ++k) sum[k] += c[bi][k] - p[i][k];
         }
         float cost = (float)err, off[3];
-        for (int k = 0; k < 3; ++k) { off[k] = in[k] - sum[k] / 16.f; cost += area * 16 * off[k] * off[k]; }
+        for (int k = 0; k < 3; ++k) { off[k] = in[k] - sum[k] * (1.f / 16.f); cost += area * 16 * off[k] * off[k]; }
         if (bestCost < 0 || cost < bestCost) {
             bestCost = cost; memcpy(o, &a, 2); memcpy(o + 2, &b, 2); memcpy(o + 4, &bits, 4);
             memcpy(carry, off, sizeof(off));
         }
         return a;
     };
-    for (int it = 0; it < 3; ++it) {
+    for (int it = 0; it < maxLsIters; ++it) {
         uint16_t a = quant(e0), b = quant(e1);
         if (a < b) { std::swap(a, b); std::swap(e0, e1); }
         int index[16];
@@ -324,7 +338,7 @@ static void bcColour(const uint8_t (*p)[4], uint8_t *o, float *carry, float area
 // rdo: Rate-Distortion Optimization for Zstd-compressed BC1/BC3 (reuses nearby blocks and endpoint pairs
 // within a tiny perceptual error budget so Zstd compresses GPU blocks 25-50% smaller on disk while keeping
 // exact Vita GPU-native BC1/BC3 VRAM savings).
-static Buf encodeBlocks(const Buf &pm, int w, int h, bool alpha, bool even, bool rdo = false) {
+static Buf encodeBlocks(const Buf &pm, int w, int h, bool alpha, bool even, bool rdo = false, int maxLsIters = 2) {
     const int bw = (w + 3) / 4, bh = (h + 3) / 4;
     const size_t stride = alpha ? 16 : 8;
     Buf o;
@@ -435,8 +449,8 @@ static Buf encodeBlocks(const Buf &pm, int w, int h, bool alpha, bool even, bool
                 }
                 if (pick) memcpy(b, pick, 8);
             }
-            if (hi) bcColour(p, b + 8, carry, even); else { memset(b + 8, 0, 8); carry[0] = carry[1] = carry[2] = 0; }
-        } else bcColour(p, b, carry, even);
+            if (hi) bcColour(p, b + 8, carry, even, maxLsIters); else { memset(b + 8, 0, 8); carry[0] = carry[1] = carry[2] = 0; }
+        } else bcColour(p, b, carry, even, maxLsIters);
 
         uint8_t *cblk = alpha ? (b + 8) : b;
         const bool hasColour = !alpha || b[0] > 0;
@@ -509,19 +523,56 @@ static Buf encodeBlocks(const Buf &pm, int w, int h, bool alpha, bool even, bool
     return o;
 }
 
-static Buf wrapHpic(const Buf &raw, int fmt, int w, int h, int sw, int sh) {
+static ZSTD_CCtx *tlsZstdCtx() {
+#ifdef __wasm__
+    static ZSTD_CCtx *ctx = nullptr;
+    if (!ctx) ctx = ZSTD_createCCtx();
+    return ctx;
+#else
+    thread_local struct Holder {
+        ZSTD_CCtx *ctx = ZSTD_createCCtx();
+        ~Holder() { if (ctx) ZSTD_freeCCtx(ctx); }
+    } h;
+    return h.ctx;
+#endif
+}
+
+static int zstdLevelForSpeed(int speed) {
+    return speed == 1 ? 5 : speed == 2 ? 19 : 11;
+}
+
+static Buf wrapHpic(const Buf &raw, int fmt, int w, int h, int sw, int sh, int zstdLevel = 11) {
     const uint32_t v[5] = {(uint32_t)w, (uint32_t)h, (uint32_t)sw, (uint32_t)sh, (uint32_t)raw.size()};
     Buf o(HPIC_HEADER + ZSTD_compressBound(raw.size()));
     memcpy(o.data(), "HPIC", 4);
     o[4] = 1; o[5] = (uint8_t)fmt; o[6] = o[7] = 0;
     memcpy(&o[8], v, sizeof(v));
-    ZSTD_CCtx *z = ZSTD_createCCtx();
-    ZSTD_CCtx_setParameter(z, ZSTD_c_compressionLevel, 19);
+    ZSTD_CCtx *z = tlsZstdCtx();
+    if (!z) return {};
+    ZSTD_CCtx_reset(z, ZSTD_reset_session_only);
+    ZSTD_CCtx_setParameter(z, ZSTD_c_compressionLevel, zstdLevel);
     ZSTD_CCtx_setParameter(z, ZSTD_c_windowLog, HPIC_MAX_WINDOW_LOG);
     const size_t n = ZSTD_compress2(z, &o[HPIC_HEADER], o.size() - HPIC_HEADER, raw.data(), raw.size());
-    ZSTD_freeCCtx(z);
     o.resize(ZSTD_isError(n) ? 0 : HPIC_HEADER + n);
     return o;
+}
+// Direct in-RAM decode of raw 16-bit or BC1/BC3 buffers (bit-for-bit identical to
+// readBack(wrapHpic(...)) without wasting CPU on Zstd compress + decompress).
+static Buf readBackRaw(const Buf &raw, int fmt, int sw, int sh) {
+    Buf px((size_t)sw * sh * 4);
+    if (fmt <= HPIC_4444) {
+        const size_t rowBytes = (size_t)sw * 2u;
+        for (int y = 0; y < sh; ++y)
+            hpic_row16(raw.data() + (size_t)y * rowBytes, px.data() + (size_t)y * sw * 4, sw, y, fmt);
+    } else {
+        const size_t groupBytes = hpic_group_bytes(sw, fmt);
+        for (int y = 0, gy = 0; y < sh; y += 4, ++gy) {
+            const int rows = std::min(4, sh - y);
+            hpic_rows_bc(raw.data() + (size_t)gy * groupBytes, px.data() + (size_t)y * sw * 4, sw, rows, fmt);
+        }
+    }
+    tex16::premultiplyAndClassify(px.data(), (size_t)sw * sh);
+    return px;
 }
 // What the Vita gets from it, through the same decoder: premultiplied.
 static Buf readBack(const Buf &hpic, int sw, int sh) {
@@ -531,7 +582,7 @@ static Buf readBack(const Buf &hpic, int sw, int sh) {
     tex16::premultiplyAndClassify(c.px.data(), (size_t)sw * sh);
     return std::move(c.px);
 }
-static Buf lossyWebp(const Buf &premultiplied, int w, int h, float q) {
+static Buf lossyWebp(const Buf &premultiplied, int w, int h, float q, int speed = 0) {
     WebPConfig c;
     WebPPicture p;
     WebPMemoryWriter o;
@@ -539,7 +590,9 @@ static Buf lossyWebp(const Buf &premultiplied, int w, int h, float q) {
     Buf px = premultiplied;
     for (size_t i = 0; i < px.size(); i += 4)
         for (int k = 0; k < 3; ++k) px[i + k] = hpic_straight(px[i + k], px[i + 3], 0);
-    c.quality = q; c.method = 4; c.use_sharp_yuv = 1;
+    c.quality = q;
+    c.method = speed == 1 ? 1 : speed == 2 ? 4 : 2;
+    c.use_sharp_yuv = speed == 1 ? 0 : 1;
     p.width = w; p.height = h; p.use_argb = 1;
     WebPMemoryWriterInit(&o);
     p.writer = WebPMemoryWrite; p.custom_ptr = &o;
@@ -549,12 +602,15 @@ static Buf lossyWebp(const Buf &premultiplied, int w, int h, float q) {
     WebPPictureFree(&p);
     return r;
 }
-static Buf losslessWebp(const Buf &px, int w, int h) {
+static Buf losslessWebp(const Buf &px, int w, int h, size_t maxKeep, int speed = 0) {
     WebPConfig c;
     WebPPicture p;
     WebPMemoryWriter o;
     if (w > 16383 || h > 16383 || !WebPConfigInit(&c) || !WebPPictureInit(&p)) return {};
-    c.lossless = 1; c.quality = 75; c.method = 4; c.exact = 1;
+    c.lossless = 1;
+    c.quality = speed == 1 ? 50 : 75;
+    c.method = speed == 1 ? 1 : speed == 2 ? 4 : 2;
+    c.exact = 1;
     p.width = w; p.height = h; p.use_argb = 1;
     WebPMemoryWriterInit(&o);
     p.writer = WebPMemoryWrite; p.custom_ptr = &o;
@@ -562,9 +618,38 @@ static Buf losslessWebp(const Buf &px, int w, int h) {
     if (WebPPictureImportRGBA(&p, px.data(), w * 4) && WebPEncode(&c, &p)) r.assign(o.mem, o.mem + o.size);
     WebPMemoryWriterClear(&o);
     WebPPictureFree(&p);
+    if (r.empty() || r.size() >= maxKeep) return {};
     int bw, bh;
-    if (!r.empty() && decodeAny(r.data(), r.size(), bw, bh) != px) r.clear();
+    if (decodeAny(r.data(), r.size(), bw, bh) != px) r.clear();
     return r;
+}
+
+// Fast 1/8th-block-row pre-screen for large (>256 Kpx) images: rejects sharp sprite sheets
+// whose BC1/BC3 PSNR is clearly far below minPsnr in ~30 ms instead of spending ~350 ms encoding all blocks.
+static bool bcSampleReject(const Buf &stored, int sw, int sh, bool alpha, float minPsnr) {
+    if ((size_t)sw * sh <= 262144 || sh < 64) return false;
+    const int stepRows = 32; // sample 4 pixel rows every 32 rows (12.5% of image)
+    const int bcFmt = alpha ? HPIC_BC3 : HPIC_BC1;
+    const size_t groupBytes = hpic_group_bytes(sw, bcFmt);
+    Buf strip((size_t)sw * 4 * 4), dec((size_t)sw * 4 * 4);
+    double sumSq = 0;
+    size_t samples = 0;
+    for (int y = 0; y + 4 <= sh; y += stepRows) {
+        memcpy(strip.data(), &stored[(size_t)y * sw * 4], strip.size());
+        Buf rawBc = encodeBlocks(strip, sw, 4, alpha, false, false, 1);
+        if (rawBc.size() < groupBytes) continue;
+        hpic_rows_bc(rawBc.data(), dec.data(), sw, 4, bcFmt);
+        tex16::premultiplyAndClassify(dec.data(), (size_t)sw * 4);
+        for (size_t i = 0; i < strip.size(); ++i) {
+            const double d = (double)strip[i] - dec[i];
+            sumSq += d * d;
+        }
+        samples += strip.size();
+    }
+    if (!samples) return false;
+    const double mse = sumSq / samples;
+    const float p = mse < 1e-6 ? 99.f : (float)(10 * log10(65025.0 / mse));
+    return p < minPsnr - 2.0f;
 }
 
 extern "C" {
@@ -593,6 +678,9 @@ int hp_picture(const uint8_t *in, uint64_t n, const HpOptions *opt, HpResult *r)
         colours.insert(c >> 24 ? c : 0);
     }
     r->colours = (int)colours.size();
+    const int speed = opt->speed;
+    const int zLevel = zstdLevelForSpeed(speed);
+    const int bcIters = speed == 2 ? 3 : 2;
     Buf best(in, in + n);
     r->losslessSize = n;
     auto drawnBlocks = [&] {
@@ -607,20 +695,33 @@ int hp_picture(const uint8_t *in, uint64_t n, const HpOptions *opt, HpResult *r)
         const int vh = std::min(sh, std::max(1, (int)ceilf(h * opt->shown)));
         const Buf stored = scale(pm, w, h, sw, sh), seen = scale(stored, sw, sh, vw, vh);
         const bool alpha = tex16::classify(stored.data(), (size_t)sw * sh) != tex16::k565;
-        // Try RDO GPU blocks first (25-50% smaller on disk under Zstd) and fall back to plain even blocks if needed.
-        // Both are checked against the exact same Vita-validated quality gates.
+        const int bcFmt = alpha ? HPIC_BC3 : HPIC_BC1;
+        if (speed != 2 && sw == vw && bcSampleReject(stored, sw, sh, alpha, opt->minPsnr)) return false;
+        // Verify quality directly in RAM before paying for Zstd compression.
+        // Fast mode runs plain even BC directly (faster and never trips colourShift from RDO reuse).
         Buf b, bSeen;
         bool passed = false;
-        for (const bool rdo : {true, false}) {
-            Buf cand = wrapHpic(encodeBlocks(stored, sw, sh, alpha, true, rdo), alpha ? HPIC_BC3 : HPIC_BC1, w, h, sw, sh);
-            if (cand.empty() || cand.size() >= n) continue;
-            const Buf cSeen = scale(readBack(cand, sw, sh), sw, sh, vw, vh);
+        const bool rdoOrder[2] = { speed != 1, false };
+        const int rdoCount = speed == 1 ? 1 : 2;
+        for (int ri = 0; ri < rdoCount; ++ri) {
+            const bool rdo = rdoOrder[ri];
+            Buf rawBc = encodeBlocks(stored, sw, sh, alpha, true, rdo, bcIters);
+            const Buf cSeen = scale(readBackRaw(rawBc, bcFmt, sw, sh), sw, sh, vw, vh);
             const float cp = psnr(seen, cSeen);
-            const Lost l = lostDetail(seen, cSeen, vw, vh);
-            if (cp >= opt->minPsnr && l.all <= .09f && l.worst <= .43f && colourShift(seen, cSeen, vw, vh) <= MAX_SHIFT) {
-                b.swap(cand); bSeen = cSeen; r->bcPsnr = cp; passed = true;
-                break;
+            if (cp < opt->minPsnr) {
+                if (cp < opt->minPsnr - 1.5f) break;
+                continue;
             }
+            if (colourShift(seen, cSeen, vw, vh) > MAX_SHIFT) continue;
+            const Lost l = lostDetail(seen, cSeen, vw, vh);
+            if (l.all <= .09f && l.worst <= .43f) {
+                Buf cand = wrapHpic(rawBc, bcFmt, w, h, sw, sh, zLevel);
+                if (!cand.empty() && cand.size() < n) {
+                    b.swap(cand); bSeen = cSeen; r->bcPsnr = cp; passed = true;
+                    break;
+                }
+            }
+            if (l.worst > .50f) break;
         }
         if (!passed) return false;
         b[6] = 1;       // the mark: hpic.h of HardRPG 0.8
@@ -631,10 +732,10 @@ int hp_picture(const uint8_t *in, uint64_t n, const HpOptions *opt, HpResult *r)
     };
     const bool drawn = drawnBlocks();
     // Up to 1 Mpx: a larger PNG decodes in strips on the Vita, a WebP does not.
-    if (!drawn && opt->webp && count <= (1u << 20)) {
-        Buf l = losslessWebp(px, w, h);
-        if (!l.empty()) r->losslessSize = std::min<uint64_t>(n, l.size());
-        if (!l.empty() && l.size() < best.size()) { best.swap(l); r->kind = 1; }
+    // In fast mode with lossy/16-bit enabled, skip lossless WebP on large (>256 Kpx) images where 16-bit/BC/lossy wins anyway.
+    if (!drawn && opt->webp && count <= (1u << 20) && !(speed == 1 && opt->mode > 0 && count > 262144)) {
+        Buf l = losslessWebp(px, w, h, best.size(), speed);
+        if (!l.empty()) { r->losslessSize = l.size(); best.swap(l); r->kind = 1; }
     }
     // Few colours in flat areas: collision and mask pictures that scripts read
     // pixel by pixel, and they are small anyway. Small ones: 32 bits on the Vita.
@@ -651,52 +752,84 @@ int hp_picture(const uint8_t *in, uint64_t n, const HpOptions *opt, HpResult *r)
         const int vh = std::min(sh, std::max(1, (int)ceilf(h * opt->shown)));
         const Buf stored = scale(pm, w, h, sw, sh), seen = scale(stored, sw, sh, vw, vh);
         const int fmt = tex16::classify(stored.data(), (size_t)sw * sh);
-        Buf raw((size_t)sw * sh * 2);
-        tex16::pack(stored.data(), raw.data(), sw, sh, 0, fmt);
-        Buf d = wrapHpic(raw, fmt, w, h, sw, sh);
-        const Buf dSeen = scale(readBack(d, sw, sh), sw, sh, vw, vh);
-        r->ditherPsnr = psnr(seen, dSeen); r->ditherSsim = ssimLow(seen, dSeen, vw, vh);
-        r->ditherSize = d.size();
-        // The limits come from 35 pictures judged on a Vita: every rejected lossy WebP lost a third or more in its worst
-        // tenth, at PSNRs that others passed with.
+        Buf raw16((size_t)sw * sh * 2);
+        tex16::pack(stored.data(), raw16.data(), sw, sh, 0, fmt);
+        const Buf dSeen = scale(readBackRaw(raw16, fmt, sw, sh), sw, sh, vw, vh);
+        r->ditherPsnr = psnr(seen, dSeen);
         const bool fine = opt->mode == 4;
-        auto keeps = [&](const Buf &o, float p) {
+        auto keeps = [&](const Buf &o, float p, Lost *lostOut = nullptr) {
+            if (p < opt->minPsnr) return false;
+            if (colourShift(seen, o, vw, vh) > MAX_SHIFT) return false;
             const Lost l = lostDetail(seen, o, vw, vh);
-            return p >= opt->minPsnr && l.all <= .06f && l.worst <= .25f && colourShift(seen, o, vw, vh) <= MAX_SHIFT;
+            if (lostOut) *lostOut = l;
+            return l.all <= .06f && l.worst <= .25f;
         };
+        const bool dOk = !fine || (sw == vw && keeps(dSeen, r->ditherPsnr));
+        // Only compute ditherSsim if mode < 4 needs it as a fallback SSIM threshold, or if 16-bit wins.
+        bool hasDitherSsim = false;
+        auto getDitherSsim = [&]() {
+            if (!hasDitherSsim) { r->ditherSsim = ssimLow(seen, dSeen, vw, vh); hasDitherSsim = true; }
+            return r->ditherSsim;
+        };
+        Buf d;
+        if (dOk) {
+            d = wrapHpic(raw16, fmt, w, h, sw, sh, zLevel);
+            r->ditherSize = d.size();
+        }
         const bool alpha = fmt != tex16::k565;
-        Buf b, bSeen;
-        auto bcGood = [&](const Buf &o, float p, float s) {
-            return fine ? keeps(o, p) : opt->mode >= 2 && p >= opt->minPsnr && (s >= opt->minSsim || s >= r->ditherSsim);
-        };
-        // Try RDO blocks first for maximum Zstd compression (at most 1 even pass + 1 non-RDO fallback if needed).
+        const int bcFmt = alpha ? HPIC_BC3 : HPIC_BC1;
+        Buf b, bSeen, winRawBc;
         bool bcOk = false;
-        for (const bool rdo : {true, false}) {
-            for (const bool even : {false, true}) {
-                Buf cand = wrapHpic(encodeBlocks(stored, sw, sh, alpha, even, rdo), alpha ? HPIC_BC3 : HPIC_BC1, w, h, sw, sh);
-                if (cand.empty()) continue;
-                const Buf cSeen = scale(readBack(cand, sw, sh), sw, sh, vw, vh);
-                const float cp = psnr(seen, cSeen), cs = ssimLow(seen, cSeen, vw, vh);
-                if (!even && colourShift(seen, cSeen, vw, vh) > MAX_SHIFT) continue;
-                b.swap(cand); bSeen = cSeen; r->bcPsnr = cp; r->bcSsim = cs; r->bcSize = b.size();
-                bcOk = bcGood(bSeen, cp, cs);
-                break;
+        if (opt->mode >= 2 && !(speed != 2 && sw == vw && bcSampleReject(stored, sw, sh, alpha, opt->minPsnr))) {
+            const bool rdoOrder[2] = { speed != 1, false };
+            const int rdoCount = speed == 1 ? 1 : 2;
+            for (int ri = 0; ri < rdoCount; ++ri) {
+                const bool rdo = rdoOrder[ri];
+                bool hopeless = false;
+                for (const bool even : {false, true}) {
+                    Buf rawBc = encodeBlocks(stored, sw, sh, alpha, even, rdo, bcIters);
+                    const Buf cSeen = scale(readBackRaw(rawBc, bcFmt, sw, sh), sw, sh, vw, vh);
+                    const float cp = psnr(seen, cSeen);
+                    if (cp < opt->minPsnr) {
+                        if (speed == 1 || cp < opt->minPsnr - 1.5f) hopeless = true;
+                        break;
+                    }
+                    if (!even && colourShift(seen, cSeen, vw, vh) > MAX_SHIFT) continue;
+                    r->bcPsnr = cp;
+                    if (fine) {
+                        Lost l;
+                        bcOk = keeps(cSeen, cp, &l);
+                        if (!bcOk && (speed == 1 || l.worst > .34f)) hopeless = true;
+                    } else {
+                        const float cs = ssimLow(seen, cSeen, vw, vh);
+                        r->bcSsim = cs;
+                        bcOk = cs >= opt->minSsim || cs >= getDitherSsim();
+                    }
+                    if (bcOk) { winRawBc.swap(rawBc); bSeen = cSeen; }
+                    break;
+                }
+                if (bcOk || hopeless) break;
             }
-            if (bcOk) break;
+            if (bcOk) {
+                b = wrapHpic(winRawBc, bcFmt, w, h, sw, sh, zLevel);
+                r->bcSize = b.size();
+                if (fine) r->bcSsim = ssimLow(seen, bSeen, vw, vh);
+            }
         }
         // Middle: not for a picture the Vita scales down later, which would dither it twice.
-        const bool dOk = !fine || (sw == vw && keeps(dSeen, r->ditherPsnr));
-        if (bcOk && b.size() < best.size() && (!dOk || b.size() <= d.size())) {
+        if (bcOk && !b.empty() && b.size() < best.size() && (!dOk || d.empty() || b.size() <= d.size())) {
             best.swap(b); r->kind = 3; r->psnr = r->bcPsnr; r->ssim = r->bcSsim;
             r->storedW = sw; r->storedH = sh;
-        } else if (dOk && d.size() < best.size()) {
-            best.swap(d); r->kind = 2; r->psnr = r->ditherPsnr; r->ssim = r->ditherSsim;
+        } else if (dOk && !d.empty() && d.size() < best.size()) {
+            best.swap(d); r->kind = 2; r->psnr = r->ditherPsnr; r->ssim = getDitherSsim();
             r->storedW = sw; r->storedH = sh;
         }
         // Decodes slower than the others, so it has to be worth it.
         static const float small[] = {72, 82, 92}, middle[] = {72, 80, 86, 90, 94, 97};
-        auto tryWebp = [&](float q, bool &tooLarge) {
-            Buf l = lossyWebp(stored, sw, sh, q);
+        bool tooLarge = false, biggerThanBest = false;
+        auto tryWebp = [&](float q) {
+            Buf l = lossyWebp(stored, sw, sh, q, speed);
+            biggerThanBest = l.empty() || l.size() >= best.size();
             tooLarge = l.empty() || l.size() * 5 > best.size() * 4;
             if (tooLarge) return false;
             const uint32_t v[5] = {(uint32_t)w, (uint32_t)h, (uint32_t)sw, (uint32_t)sh, (uint32_t)l.size()};
@@ -707,26 +840,43 @@ int hp_picture(const uint8_t *in, uint64_t n, const HpOptions *opt, HpResult *r)
             const Buf lSeen = scale(readBack(p, sw, sh), sw, sh, vw, vh);
             tooLarge = lSeen.empty();
             if (tooLarge) return false;
-            const float lp = psnr(seen, lSeen), ls = ssimLow(seen, lSeen, vw, vh);
-            if (fine ? !keeps(lSeen, lp) : lp < opt->minPsnr || (ls < opt->minSsim && ls < r->ditherSsim)) return false;
-            best.swap(p); r->kind = 4; r->psnr = lp; r->ssim = ls;
+            const float lp = psnr(seen, lSeen);
+            if (lp < opt->minPsnr) return false;
+            if (fine) {
+                if (!keeps(lSeen, lp)) return false;
+            } else {
+                const float ls = ssimLow(seen, lSeen, vw, vh);
+                if (ls < opt->minSsim && ls < getDitherSsim()) return false;
+                r->ssim = ls;
+            }
+            best.swap(p); r->kind = 4; r->psnr = lp;
+            if (fine) r->ssim = ssimLow(seen, lSeen, vw, vh);
             r->storedW = sw; r->storedH = sh;
             return true;
         };
-        bool tooLarge = false;
         if (opt->mode == 3) {
-            for (float q : small) if (tryWebp(q, tooLarge) || tooLarge) break;
+            if (speed == 1) {
+                if (!tryWebp(82) && !tooLarge) tryWebp(92);
+            } else {
+                for (float q : small) if (tryWebp(q) || tooLarge) break;
+            }
         } else if (fine) {
-            // The lowest quality that passes, in at most three tries; each success is smaller than the one before.
+            // The lowest quality that passes, in at most three tries (two in fast mode); each success is smaller than the one before.
             const Buf before = best;
             HpResult was = *r;
             Buf found;
             HpResult how = was;
-            for (int lo = 0, hi = 5; lo <= hi;) {
+            const int maxTries = speed == 1 ? 2 : 3;
+            int tries = 0;
+            for (int lo = 0, hi = 5; lo <= hi && tries < maxTries; ++tries) {
                 const int m = (lo + hi) / 2;
                 best = before; *r = was;
-                if (tryWebp(middle[m], tooLarge)) { found.swap(best); how = *r; hi = m - 1; }
-                else if (tooLarge) hi = m - 1;
+                if (tryWebp(middle[m])) { found.swap(best); how = *r; hi = m - 1; }
+                else if (tooLarge) {
+                    // If q=86 is already >= 16-bit/BC best in standard/fast mode, skip lower-q retries on alpha sprite sheets.
+                    if (speed != 2 && m == 2 && biggerThanBest && was.kind > 0) break;
+                    hi = m - 1;
+                }
                 else lo = m + 1;
             }
             if (found.empty()) { best = before; *r = was; } else { best.swap(found); *r = how; }

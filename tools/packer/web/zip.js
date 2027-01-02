@@ -1,5 +1,6 @@
 // Reads a game out of a ZIP without unpacking the ZIP first: only the file that is needed is read and unpacked.
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
+import { inflateRawWasm } from './codec.js';
 const table = Uint32Array.from({ length: 256 }, (_, n) => { for (let i = 0; i < 8; ++i) n = n & 1 ? (n >>> 1) ^ 0xEDB88320 : n >>> 1; return n; });
 // Start with 0xffffffff; the end value has to be turned over (^ 0xffffffff).
 export function crc32(data, crc) {
@@ -66,7 +67,8 @@ export async function readZip(file, signal) {
     at = next;
     if (path.endsWith('/') || path.startsWith('__MACOSX/')) continue;
     if (seen.has(path)) throw cannot('Duplicate ZIP entry ' + path + '. Rebuild the ZIP from a single clean copy.');
-    if (method === 8 && !canInflate()) throw cannot('This browser cannot decompress this ZIP. Unpack it first and choose the folder.');
+    if (method === 8 && !canInflate() && size > LARGE)
+      throw cannot('This browser cannot stream huge compressed ZIP files. Update Safari/iOS or pack this game on a computer.');
     if (path.includes('\0') || path.startsWith('/') || path.split('/').some(p => p === '..' || p === '.' || !p)) throw cannot(`The ZIP has a file with a name that cannot be used: ${path}`);
     if (flags & 1) throw cannot('This ZIP has a password. Unpack it first, then make a ZIP without one.');
     if (method && method !== 8) throw cannot('This ZIP was packed in a way browsers cannot read. Unpack it first, then make a normal ZIP.');
@@ -97,6 +99,15 @@ export async function readZip(file, signal) {
         for await (const p of pieces(blob)) { sum += p.length; if (!good) c = crc32(p, c); yield p; }
         if (sum !== size || (!good && (c ^ 0xffffffff) >>> 0 !== crc)) throw damaged(path);
         good = true;
+        return;
+      }
+      if (!canInflate()) {
+        const raw = packed <= LARGE ? await whole() : new Uint8Array(await (await part()).arrayBuffer());
+        let out;
+        try { out = await inflateRawWasm(raw, size); } catch { throw damaged(path); }
+        if (out.length !== size || (!good && (crc32(out, 0xffffffff) ^ 0xffffffff) >>> 0 !== crc)) throw damaged(path);
+        good = true;
+        yield out;
         return;
       }
       const blob = packed <= LARGE ? new Blob([await whole()]) : await part();
@@ -150,6 +161,7 @@ export async function heads(files, size, use, count = 6) {
     const from = h + begins(new DataView(d.buffer, h, 30)), raw = d.subarray(from, from + all);
     if (raw.length < all) return plain(f);   // a longer header than the list of files says
     if (!method) return raw.slice(0, size);
+    if (!canInflate()) return plain(f);
     const s = new DecompressionStream('deflate-raw'), w = s.writable.getWriter(), r = s.readable.getReader(), out = [];
     w.write(raw).then(() => w.close()).catch(() => {});
     let have = 0;

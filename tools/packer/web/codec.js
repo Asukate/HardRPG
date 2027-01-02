@@ -2,6 +2,40 @@
 // Copyright (C) 2026 Asukate - GNU General Public License v3.
 export const KINDS = ['original', 'lossless WebP', '16-bit', 'GPU blocks', 'lossy WebP'];
 
+// Probe WASM SIMD support (iOS Safari < 16.4 lacks v128 and needs codec-nosimd.wasm).
+let simdOk;
+export function hasSimd() {
+  if (simdOk === undefined) {
+    try {
+      // Minimal valid module containing one v128.const instruction
+      simdOk = typeof WebAssembly === 'object' && WebAssembly.validate(new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x16, 0x01, 0x14, 0x00, 0xfd, 0x0c,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b
+      ]));
+    } catch { simdOk = false; }
+  }
+  return simdOk;
+}
+export const wasmUrl = () => new URL(hasSimd() ? 'codec.wasm' : 'codec-nosimd.wasm', import.meta.url);
+
+let fallbackCodec;
+export async function inflateRawWasm(data, outSize) {
+  if (!fallbackCodec) {
+    fallbackCodec = (async () => {
+      const resp = await fetch(wasmUrl());
+      if (!resp.ok) throw new Error('codec load failed: ' + resp.status);
+      return Codec.load(await WebAssembly.compile(await resp.arrayBuffer()));
+    })();
+  }
+  const c = await fallbackCodec;
+  const out = c.inflate(data, outSize);
+  if (c.used > (32 << 20)) await c.reset();
+  return out;
+}
+
 export class Codec {
   static async load(module) {
     const c = new Codec();
@@ -37,13 +71,14 @@ export class Codec {
     this.x.hp_free(p); this.x.hp_free(o);
     return r;
   }
-  // mode 0: no loss; 3: smallest. The two limits are what a lossy picture must reach at Vita size.
-  picture(data, mode, webp, stored, shown, drawn) {
-    const p = this.put(data), o = this.x.hp_alloc(128) >>> 0, r = o + 32;
+  // mode 0: no loss; 3: smallest. speed 0: standard, 1: fast, 2: max.
+  picture(data, mode, webp, stored, shown, drawn, speed = 0) {
+    const p = this.put(data), o = this.x.hp_alloc(144) >>> 0, r = o + 40;
     let v = this.view();
     [mode, +webp, stored[0], stored[1]].forEach((n, i) => v.setInt32(o + 4 * i, n, true));
     [shown, 33, 0.85].forEach((n, i) => v.setFloat32(o + 16 + 4 * i, n, true));
     v.setInt32(o + 28, +!!drawn, true);
+    v.setInt32(o + 32, speed | 0, true);
     const ok = this.x.hp_picture(p, BigInt(data.length), o, r);
     this.x.hp_free(p);
     let out = null;
@@ -69,9 +104,9 @@ export class Codec {
     this.x.hp_free(p);
     return ok ? this.take(q, w * h * 4) : null;
   }
-  zstd(data) {
+  zstd(data, level = 11) {
     const p = this.put(data);
-    const [n, q] = this.out(o => this.x.hp_zstd(p, data.length, o));
+    const [n, q] = this.out(o => this.x.hp_zstd(p, data.length, level | 0, o));
     this.x.hp_free(p);
     if (!n) throw new Error('compression failed');
     return this.take(q, n);
@@ -83,6 +118,14 @@ export class Codec {
     const r = this.take(q, size);
     if (!ok) throw new Error('damaged data');
     return r;
+  }
+  inflate(data, outSize) {
+    const p = this.put(data), q = this.x.hp_alloc(outSize + 1) >>> 0;
+    if (!q) { this.x.hp_free(p); throw new Error('out of memory'); }
+    const n = this.x.hp_inflate(p, data.length, q, outSize);
+    this.x.hp_free(p);
+    if (n < 0) { this.x.hp_free(q); throw new Error('damaged deflate stream'); }
+    return this.take(q, n);
   }
   audio(data, mode, isSfx = false) {
     const p = this.put(data);

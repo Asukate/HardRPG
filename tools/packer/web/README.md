@@ -61,8 +61,18 @@ Custom combines separate picture and sound settings for one game. The estimates 
 the sampled audio and picture sizes from the three presets. Uncheck audio compression
 to keep the original audio. Manual keys belong to one queued game in memory only.
 
-Dante disk images become loose files for OpenDT. The page estimates their footprint
-on a card with 64 KiB allocation units. The ZIP size and installed footprint can differ.
+The packer also applies lossless Vita optimizations in all modes:
+- Files inside `hardrpg.p00` are ordered by access locality (boot/core data, HUD/UI/SE,
+  maps in numeric order, scene art, streaming audio last).
+- MV/MZ `data/*.json` files (except `System.json`) have whitespace outside strings stripped.
+- TrueType (`.ttf`) fonts drop unused tables (and for MV/MZ `stb_truetype`, unexecuted
+  TrueType hinting bytecode and unmapped glyphs) while preserving identical rendered glyphs.
+- Pre-pack estimates include 64 KiB memory-card allocation totals across all engines and
+  warn about loose files sitting more than 9 folders deep.
+- The native PC packer (`hrpack.py --video auto|keep|balanced|small`) converts eligible
+  MV/MZ and RGSS movies into 16-aligned H.264 Main Level 3.1 / 44.1 kHz AAC-LC MP4s using
+  FFmpeg, while automatically skipping alpha-channel, multi-audio-track, warning-prone, or
+  non-shrinking videos. The browser packer notes large video payloads and leaves them untouched.
 
 ## Browser regressions
 

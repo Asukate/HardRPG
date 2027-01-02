@@ -285,7 +285,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert.equal(await p.locator('.estimate:has-text("About")').count(), 3);
     assert.equal(await p.locator('select option:has-text("≈")').count(), 9);
     assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await p.locator('select').nth(1).selectOption('small');
+    await p.locator('#list select').nth(1).selectOption('small');
     await click('[data-do=down]');
     await click('[data-do=look]');
     await p.waitForSelector('#size-small:has-text("about")');
@@ -405,7 +405,8 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert.equal(capabilities, 1);
     await p.evaluate(() => { window.DecompressionStream = undefined; });
     await add('First');
-    await p.waitForSelector('#message:has-text("Unpack it first")');
+    // Without DecompressionStream (iOS Safari < 16.4), WASM hp_inflate fallback opens the ZIP cleanly.
+    await p.waitForSelector('#pack:visible');
     await open();
     await p.route('**/codec.wasm', route => route.fulfill({status:503,body:'offline'}), { times:1 });
     await add('First');
@@ -510,6 +511,49 @@ with zipfile.ZipFile(sys.argv[1]) as z:
       python("import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);assert z.testzip() is None and z.getinfo('large/large.bin').file_size==2**32+3 and z.read('large/after.txt')==b'after'",type+'-large.zip');
       fs.unlinkSync(file(type+'-large.zip'));
       log('4 GiB + 3 byte member and following entry downloaded and independently verified');
+    }
+    if (type === 'webkit') {
+      // Simulate iPhone Safari (modern + legacy iOS 15/16 without root.keys, DecompressionStream, or WASM SIMD).
+      const iosCtx = await browser.newContext({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.2 Mobile/15E148 Safari/604.1',
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      const ip = await iosCtx.newPage();
+      const iosErrors = [];
+      let loadedNoSimd = false;
+      ip.setDefaultTimeout(60000);
+      ip.on('pageerror', e => iosErrors.push(e.message));
+      ip.on('request', req => { if (req.url().endsWith('codec-nosimd.wasm')) loadedNoSimd = true; });
+      await ip.addInitScript(() => {
+        delete window.showDirectoryPicker;
+        delete window.DecompressionStream;
+        const origValidate = WebAssembly.validate;
+        WebAssembly.validate = () => false; // force codec-nosimd.wasm fallback
+        if (window.FileSystemDirectoryHandle && window.FileSystemDirectoryHandle.prototype) {
+          delete window.FileSystemDirectoryHandle.prototype.keys;
+        }
+        void origValidate;
+      });
+      await ip.goto(url);
+      await ip.waitForSelector('#pickZip:enabled');
+      assert.equal(await ip.isVisible('#pick'), false, 'iOS must hide webkitdirectory folder picker');
+      assert.equal(await ip.getAttribute('#zips', 'accept'), null, 'iOS must relax ZIP accept attribute');
+      await ip.setInputFiles('#zips', file('First.zip'));
+      await ip.waitForSelector('#pack:visible');
+      await ip.locator('#pack').click();
+      await ip.waitForSelector('.s-done', { timeout: 60000 });
+      const dl = ip.waitForEvent('download', { timeout: 60000 });
+      await ip.locator('[data-do=zip]').first().click();
+      const d = await dl;
+      await d.saveAs(file('webkit-ios-legacy.zip'));
+      await d.delete();
+      checkZip(file('webkit-ios-legacy.zip'));
+      assert.equal(loadedNoSimd, true, 'legacy iOS without SIMD must load codec-nosimd.wasm');
+      assert.deepEqual(iosErrors, []);
+      await iosCtx.close();
+      log('iOS Safari (legacy <16.4/17: nosimd WASM + WASM inflate + OPFS w/o keys) OK');
     }
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }

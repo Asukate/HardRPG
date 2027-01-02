@@ -84,7 +84,15 @@ for encrypted in (False, True):
         assert info['screen'] == [1280, 720] and info['after'] < info['before']
         with (work / 'files.txt').open('w') as f:
             for rel in ('img/pictures/moving.png', 'data/Map001.json', 'data/CommonEvents.json', 'data/System.json', 'save/file1.rpgsave', 'js/rpg_core.js'):
-                f.write(f'{rel}\t{www / rel}\n')
+                src_f = www / rel
+                exp = src_f
+                if rel in ('data/Map001.json', 'data/CommonEvents.json'):
+                    raw_b = src_f.read_bytes()
+                    min_b = H.minify_json(raw_b)
+                    assert min_b is not None and json.loads(min_b) == json.loads(raw_b)
+                    exp = work / f'exp_{Path(rel).name}'
+                    exp.write_bytes(min_b)
+                f.write(f'{rel}\t{exp}\t{src_f.stat().st_size}\n')
         reader(out, 'files', work / 'files.txt')
         if not encrypted:
             with (work / 'pics.txt').open('w') as f:
@@ -223,8 +231,8 @@ for version, name in ((1, 'Game.rgssad'), (3, 'Game.rgss3a')):
         body = {n: H.rgss_crypt(raw[o:o + s], k) for n, o, s, k in new}
         assert [n[0] for n in new] == [m[0] for m in members] and body[members[4][0]] == members[4][1] and body[members[5][0]] == b'OggSxx'
         assert body[members[2][0]] == members[2][1], 'tilesets stay PNG'
-        want = b'RIFF' if mode == 'lossless' else b'HPIC'
-        assert body[members[0][0]][:4] == want and held(dst)['Graphics/Pictures/loose.png'][:4] == want and not (dst / 'Graphics/Pictures').exists()
+        want = (b'RIFF',) if mode == 'lossless' else (b'HPIC', b'RIFF') if mode == 'same' else (b'HPIC',)
+        assert body[members[0][0]][:4] in want and held(dst)['Graphics/Pictures/loose.png'][:4] in want and not (dst / 'Graphics/Pictures').exists()
         assert (dst / 'Game.exe').exists()
         if version == 3: assert new[0][1] == new[3][1], 'equal pictures share one copy'
     assert tree(src) == before
@@ -323,12 +331,160 @@ assert wf_re and len(wf_re['members']) == 2
 by_n = {m[1]: H.E.dxa_read_member(work / 'wolf_out/Data.wolf', m[2], m[3], m[4], m[5], m[6], m[7]) for m in wf_re['members']}
 assert by_n['BasicData/Game.dat'] == b'wolfdat' * 20 and by_n['Picture/bg.png'][:4] == b'HPIC'
 
-# OpenDT (Dante 98): loose folder strips emulator junk while keeping RPG.EXE and .DAT files.
+# OpenDT (Dante 98): loose folder strips emulator junk while keeping RPG.EXE, .DAT files and saves loose (0.8.0 compat).
 dt_src = work / 'dante_game'; dt_src.mkdir()
 for fn in ('PLAYER.DAT', 'MAPCHIP.DAT', 'PALET.DAT', 'RPG.EXE'): (dt_src / fn).write_bytes(fn.encode() * 100)
+(dt_src / 'SAVEDATA.001').write_bytes(b'save' * 16)
 (dt_src / 'np2.exe').write_bytes(b'emu' * 1000); (dt_src / 'manual.pdf').write_bytes(b'%PDF')
 pack(dt_src, work / 'dante_out', '--pictures', 'balanced')
-assert all((work / 'dante_out' / fn).exists() for fn in ('PLAYER.DAT', 'MAPCHIP.DAT', 'PALET.DAT', 'RPG.EXE'))
+assert not (work / 'dante_out/hardrpg.pak').exists()
+assert all((work / 'dante_out' / fn).exists() for fn in ('PLAYER.DAT', 'MAPCHIP.DAT', 'PALET.DAT', 'RPG.EXE', 'SAVEDATA.001'))
 assert not (work / 'dante_out/np2.exe').exists() and not (work / 'dante_out/manual.pdf').exists()
+
+# Phase 1 offline optimizations: locality ordering, lexical JSON minification, lossless TrueType font optimization.
+sample_paths = ['audio/bgm/Field.ogg', 'img/pictures/cg1.png', 'data/Map010.json', 'data/Map002.json',
+                'img/system/Window.png', 'data/Actors.json', 'js/plugins/Foo.js', 'audio/se/Cursor.ogg']
+ordered_paths = sorted(sample_paths, key=H.container_sort_key)
+assert ordered_paths == ['js/plugins/Foo.js', 'data/Actors.json', 'img/system/Window.png', 'audio/se/Cursor.ogg',
+                         'data/Map002.json', 'data/Map010.json', 'img/pictures/cg1.png', 'audio/bgm/Field.ogg'], ordered_paths
+
+raw_json = b'\xef\xbb\xbf{\n  "neg": -0,\n  "dec": 1.00,\n  "text": "keep  spaces\\n\\t\\"quoted\\" \\u3042"\n}\n'
+min_json = H.minify_json(raw_json)
+assert min_json == b'\xef\xbb\xbf{"neg":-0,"dec":1.00,"text":"keep  spaces\\n\\t\\"quoted\\" \\u3042"}'
+assert H.minify_json(min_json) is None
+assert H.minify_json(b'{ /* not strict json */ "a": 1 }') is None
+
+# Synthetic valid TrueType font: glyph 0 (.notdef), glyph 1 ('A' with 8 KiB hinting), glyph 2 (unmapped 8 KiB),
+# plus DSIG (6 KiB), fpgm (1 KiB), VDMX (1 KiB).
+def make_test_ttf():
+    g0 = struct.pack('>h4hHH', 1, 0, 0, 10, 10, 0, 0) + b'\x01\x00\x00\x00'
+    g1_hint = b'\x00' * 8192
+    g1 = struct.pack('>h4hHH', 1, 0, 0, 10, 10, 0, len(g1_hint)) + g1_hint + b'\x01\x00\x00\x00'
+    g2 = struct.pack('>h4hHH', 1, 0, 0, 10, 10, 0, 8192) + b'\x00' * 8192 + b'\x01\x00\x00\x00'
+    def pad4(b): return b + b'\x00' * ((-len(b)) & 3)
+    g0, g1, g2 = pad4(g0), pad4(g1), pad4(g2)
+    glyf = g0 + g1 + g2
+    loca = struct.pack('>4I', 0, len(g0), len(g0) + len(g1), len(glyf))
+    # cmap format 4 mapping U+0041 ('A') -> glyph 1 (delta = 1 - 0x41 = -64 & 0xFFFF)
+    sub4 = struct.pack('>7H', 4, 32, 0, 4, 4, 1, 0) + struct.pack('>2HH2H2H2H', 0x41, 0xFFFF, 0, 0x41, 0xFFFF, (1 - 0x41) & 0xFFFF, 1, 0, 0)
+    cmap = struct.pack('>HH HHI', 0, 1, 3, 1, 12) + sub4
+    head = bytearray(54)
+    struct.pack_into('>IH', head, 0, 0x00010000, 0)
+    struct.pack_into('>I', head, 12, 0x5F0F3CF5)
+    struct.pack_into('>h', head, 50, 1)  # long loca
+    hhea = bytearray(36)
+    maxp = struct.pack('>IH', 0x00010000, 3) + b'\x00' * 26
+    tabs = {b'head': bytes(head), b'hhea': bytes(hhea), b'maxp': maxp, b'cmap': cmap,
+            b'loca': loca, b'glyf': glyf, b'fpgm': b'\x01' * 1024, b'VDMX': b'\x02' * 1024, b'DSIG': b'\x03' * 6144}
+    tags = sorted(tabs)
+    out = bytearray(struct.pack('>I4H', 0x00010000, len(tags), 128, 3, (len(tags) - 8) * 16))
+    off = 12 + len(tags) * 16
+    bodies = []
+    for t in tags:
+        b = tabs[t]
+        out.extend(struct.pack('>4s3I', t, H._sfnt_checksum(b), off, len(b)))
+        pb = pad4(b); bodies.append(pb); off += len(pb)
+    for pb in bodies: out.extend(pb)
+    return bytes(out)
+
+test_ttf = make_test_ttf()
+mv_ttf = H.optimize_font(test_ttf, strip_hinting=True)
+rgss_ttf = H.optimize_font(test_ttf, strip_hinting=False)
+assert mv_ttf is not None and len(mv_ttf) < len(test_ttf) - 20000
+assert rgss_ttf is not None and len(rgss_ttf) < len(test_ttf) - 4096 and len(rgss_ttf) > len(mv_ttf)
+# Verify kept tables: MV drops DSIG/fpgm/VDMX, RGSS drops DSIG but keeps fpgm/VDMX
+def sfnt_tags(b):
+    nt = struct.unpack_from('>H', b, 4)[0]
+    return {b[12 + i * 16:16 + i * 16] for i in range(nt)}
+assert b'DSIG' not in sfnt_tags(mv_ttf) and b'fpgm' not in sfnt_tags(mv_ttf) and b'VDMX' not in sfnt_tags(mv_ttf)
+assert b'DSIG' not in sfnt_tags(rgss_ttf) and b'fpgm' in sfnt_tags(rgss_ttf) and b'VDMX' in sfnt_tags(rgss_ttf)
+assert H._sfnt_checksum(mv_ttf) == 0xB1B0AFBA and H._sfnt_checksum(rgss_ttf) == 0xB1B0AFBA
+
+# End-to-end MV pack: System.json stays untouched, Map001.json is minified, font is trimmed, hardrpg.p00 follows locality order.
+p1_src = work / 'phase1_mv'
+for sub in ('data', 'js/plugins', 'img/system', 'audio/bgm', 'fonts'): (p1_src / sub).mkdir(parents=True)
+(p1_src / 'index.html').write_text('<html></html>')
+sys_raw = b'{\n  "gameTitle": "Phase1",\n  "advanced": {"screenWidth": 816, "screenHeight": 624}\n}\n'
+(p1_src / 'data/System.json').write_bytes(sys_raw)
+(p1_src / 'data/Map001.json').write_bytes(b'{\n  "displayName": "Hello  World",\n  "data": [1, 2, 3]\n}\n')
+(p1_src / 'js/plugins/Test.js').write_bytes(b'// plugin\n')
+(p1_src / 'img/system/Window.png').write_bytes(png(photo(64, 64)))
+(p1_src / 'audio/bgm/Theme.ogg').write_bytes(b'OggS' + b'\x00' * 100)
+(p1_src / 'fonts/game.ttf').write_bytes(test_ttf)
+pack(p1_src, work / 'phase1_mv_out', '--pictures', 'lossless')
+assert (work / 'phase1_mv_out/data/System.json').read_bytes() == sys_raw
+assert (work / 'phase1_mv_out/fonts/game.ttf').read_bytes() == mv_ttf
+p1_rows, p1_load = H.container_read(work / 'phase1_mv_out')
+assert p1_load(p1_rows[H.fnv('data/Map001.json')]) == b'{"displayName":"Hello  World","data":[1,2,3]}'
+assert p1_rows[H.fnv('js/plugins/Test.js')][0] < p1_rows[H.fnv('img/system/Window.png')][0] < p1_rows[H.fnv('data/Map001.json')][0] < p1_rows[H.fnv('audio/bgm/Theme.ogg')][0]
+
+# Phase 3: RGSS marked GPU blocks (Graphics/Pictures), RGSS Smallest CG downscaling (>960x544),
+# and 0.8.0 safety check that MV/MZ .mp3 stays untouched (drmp3 in 0.8.0 expects MP3 bytes, not OggS).
+p3_rgss = work / 'phase3_rgss'
+for sub in ('Data', 'Graphics/Pictures', 'Graphics/Parallaxes', 'Graphics/Characters'): (p3_rgss / sub).mkdir(parents=True)
+(p3_rgss / 'Game.ini').write_bytes(b'[Game]\nLibrary=RGSS301.dll\nTitle=P3RGSS\n')
+(p3_rgss / 'Data/System.rvdata2').write_bytes(b'\x04\x080')
+y3, x3 = np.mgrid[0:720, 0:1280].astype(float)
+painted_hd = np.zeros((720, 1280, 4), np.uint8)
+for k in range(3):
+    painted_hd[..., k] = np.clip(128 + 90 * np.sin(x3 / (40 + 9 * k)) * np.cos(y3 / (31 + 5 * k)), 0, 255)
+painted_hd[..., 3] = 255
+(p3_rgss / 'Graphics/Pictures/cg_hd.png').write_bytes(png(painted_hd))
+(p3_rgss / 'Graphics/Parallaxes/bg.png').write_bytes(png(photo(800, 600)))
+(p3_rgss / 'Graphics/Characters/hero.png').write_bytes(png(photo(576, 384, holes=True)))
+pack(p3_rgss, work / 'phase3_rgss_bal', '--pictures', 'balanced')
+p3_rows_b, p3_load_b = H.container_read(work / 'phase3_rgss_bal')
+cg_b = p3_load_b(p3_rows_b[H.fnv('Graphics/Pictures/cg_hd.png')])
+bg_b = p3_load_b(p3_rows_b[H.fnv('Graphics/Parallaxes/bg.png')])
+assert cg_b[:4] == b'HPIC' and cg_b[5] == 4 and (cg_b[6] & 1) == 1  # marked opaque BC1 GPU blocks
+assert (bg_b[6] & 1) == 0 if bg_b[:4] == b'HPIC' else True         # parallax NOT marked (Plane GL_REPEAT safety)
+pack(p3_rgss, work / 'phase3_rgss_small', '--pictures', 'small')
+p3_rows_s, p3_load_s = H.container_read(work / 'phase3_rgss_small')
+cg_s = p3_load_s(p3_rows_s[H.fnv('Graphics/Pictures/cg_hd.png')])
+assert cg_s[:4] == b'HPIC' and struct.unpack_from('<4I', cg_s, 8) == (1280, 720, 960, 540)
+
+if shutil.which('ffmpeg'):
+    p3_mv = work / 'phase3_mv'
+    for sub in ('data', 'js', 'audio/bgm'): (p3_mv / sub).mkdir(parents=True)
+    (p3_mv / 'index.html').write_text('<html></html>')
+    (p3_mv / 'data/System.json').write_bytes(b'{"gameTitle":"P3MV"}')
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=f=440:r=44100:d=3',
+                    '-c:a', 'libmp3lame', '-b:a', '320k', str(p3_mv / 'audio/bgm/Field.mp3')], check=True)
+    orig_mp3 = (p3_mv / 'audio/bgm/Field.mp3').read_bytes()
+    pack(p3_mv, work / 'phase3_mv_out', '--pictures', 'balanced')
+    mv3_rows, mv3_load = H.container_read(work / 'phase3_mv_out')
+    mp3_packed = mv3_load(mv3_rows[H.fnv('audio/bgm/Field.mp3')])
+    assert mp3_packed == orig_mp3, '0.8.0 compat: MV/MZ .mp3 must remain original MP3 bytes'
+
+# Phase 4: MV map manifest + BFS co-access locality ordering inside hardrpg.pak.
+p4_mv = work / 'phase4_mv'
+for sub in ('data', 'js', 'img/tilesets', 'img/characters', 'img/pictures', 'audio/bgm'):
+    (p4_mv / sub).mkdir(parents=True)
+(p4_mv / 'index.html').write_text('<html></html>')
+(p4_mv / 'data/System.json').write_text(json.dumps({'gameTitle': 'P4MV', 'startMapId': 1}))
+(p4_mv / 'data/Tilesets.json').write_text(json.dumps([None, {'id': 1, 'tilesetNames': ['Town_A1']}]))
+(p4_mv / 'data/Map001.json').write_text(json.dumps({
+    'tilesetId': 1, 'autoplayBgm': True, 'bgm': {'name': 'Town'},
+    'events': [None, {'pages': [{'image': {'characterName': 'Hero'},
+        'list': [{'code': 201, 'parameters': [0, 2, 1, 1, 0, 0]},
+                 {'code': 231, 'parameters': [1, 'IntroCG']}]}]}]
+}))
+(p4_mv / 'data/Map002.json').write_text(json.dumps({
+    'tilesetId': 1, 'events': [None, {'pages': [{'image': {'characterName': 'Boss'}, 'list': []}]}]
+}))
+for rel in ('img/tilesets/Town_A1.png', 'img/characters/Hero.png', 'img/characters/Boss.png', 'img/pictures/IntroCG.png'):
+    (p4_mv / rel).write_bytes(png(photo(64, 64)))
+(p4_mv / 'audio/bgm/Town.ogg').write_bytes(b'OggS' + b'\0' * 128)
+pack(p4_mv, work / 'phase4_mv_out', '--pictures', 'lossless', '--sound', 'keep')
+p4_rows, p4_load = H.container_read(work / 'phase4_mv_out')
+assert H.fnv('hardrpg-manifest.json') in p4_rows
+p4_manifest = json.loads(p4_load(p4_rows[H.fnv('hardrpg-manifest.json')]).decode('utf-8'))
+assert p4_manifest['v'] == 1 and '1' in p4_manifest['maps'] and '2' in p4_manifest['maps']
+assert 'img/characters/Hero.png' in p4_manifest['maps']['1']['img']
+assert 'img/pictures/IntroCG.png' in p4_manifest['maps']['1']['img']
+assert 2 in p4_manifest['maps']['1']['next']
+assert p4_rows[H.fnv('img/characters/Hero.png')][0] < p4_rows[H.fnv('img/characters/Boss.png')][0]
+p4_rep = json.loads((work / 'phase4_mv_out/hardrpg-packed.json').read_bytes())
+assert p4_rep['manifest_maps'] == 2 and p4_rep['container_order'] == 'map-bfs'
 
 print('game packer: all checks passed')

@@ -7,7 +7,7 @@ Sizes from before the packing are kept if COPY has them; else sizes.py adds them
 import hashlib, json, shutil, sys
 from pathlib import Path
 import hrpack
-from hrpack import Game, container_names, container_read, container_sizes, container_sizes_read, container_write, fnv, mb
+from hrpack import Game, container_names, container_read, container_sizes, container_sizes_read, container_sort_key, container_write, fnv, mb
 
 
 def bundle(old, new):
@@ -59,7 +59,7 @@ def bundle(old, new):
         sums[n] = hashlib.sha256(data).digest()
         return data
     if inside:
-        container_write(home, sorted(inside), noted, g.raw_in_container)
+        container_write(home, sorted(inside, key=container_sort_key), noted, g.raw_in_container)
     for f in loose:
         (work / f).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(old / f, work / f)

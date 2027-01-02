@@ -17,6 +17,8 @@ const SHEETS = ['tilesets', 'autotiles', 'characters', 'system', 'animations', '
   'windowskins', 'enemies', 'sv_enemies', 'battlers', 'sheet'];
 // Pictures the game only draws may go to the Vita's graphics chip as GPU blocks (encode.cpp); scripts read or copy these.
 const READ = ['characters', 'system', 'face', 'icon', 'windowskins'];
+const RGSS_DRAWN = new Set(['pictures', 'battlebacks1', 'battlebacks2', 'battlebacks', 'battlers']);
+const RGSS_CG_DIRS = new Set(['pictures', 'parallaxes', 'battlebacks1', 'battlebacks2', 'battlebacks', 'panoramas', 'fogs', 'picture']);
 const KIND = {};
 for (const [kind, list] of Object.entries({ sound: 'wav mp3 mid wma m4a', video: VIDEOS, data: 'json rvdata2 rxdata rvdata js txt lmu ldb lmt mps dat',
   picture: 'xyz', fonts: 'ttf otf', 'Windows files': 'exe dll' })) for (const e of list.split(' ')) KIND['.' + e] = kind;
@@ -36,7 +38,7 @@ export const isSfxPath = rel => ['se', 'sound', 'me'].some(d => ('/' + rel.toLow
 // A saved game or its settings, by the names the engines and games use.
 export function isSave(rel) {
   const parts = rel.toLowerCase().split('/'), name = parts.at(-1), top = parts[0] === 'www' ? parts.slice(1) : parts;
-  return /^(save.*\.r[xv]data2?|save\d+\.lsd|.*\.(rpgsave|rmmzsave|sav))$/.test(name) ||
+  return /^(save.*\.r[xv]data2?|save\d+\.lsd|savedata\.\d+|.*\.(rpgsave|rmmzsave|sav))$/.test(name) ||
     (top.length === 1 && /^[^.]*save[^.]*(\.(r[xv]data2?|dat|sav|bak|lsd))?$/.test(top[0])) ||
     (top.length > 1 && /^(saves?(files?|_.*)?|userdata)$/.test(top[0])) ||
     (top.length > 2 && top[0] === 'data' && top[1] === 'save') ||
@@ -217,6 +219,10 @@ export class Game {
     const parts = rel.split('/'), name = parts.at(-1), low = name.toLowerCase();
     if (parts.slice(0, -1).includes('.git')) return 'version control';
     if (parts.includes('__MACOSX') || ['thumbs.db', 'desktop.ini', '.ds_store'].includes(low) || low.endsWith('.pdb')) return 'system leftovers';
+    if (name.startsWith('._') && name.length > 2) {
+      const parent = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/') + 1) : '';
+      if (this.have.has((parent + name.slice(2)).toLowerCase())) return 'system leftovers';
+    }
     if (/\.(lnk|url|scf|local)$/i.test(name)) return 'Windows shortcuts';   // a browser may not write these
     if (this.isWeb) {
       const home = this.prefix.slice(0, -1), bases = home ? [home, home.includes('/') ? home.slice(0, home.lastIndexOf('/')) : ''] : [''];
@@ -359,18 +365,28 @@ export class Game {
     const plain = low.includes('/titles') || low.startsWith('icon/') || low.includes('/icon/') || (this.isRgss && low.includes('/tilesets/')) ||
       this.decoded.has(baseName(low).replace(/\.[^.]*$/, ''));
     let shrink = null;
-    if (small && this.isWeb && this.shown < 0.96 && !folders.some(d => SHEETS.some(s => d.includes(s))) && !this.zoomed?.has(stem.toLowerCase()) &&
-        !/^[$!]/.test(stem) && !/sheet|_\d+x\d+$|\[\d+[x,-]\d+\]/i.test(stem))
-      shrink = { shown: this.shown, screen: this.screen,
-        known: folders.some(d => ['pictures', 'parallaxes', 'battlebacks1', 'battlebacks2', 'titles1', 'titles2'].includes(d)) };
+    const nonSheet = !folders.some(d => SHEETS.some(s => d.includes(s))) && !/^[$!]/.test(stem) && !/sheet|_\d+x\d+$|\[\d+[x,-]\d+\]/i.test(stem);
+    if (small && nonSheet) {
+      if (this.isWeb && this.shown < 0.96 && !this.zoomed?.has(stem.toLowerCase()))
+        shrink = { shown: this.shown, screen: this.screen,
+          known: folders.some(d => ['pictures', 'parallaxes', 'battlebacks1', 'battlebacks2', 'titles1', 'titles2'].includes(d)) };
+      else if ((this.isRgss || this.engine === 'WolfRPG') && folders.some(d => RGSS_CG_DIRS.has(d)))
+        shrink = { vitaCap: true };
+    }
     const audioMode = this.audioAllowed(ext) ? MODES[sound] : 0;
     const isEasy = this.engine === '2000/2003';
     const baseNoExt = ext ? f.path.slice(0, -ext.length) : f.path;
     const canRenameOgg = isEasy && ext !== '.ogg' && !this.have.has((baseNoExt + '.ogg').toLowerCase());
     const canRenamePng = isEasy && ext === '.bmp' && !this.have.has((baseNoExt + '.png').toLowerCase());
+    const localLow = f.path.startsWith(this.prefix) ? f.path.slice(this.prefix.length).toLowerCase() : '';
+    const minifyJson = this.isWeb && ext === '.json' && localLow.startsWith('data/') && localLow !== 'data/system.json';
+    const optimizeFont = ext === '.ttf' ? (this.isWeb ? 2 : 1) : 0;
+    const drawn = (this.isWeb && folders.includes('img') && !folders.some(d => READ.some(s => d.includes(s)))) ||
+      (this.isRgss && folders.includes('graphics') && folders.some(d => RGSS_DRAWN.has(d)));
     return { type: 'convert', engine: this.engine, kind: kindOf(f.path), picture: PICTURES.has(ext), raw: !this.isWeb || ALL_SOUNDS.has(ext),
       music: this.audioAllowed(ext), audioMode, isSfx: isSfxPath(f.path), small, plain, shrink, canRenameOgg, canRenamePng,
-      mode: plain ? 0 : MODES[level], drawn: this.isWeb && folders.includes('img') && !folders.some(d => READ.some(s => d.includes(s))),
+      minifyJson, optimizeFont,
+      mode: plain ? 0 : MODES[level], drawn,
       gameKey: this.key, shown: this.shown, crypt: f.member ? f.member.key : null,
       wolf: f.wolf ? { size: f.wolf.size, fkey: f.wolf.fkey, press: f.wolf.press, huff: f.wolf.huff } : null };
   }
@@ -380,9 +396,14 @@ export class Game {
 export const MODES = { lossless: 0, balanced: 4, small: 3 };
 export const LEVELS = Object.keys(MODES);
 
-// The size a large MV/MZ picture has on the Vita, or [0, 0] to keep it full size.
+// The size a large picture has on the Vita, or [0, 0] to keep it full size.
 export function storedSize(r, w, h) {
   if (!r || w * h < 262144 || Math.max(w, h) < 512) return [0, 0];
+  if (r.vitaCap) {
+    if (w <= 960 && h <= 544) return [0, 0];
+    const s = Math.min(960 / w, 544 / h);
+    return [Math.max(1, Math.ceil(w * s)), Math.max(1, Math.ceil(h * s))];
+  }
   const [sw, sh] = r.screen;
   if (!r.known && !(0.9 * sw <= w && 0.9 * sh <= h && w <= 2 * sw && h <= 2 * sh)) return [0, 0];
   const s = Math.min(r.shown, 2048 / w, 2048 / h);
